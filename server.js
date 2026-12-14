@@ -15,8 +15,6 @@ const { GoogleCalendarSync } = require("./homeschool-service/google-calendar");
 const { createHomeSchoolSuperAdminRouter } = require("./homeschool-service/super-admin-router");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
-const { generateSecret, generateSync, verifySync, generateURI } = require("otplib");
-const QRCode = require("qrcode");
 const nodemailer = require("nodemailer");
 const { isPlannerDate, isPlannerDateTime } = require("./planner-validation");
 const { normalizeRubricCriteria, sumRubricScores } = require("./academy-validation");
@@ -50,6 +48,7 @@ const {
 
 const port = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === "production";
+const loginOtpEnabled = process.env.LOGIN_OTP_ENABLED === "true";
 const jwtSecret = process.env.JWT_SECRET || (!isProduction ? crypto.randomBytes(32).toString("hex") : "");
 const uploadDirectory = path.join(__dirname, "uploads");
 const liveRecordingDirectory = path.join(__dirname, "private-recordings");
@@ -1501,8 +1500,6 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
       END IF;
     END $$;
     CREATE INDEX IF NOT EXISTS idx_uploads_tenant ON uploads(tenant_id, created_at);
-    ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_secret TEXT;
-    ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enabled BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE learning_courses ADD COLUMN IF NOT EXISTS public_listing BOOLEAN NOT NULL DEFAULT false;
     CREATE INDEX IF NOT EXISTS idx_learning_courses_public_listing
@@ -1943,7 +1940,7 @@ async function authenticateToken(token) {
   if (!payload.sub || !payload.tenant) return null;
   const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
   const result = await pool.query(
-    `SELECT u.id,u.name,u.email,u.role AS primary_role,u.secondary_role,u.mfa_enabled,u.is_demo,
+    `SELECT u.id,u.name,u.email,u.role AS primary_role,u.secondary_role,u.is_demo,
      u.profile_photo_upload_id,
      u.educator_approval_status,u.account_approval_status,u.phone_e164,u.email_verified_at,u.phone_verified_at,
        e.id AS educator_application_id,e.status AS educator_application_status,
@@ -4286,7 +4283,7 @@ app.post("/api/auth/educator-applications/:applicationId/verify-phone", authenti
 app.post("/api/auth/login", async (req, res) => {
   const loginChallengeId = String(req.body.challengeId || "").trim();
   const loginOtpCode = String(req.body.loginOtpCode || "").trim();
-  if (loginChallengeId && loginOtpCode) {
+  if (loginOtpEnabled && loginChallengeId && loginOtpCode) {
     if (!isUuid(loginChallengeId) || !/^[0-9]{6}$/.test(loginOtpCode)) {
       return res.status(400).json({ error: "Enter the 6-digit sign-in OTP." });
     }
@@ -4295,7 +4292,7 @@ app.post("/api/auth/login", async (req, res) => {
       await client.query("BEGIN");
       const challenge = await client.query(
         `SELECT c.id,c.user_id,c.active_role,c.channel,c.code_hash,c.expires_at,c.attempts,
-                u.name,u.email,u.role,u.secondary_role,u.tenant_id,u.mfa_enabled,u.is_demo,
+                u.name,u.email,u.role,u.secondary_role,u.tenant_id,u.is_demo,
                 u.account_approval_status,u.educator_approval_status
          FROM login_verification_codes c JOIN users u ON u.id=c.user_id
          WHERE c.id=$1 FOR UPDATE OF c`,
@@ -4341,10 +4338,9 @@ app.post("/api/auth/login", async (req, res) => {
 
   const email = String(req.body.email || req.body.account || "").trim().toLowerCase();
   const password = String(req.body.password || "");
-  const mfaCode = String(req.body.mfaCode || "");
   const result = await pool.query(
     `SELECT u.id,u.name,u.email,u.password_hash,u.role,u.secondary_role,u.tenant_id,
-       u.mfa_secret,u.mfa_enabled,u.is_demo,u.email_verified_at,u.phone_verified_at,u.phone_e164,
+       u.is_demo,u.email_verified_at,u.phone_verified_at,u.phone_e164,
        u.educator_approval_status,u.account_approval_status,
        e.id AS educator_application_id,e.status AS educator_application_status,
        e.review_note AS educator_review_note,
@@ -4378,11 +4374,6 @@ app.post("/api/auth/login", async (req, res) => {
         : "Your admin application is awaiting Super Admin approval.",
     });
   }
-  if (user.mfa_enabled) {
-    if (!mfaCode || !verifySync({ secret: user.mfa_secret, token: mfaCode }).valid) {
-      return res.status(401).json({ error: "A valid MFA code is required.", mfaRequired: true });
-    }
-  }
   user.primary_role = user.role;
   const requestedRole = String(req.body.requestedRole || "");
   let activeRole = user.role;
@@ -4395,6 +4386,13 @@ app.post("/api/auth/login", async (req, res) => {
       return res.status(403).json({ error: "This account does not have access to that educator workspace." });
     }
     activeRole = requestedRole;
+  }
+  if (!loginOtpEnabled) {
+    delete user.password_hash;
+    delete user.is_demo;
+    user.role = activeRole;
+    await audit({ user }, "account.login.password", "user", String(user.id));
+    return sendAuthenticatedSession(req, res, user);
   }
   let otpChannel = String(req.body.otpChannel || "email").trim().toLowerCase();
   if (otpChannel === "phone" && (!user.phone_e164 || !user.phone_verified_at)) {
@@ -4427,6 +4425,9 @@ app.post("/api/auth/login", async (req, res) => {
 });
 
 app.post("/api/auth/login/resend-otp", async (req, res) => {
+  if (!loginOtpEnabled) {
+    return res.status(410).json({ error: "Sign-in OTP is temporarily disabled." });
+  }
   const challengeId = String(req.body.challengeId || "").trim();
   if (!isUuid(challengeId)) return res.status(400).json({ error: "Invalid sign-in challenge." });
   const found = await pool.query(
@@ -4929,25 +4930,6 @@ app.post("/api/auth/logout", authenticate, async (req, res) => {
   await audit(req, "account.logout", "user", String(req.user.id));
   setSessionCookie(res, "", 0);
   res.json({ message: "Session revoked." });
-});
-
-app.post("/api/auth/mfa/setup", authenticate, async (req, res) => {
-  const secret = generateSecret();
-  await pool.query("UPDATE users SET mfa_secret=$1,mfa_enabled=false WHERE id=$2", [secret, req.user.id]);
-  const otpauth = generateURI({ issuer: "EduPilot Local", label: req.user.email, secret });
-  const qrDataUrl = await QRCode.toDataURL(otpauth);
-  res.json({ secret, qrDataUrl, otpauth });
-});
-
-app.post("/api/auth/mfa/enable", authenticate, async (req, res) => {
-  const result = await pool.query("SELECT mfa_secret FROM users WHERE id=$1", [req.user.id]);
-  const secret = result.rows[0]?.mfa_secret;
-  if (!secret || !verifySync({ secret, token: String(req.body.code || "") }).valid) {
-    return res.status(400).json({ error: "Invalid MFA code." });
-  }
-  await pool.query("UPDATE users SET mfa_enabled=true WHERE id=$1", [req.user.id]);
-  await audit(req, "account.mfa.enabled", "user", String(req.user.id));
-  res.json({ message: "MFA enabled for this local account." });
 });
 
 const persistedUiStateKeys = new Set([

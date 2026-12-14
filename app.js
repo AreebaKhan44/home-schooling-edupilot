@@ -1,4 +1,5 @@
 localStorage.removeItem("edupilotApiToken");
+sessionStorage.removeItem("edupilotMfaSetup");
 const persistentStateKeys = new Set([
   "edupilotHomeschool",
   "edupilotHomeOperations",
@@ -3449,7 +3450,7 @@ function renderAuth(route) {
     <section class="auth-layout">
       <div class="auth-brand-panel"><a class="brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><div class="auth-quote"><span class="quote-mark">${role === "parent" ? icon("users") : role === "admin" ? icon("shield") : ["teacher", "tutor", "educator"].includes(role) ? icon("help") : icon("book")}</span><h2>${role === "parent" ? "A clearer view of your child's learning." : role === "admin" ? "The right tools for a well-run academy." : ["teacher", "tutor", "educator"].includes(role) ? "Help every learner take their next step." : "Your next learning step starts here."}</h2><p>${role === "parent" ? "Stay connected to progress, classes, plans and family access." : role === "admin" ? "Manage academy operations across one connected admin workspace." : ["teacher", "tutor", "educator"].includes(role) ? "Support assigned learners, prepare classes and review learning." : "Continue your courses, practise skills and get support when you need it."}</p></div><div class="auth-panel-footer">Local account sign-in for ${role} · PostgreSQL demo</div></div>
       <div class="auth-form-panel"><div class="auth-form-wrap"><a class="brand auth-mobile-brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><a class="back-link" href="#login">← Choose a portal</a><p class="eyebrow">${role.toUpperCase()} PORTAL</p><h1>${title}</h1><p class="auth-subtitle">${subtitle}</p>
-        <form class="auth-form" data-form="login" data-role="${role}"><label>${accountLabel}<input type="${accountType}" name="account" placeholder="${accountPlaceholder}" autocomplete="${role === "student" ? "username" : "email"}" required></label><label>Password<span class="password-label"><a href="#${forgotRoute}">Forgot password?</a></span><span class="password-input-wrap"><input type="password" name="password" data-password-input placeholder="Enter your password" autocomplete="current-password" required minlength="8"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label><label>Send sign-in OTP by<select name="otpChannel"><option value="email">Email</option><option value="phone">Phone number</option></select></label><label>MFA code <span class="subtle-label">ONLY IF ENABLED</span><input type="text" name="mfaCode" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code"></label><label class="remember-row"><input type="checkbox" name="remember" checked><span>Keep me signed in for this browser session</span></label><p class="form-feedback auth-feedback" role="status" aria-live="polite"></p><button class="button button-primary button-full" type="submit">Continue to sign-in OTP ${icon("arrow")}</button></form>
+        <form class="auth-form" data-form="login" data-role="${role}"><label>${accountLabel}<input type="${accountType}" name="account" placeholder="${accountPlaceholder}" autocomplete="${role === "student" ? "username" : "email"}" required></label><label>Password<span class="password-label"><a href="#${forgotRoute}">Forgot password?</a></span><span class="password-input-wrap"><input type="password" name="password" data-password-input placeholder="Enter your password" autocomplete="current-password" required minlength="8"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label><label class="remember-row"><input type="checkbox" name="remember" checked><span>Keep me signed in for this browser session</span></label><p class="form-feedback auth-feedback" role="status" aria-live="polite"></p><button class="button button-primary button-full" type="submit">Sign in ${icon("arrow")}</button></form>
         ${signupLink}<p class="auth-legal">Sign in with the account registered for this portal. Passwords are securely hashed on the local server.</p>
       </div></div>
     </section>`;
@@ -4537,7 +4538,7 @@ const specPageData = {
     links: [["Learner profile settings", "account-profile"], ["Course catalog", "courses"]],
   },
   "account-profile": {
-    description: "Update the signed-in account name, accessibility preferences, notification preference, MFA, and educator workspace access.",
+    description: "Update the signed-in account name, accessibility preferences, notification preference, and educator workspace access.",
     notice: "Profile and accessibility preferences are saved to the local PostgreSQL account.",
     links: [["Family and consent", "family-setup"], ["Notifications", "notifications"]],
   },
@@ -5178,9 +5179,7 @@ function renderSpecPage(route) {
   const related = (data.links ?? []).map(([label, link]) => `<a href="#${link}" class="spec-related-link">${icon(relatedLinkIcon(label), "related-link-icon")}<span>${label}</span>${icon("arrow", "related-link-arrow")}</a>`).join("");
   let localBackendPanel = "";
   if (route === "account-profile") {
-    const mfaSetup = sessionStorage.getItem("edupilotMfaSetup");
-    localBackendPanel = `<section class="panel">${cardHeader("Local security and account recovery", '<span class="subtle-label">POSTGRESQL · JWT · TOTP</span>')}
-      ${mfaSetup ? `<div class="adaptive-profile-grid"><div><p class="report-copy">Scan this QR code in an authenticator app, then enter the 6-digit code to enable MFA.</p><img src="${mfaSetup}" alt="TOTP QR setup" style="width:180px;height:180px"></div><form class="mock-form" data-form="enable-mfa"><div class="mock-fields"><label class="mock-field"><span>Authenticator code</span><input name="mfaCode" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="button button-primary" type="submit">Enable MFA</button></div></form></div>` : `<p class="report-copy">Protect this local account with a TOTP authenticator app.</p><button class="secondary-button" type="button" data-action="setup-mfa">${icon("shield")} Set up MFA</button>`}
+    localBackendPanel = `<section class="panel">${cardHeader("Local account recovery", '<span class="subtle-label">POSTGRESQL · JWT</span>')}
       <div class="spec-record-actions"><a class="secondary-button" href="#${sessionStorage.getItem("edupilotRole") === "student" ? "student-forgot" : "forgot"}">Reset password</a></div></section>`;
   } else if (route === "notifications") {
     localBackendPanel = `<section class="panel">${cardHeader("Notification delivery", '<span class="subtle-label">IN-APP · SMTP · SMS API</span>')}<p class="report-copy">Send to your own account. Email and SMS delivery require server configuration; SMS also requires a verified phone number. If an external send fails, the notification remains in your in-app inbox and the failure is recorded.</p><form class="mock-form" data-form="local-notification"><div class="mock-fields"><label class="mock-field"><span>Channel</span><select name="channel"><option value="inapp">In-app</option><option value="email">Email</option><option value="sms">SMS · verified phone only</option></select></label><label class="mock-field"><span>Title</span><input name="title" maxlength="120" required></label><label class="mock-field"><span>Message</span><textarea name="body" rows="3" maxlength="500" required></textarea></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Send notification</button></div></form></section>`;
@@ -6965,7 +6964,6 @@ async function renderAccountServicePage(route) {
       const studentProfileData = user.primary_role === "student"
         ? await edupilotApi.request("/api/student/profile")
         : null;
-      const mfaSetup = sessionStorage.getItem("edupilotMfaSetup");
       content = `<section class="panel">${cardHeader("Personal account")}<form class="mock-form" data-form="account-profile"><div class="mock-fields">
         <label class="mock-field"><span>Display name</span><input name="name" maxlength="100" value="${escapeHtml(user.name)}" required></label>
         <label class="mock-field"><span>Account email</span><input type="email" value="${escapeHtml(user.email)}" readonly><small>Email changes require a verified address and aren’t available here.</small></label>
@@ -6976,8 +6974,7 @@ async function renderAccountServicePage(route) {
         <label class="mock-field"><span>Weekly summary preference</span><select name="weeklySummary">${["In-app", "Email", "Off"].map((item) => `<option ${profile.weeklySummary === item ? "selected" : ""}>${item}</option>`).join("")}</select></label>
         ${educator ? `<label class="mock-check educator-role-toggle"><input type="checkbox" name="dualEducator" ${user.secondary_role ? "checked" : ""}><span>Enable both Teacher and Tutor workspaces</span></label><p class="field-hint">When enabled, a workspace switch appears beside Log out. Disable it here to remove access to the other educator workspace.</p>` : ""}
       </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save account settings</button></div></form></section>
-      <section class="panel">${cardHeader("Account security", '<span class="subtle-label">LOCAL SERVER · POSTGRESQL · TOTP MFA</span>')}
-        ${mfaSetup ? `<div class="adaptive-profile-grid"><div><p class="report-copy">Scan this QR code in an authenticator app, then enter its 6-digit code to enable MFA.</p><img src="${mfaSetup}" alt="TOTP QR setup" style="width:180px;height:180px"></div><form class="mock-form" data-form="enable-mfa"><div class="mock-fields"><label class="mock-field"><span>Authenticator code</span><input name="mfaCode" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="button button-primary" type="submit">Enable MFA</button></div></form></div>` : user.mfa_enabled ? '<p class="report-copy">Multi-factor authentication is enabled for this account.</p><span class="status-chip status-complete">MFA enabled</span>' : `<p class="report-copy">Protect your account with an authenticator app.</p><button class="secondary-button" type="button" data-action="setup-mfa">${icon("shield")} Set up MFA</button>`}
+      <section class="panel">${cardHeader("Account recovery")}
         <div class="spec-record-actions"><a class="secondary-button" href="#${user.primary_role === "student" ? "student-forgot" : user.primary_role === "parent" ? "parent-forgot" : ["teacher", "tutor"].includes(user.primary_role) ? `${user.role}-forgot` : "admin-forgot"}">Reset password</a></div></section>`;
       if (studentProfileData) {
         content += renderPrivateStudentProfile(studentProfileData.profile, studentProfileData.certificates);
@@ -9130,16 +9127,6 @@ document.addEventListener("click", async (event) => {
       showDemoToast(error.message);
     } finally {
       actionButton.disabled = false;
-    }
-  }
-  if (action === "setup-mfa") {
-    try {
-      const data = await edupilotApi.request("/api/auth/mfa/setup", { method: "POST", body: "{}" });
-      sessionStorage.setItem("edupilotMfaSetup", data.qrDataUrl);
-      render();
-      showDemoToast("MFA QR prepared. Scan it in your authenticator app.");
-    } catch (error) {
-      showDemoToast(error.message);
     }
   }
   if (action === "load-audit-events") {
@@ -11778,23 +11765,6 @@ document.addEventListener("submit", async (event) => {
     }
     return;
   }
-  if (form.dataset.form === "enable-mfa") {
-    const code = String(new FormData(form).get("mfaCode") || "").trim();
-    const feedback = form.querySelector(".mock-feedback");
-    try {
-      const data = await edupilotApi.request("/api/auth/mfa/enable", {
-        method: "POST",
-        body: JSON.stringify({ code }),
-      });
-      sessionStorage.removeItem("edupilotMfaSetup");
-      if (feedback) feedback.textContent = data.message;
-      showDemoToast(data.message);
-      render();
-    } catch (error) {
-      if (feedback) feedback.textContent = error.message;
-    }
-    return;
-  }
   if (form.dataset.form === "local-notification") {
     const values = new FormData(form);
     const feedback = form.querySelector(".mock-feedback");
@@ -11940,7 +11910,6 @@ document.addEventListener("submit", async (event) => {
     const loginData = new FormData(form);
     const accountValue = String(loginData.get("account") ?? "").trim().toLowerCase();
     const passwordValue = String(loginData.get("password") ?? "");
-    const mfaCode = String(loginData.get("mfaCode") ?? "").trim();
     const otpChannel = String(loginData.get("otpChannel") ?? "email");
     const challengeId = form.dataset.challengeId || "";
     const loginOtpCode = String(loginData.get("loginOtpCode") ?? "").trim();
@@ -11952,7 +11921,6 @@ document.addEventListener("submit", async (event) => {
           account: accountValue,
           email: accountValue,
           password: passwordValue,
-          mfaCode,
           otpChannel,
           challengeId,
           loginOtpCode,
