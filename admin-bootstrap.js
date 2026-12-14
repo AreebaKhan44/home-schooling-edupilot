@@ -193,7 +193,7 @@ async function main() {
 
     const admin = await createSuperAdmin(pool, { name, email, password, tenant });
     console.log(`Super Admin created with global access (base tenant ${admin.tenant_id}: "${admin.tenant_name}").`);
-    console.log(`Sign in at your deployed site with ${admin.email}, then enable MFA immediately.`);
+    console.log(`Sign in at your deployed site with ${admin.email}.`);
   } finally {
     await pool.end();
   }
