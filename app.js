@@ -3449,7 +3449,7 @@ function renderAuth(route) {
     <section class="auth-layout">
       <div class="auth-brand-panel"><a class="brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><div class="auth-quote"><span class="quote-mark">${role === "parent" ? icon("users") : role === "admin" ? icon("shield") : ["teacher", "tutor", "educator"].includes(role) ? icon("help") : icon("book")}</span><h2>${role === "parent" ? "A clearer view of your child's learning." : role === "admin" ? "The right tools for a well-run academy." : ["teacher", "tutor", "educator"].includes(role) ? "Help every learner take their next step." : "Your next learning step starts here."}</h2><p>${role === "parent" ? "Stay connected to progress, classes, plans and family access." : role === "admin" ? "Manage academy operations across one connected admin workspace." : ["teacher", "tutor", "educator"].includes(role) ? "Support assigned learners, prepare classes and review learning." : "Continue your courses, practise skills and get support when you need it."}</p></div><div class="auth-panel-footer">Local account sign-in for ${role} · PostgreSQL demo</div></div>
       <div class="auth-form-panel"><div class="auth-form-wrap"><a class="brand auth-mobile-brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><a class="back-link" href="#login">← Choose a portal</a><p class="eyebrow">${role.toUpperCase()} PORTAL</p><h1>${title}</h1><p class="auth-subtitle">${subtitle}</p>
-        <form class="auth-form" data-form="login" data-role="${role}"><label>${accountLabel}<input type="${accountType}" name="account" placeholder="${accountPlaceholder}" autocomplete="${role === "student" ? "username" : "email"}" required></label><label>Password<span class="password-label"><a href="#${forgotRoute}">Forgot password?</a></span><span class="password-input-wrap"><input type="password" name="password" data-password-input placeholder="Enter your password" autocomplete="current-password" required minlength="8"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label><label>MFA code <span class="subtle-label">ONLY IF ENABLED</span><input type="text" name="mfaCode" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code"></label><label class="remember-row"><input type="checkbox" name="remember" checked><span>Keep me signed in for this browser session</span></label><p class="form-feedback auth-feedback" role="status" aria-live="polite"></p><button class="button button-primary button-full" type="submit">Sign in to ${role} portal ${icon("arrow")}</button></form>
+        <form class="auth-form" data-form="login" data-role="${role}"><label>${accountLabel}<input type="${accountType}" name="account" placeholder="${accountPlaceholder}" autocomplete="${role === "student" ? "username" : "email"}" required></label><label>Password<span class="password-label"><a href="#${forgotRoute}">Forgot password?</a></span><span class="password-input-wrap"><input type="password" name="password" data-password-input placeholder="Enter your password" autocomplete="current-password" required minlength="8"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label><label>Send sign-in OTP by<select name="otpChannel"><option value="email">Email</option><option value="phone">Phone number</option></select></label><label>MFA code <span class="subtle-label">ONLY IF ENABLED</span><input type="text" name="mfaCode" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code"></label><label class="remember-row"><input type="checkbox" name="remember" checked><span>Keep me signed in for this browser session</span></label><p class="form-feedback auth-feedback" role="status" aria-live="polite"></p><button class="button button-primary button-full" type="submit">Continue to sign-in OTP ${icon("arrow")}</button></form>
         ${signupLink}<p class="auth-legal">Sign in with the account registered for this portal. Passwords are securely hashed on the local server.</p>
       </div></div>
     </section>`;
@@ -7275,7 +7275,6 @@ function renderEducatorOnboardingPage() {
         <p>Profile fields and payout details are optional. Submit the information you want administrators to review. Dashboard operations stay locked until an administrator approves your application.</p>
         <form class="mock-form educator-profile-form" data-form="educator-profile" data-application-id="${escapeHtml(applicationId || "")}">
           <fieldset class="educator-profile-section"><legend>Profile and contact</legend><div class="mock-fields">
-            <label class="mock-field"><span>Phone number (international format, optional)</span><input type="tel" name="phone" placeholder="+923001234567" pattern="\\+[1-9][0-9]{7,14}" autocomplete="tel"></label>
             <label class="mock-field"><span>Display name</span><input name="displayName" maxlength="100"></label>
             <label class="mock-field"><span>Professional title</span><input name="professionalTitle" maxlength="120" placeholder="e.g. Mathematics Teacher"></label>
             <label class="mock-field"><span>City / region</span><input name="city" maxlength="120"></label>
@@ -7356,19 +7355,17 @@ function renderFamilyAccountOnboardingPage() {
   const profile = account?.profile || {};
   const content = status === "profile_incomplete"
     ? `<section class="panel educator-onboarding-panel">${cardHeader(isStudent ? "Complete learner profile" : "Complete parent/guardian profile")}
-        <p>Verify a contact phone number, confirm your profile, and submit it for administrator review. Account features stay locked until approval.${isStudent ? " A parent or guardian may help complete this form." : ""}</p>
+        <p>Confirm your profile and submit it for administrator review. Account features stay locked until approval.${isStudent ? " A parent or guardian may help complete this form." : ""}</p>
         <form class="mock-form" data-form="family-account-profile" data-application-id="${escapeHtml(applicationId || "")}">
           <div class="mock-fields">
-            <label class="mock-field"><span>${isStudent ? "Student or guardian phone for OTP" : "Phone number for OTP"} (international format)</span><input type="tel" name="phone" placeholder="+923001234567" pattern="\\+[1-9][0-9]{7,14}" autocomplete="tel" required></label>
             <label class="mock-field"><span>Display name</span><input name="displayName" maxlength="100" value="${escapeHtml(profile.displayName || account.name || "")}" required></label>
             <label class="mock-field"><span>City / region</span><input name="city" maxlength="120" value="${escapeHtml(profile.city || "")}" required></label>
             <label class="mock-field"><span>Timezone</span><input name="timezone" maxlength="80" placeholder="e.g. Asia/Karachi" value="${escapeHtml(profile.timezone || "")}" required></label>
             <label class="mock-field"><span>Preferred language</span><select name="preferredLanguage" required>${["English", "Urdu"].map((language) => `<option ${profile.preferredLanguage === language ? "selected" : ""}>${language}</option>`).join("")}</select></label>
             ${isStudent ? `<label class="mock-field"><span>Grade / year level</span><input name="gradeLevel" maxlength="40" value="${escapeHtml(profile.gradeLevel || "")}" required></label>` : ""}
-            <label class="mock-check"><input type="checkbox" name="phoneConsent" required><span>I am authorized to receive the verification code at this phone number.</span></label>
             <label class="mock-check"><input type="checkbox" name="profileConfirmed" required><span>I confirm these account profile details are accurate.</span></label>
           </div>
-          <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save and send phone code</button></div>
+          <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save and submit for review</button></div>
         </form></section>`
     : status === "pending_phone_verification"
       ? `<section class="panel educator-onboarding-panel">${cardHeader("Verify phone number")}
@@ -9066,6 +9063,22 @@ document.addEventListener("click", async (event) => {
       form.querySelector(".form-feedback").textContent = "Sample credentials filled in. Select Sign in to continue.";
     }
   }
+  if (action === "resend-login-otp") {
+    const form = actionButton.closest('form[data-form="login"]');
+    if (!form?.dataset.challengeId) return;
+    actionButton.disabled = true;
+    try {
+      const data = await edupilotApi.request("/api/auth/login/resend-otp", {
+        method: "POST",
+        body: JSON.stringify({ challengeId: form.dataset.challengeId }),
+      });
+      showDemoToast(data.message);
+    } catch (error) {
+      showDemoToast(error.message);
+    } finally {
+      actionButton.disabled = false;
+    }
+  }
   if (action === "resend-educator-code") {
     const form = actionButton.closest('form[data-form="educator-verify"], form[data-form="educator-phone-verify"]');
     if (!form) return;
@@ -10547,27 +10560,24 @@ document.addEventListener("submit", async (event) => {
     const button = form.querySelector('button[type="submit"]');
     const feedback = form.querySelector(".mock-feedback");
     if (button) button.disabled = true;
-    if (feedback) feedback.textContent = "Saving profile and sending a phone verification code…";
+    if (feedback) feedback.textContent = "Saving profile and submitting it for review…";
     try {
       const result = await edupilotApi.request(
         `/api/auth/family-applications/${encodeURIComponent(form.dataset.applicationId)}/profile`,
         {
           method: "POST",
           body: JSON.stringify({
-            phone: String(values.get("phone") || "").trim(),
             displayName: String(values.get("displayName") || "").trim(),
             city: String(values.get("city") || "").trim(),
             timezone: String(values.get("timezone") || "").trim(),
             preferredLanguage: String(values.get("preferredLanguage") || ""),
             gradeLevel: String(values.get("gradeLevel") || "").trim(),
-            phoneConsent: values.has("phoneConsent"),
             profileConfirmed: values.has("profileConfirmed"),
           }),
         },
       );
       edupilotApi.setSession({
         ...currentApiUser(),
-        family_contact_phone: result.maskedPhone,
         account_approval_status: result.status,
         family_application_status: result.status,
       });
@@ -11931,12 +11941,30 @@ document.addEventListener("submit", async (event) => {
     const accountValue = String(loginData.get("account") ?? "").trim().toLowerCase();
     const passwordValue = String(loginData.get("password") ?? "");
     const mfaCode = String(loginData.get("mfaCode") ?? "").trim();
+    const otpChannel = String(loginData.get("otpChannel") ?? "email");
+    const challengeId = form.dataset.challengeId || "";
+    const loginOtpCode = String(loginData.get("loginOtpCode") ?? "").trim();
     const feedback = form.querySelector(".form-feedback");
     try {
       const data = await edupilotApi.request("/api/auth/login", {
         method: "POST",
-        body: JSON.stringify({ account: accountValue, email: accountValue, password: passwordValue, mfaCode, requestedRole: portal }),
+        body: JSON.stringify({
+          account: accountValue,
+          email: accountValue,
+          password: passwordValue,
+          mfaCode,
+          otpChannel,
+          challengeId,
+          loginOtpCode,
+          requestedRole: portal,
+        }),
       });
+      if (data.otpRequired) {
+        form.dataset.challengeId = data.challengeId;
+        form.innerHTML = `<p class="auth-subtitle">Enter the 6-digit code sent by ${escapeHtml(data.channel === "phone" ? "phone" : "email")} to ${escapeHtml(data.maskedDestination)}.</p><label>Sign-in OTP<input type="text" name="loginOtpCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label><p class="form-feedback auth-feedback" role="status" aria-live="polite"></p><button class="button button-primary button-full" type="submit">Verify and sign in ${icon("arrow")}</button><button class="secondary-button" type="button" data-action="resend-login-otp">Resend OTP</button>`;
+        form.querySelector('input[name="loginOtpCode"]')?.focus();
+        return;
+      }
       const account = await refreshAccountProfile(data.user);
       if (isRestrictedEducator(account) || isRestrictedFamilyAccount(account)) {
         sessionStorage.setItem("edupilotRole", account.role);

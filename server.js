@@ -310,6 +310,18 @@ CREATE TABLE IF NOT EXISTS user_sessions (
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS login_verification_codes (
+  id UUID PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  active_role TEXT NOT NULL,
+  channel TEXT NOT NULL CHECK (channel IN ('email','phone')),
+  code_hash TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  resend_count INTEGER NOT NULL DEFAULT 0,
+  resend_window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 CREATE TABLE IF NOT EXISTS app_state (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   tenant_id INTEGER NOT NULL DEFAULT 1,
@@ -2623,6 +2635,12 @@ function createEducatorOtp() {
   return crypto.randomInt(0, 1000000).toString().padStart(6, "0");
 }
 
+function hashLoginOtp(challengeId, channel, code) {
+  return crypto.createHmac("sha256", jwtSecret)
+    .update(`login:${challengeId}:${channel}:${code}`)
+    .digest("hex");
+}
+
 async function deliverEducatorOtp(application, channel, code, accountType = "educator") {
   const destination = channel === "email" ? application.email : application.phone_e164;
   const message = `Your EduPilot ${channel === "email" ? "email" : "phone"} verification code is ${code}. It expires in 10 minutes.`;
@@ -4266,12 +4284,67 @@ app.post("/api/auth/educator-applications/:applicationId/verify-phone", authenti
 });
 
 app.post("/api/auth/login", async (req, res) => {
+  const loginChallengeId = String(req.body.challengeId || "").trim();
+  const loginOtpCode = String(req.body.loginOtpCode || "").trim();
+  if (loginChallengeId && loginOtpCode) {
+    if (!isUuid(loginChallengeId) || !/^[0-9]{6}$/.test(loginOtpCode)) {
+      return res.status(400).json({ error: "Enter the 6-digit sign-in OTP." });
+    }
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const challenge = await client.query(
+        `SELECT c.id,c.user_id,c.active_role,c.channel,c.code_hash,c.expires_at,c.attempts,
+                u.name,u.email,u.role,u.secondary_role,u.tenant_id,u.mfa_enabled,u.is_demo,
+                u.account_approval_status,u.educator_approval_status
+         FROM login_verification_codes c JOIN users u ON u.id=c.user_id
+         WHERE c.id=$1 FOR UPDATE OF c`,
+        [loginChallengeId],
+      );
+      if (!challenge.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ error: "This sign-in OTP has expired. Sign in again." });
+      }
+      const row = challenge.rows[0];
+      if (row.attempts >= 5 || new Date(row.expires_at).getTime() <= Date.now()) {
+        await client.query("DELETE FROM login_verification_codes WHERE id=$1", [loginChallengeId]);
+        await client.query("COMMIT");
+        return res.status(400).json({ error: "The sign-in OTP is expired or locked. Request a new code." });
+      }
+      const submittedHash = hashLoginOtp(loginChallengeId, row.channel, loginOtpCode);
+      const matches = crypto.timingSafeEqual(Buffer.from(submittedHash), Buffer.from(row.code_hash));
+      if (!matches) {
+        await client.query("UPDATE login_verification_codes SET attempts=attempts+1 WHERE id=$1", [loginChallengeId]);
+        await client.query("COMMIT");
+        return res.status(400).json({ error: "The sign-in OTP is incorrect." });
+      }
+      await client.query("DELETE FROM login_verification_codes WHERE id=$1", [loginChallengeId]);
+      await client.query("COMMIT");
+      const user = {
+        id: row.user_id,
+        name: row.name,
+        email: row.email,
+        role: row.active_role,
+        primary_role: row.role,
+        secondary_role: row.secondary_role,
+        tenant_id: row.tenant_id,
+      };
+      await audit({ user }, "account.login.otp", "user", String(user.id), { channel: row.channel });
+      return sendAuthenticatedSession(req, res, user);
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   const email = String(req.body.email || req.body.account || "").trim().toLowerCase();
   const password = String(req.body.password || "");
   const mfaCode = String(req.body.mfaCode || "");
   const result = await pool.query(
     `SELECT u.id,u.name,u.email,u.password_hash,u.role,u.secondary_role,u.tenant_id,
-       u.mfa_secret,u.mfa_enabled,u.is_demo,u.email_verified_at,u.phone_verified_at,
+       u.mfa_secret,u.mfa_enabled,u.is_demo,u.email_verified_at,u.phone_verified_at,u.phone_e164,
        u.educator_approval_status,u.account_approval_status,
        e.id AS educator_application_id,e.status AS educator_application_status,
        e.review_note AS educator_review_note,
@@ -4310,9 +4383,6 @@ app.post("/api/auth/login", async (req, res) => {
       return res.status(401).json({ error: "A valid MFA code is required.", mfaRequired: true });
     }
   }
-  delete user.password_hash;
-  delete user.mfa_secret;
-  delete user.is_demo;
   user.primary_role = user.role;
   const requestedRole = String(req.body.requestedRole || "");
   let activeRole = user.role;
@@ -4326,9 +4396,74 @@ app.post("/api/auth/login", async (req, res) => {
     }
     activeRole = requestedRole;
   }
-  await audit({ user }, "account.login", "user", String(user.id));
-  user.role = activeRole;
-  await sendAuthenticatedSession(req, res, user);
+  let otpChannel = String(req.body.otpChannel || "email").trim().toLowerCase();
+  if (otpChannel === "phone" && (!user.phone_e164 || !user.phone_verified_at)) {
+    otpChannel = "email";
+  }
+  if (!["email", "phone"].includes(otpChannel)) otpChannel = "email";
+  const challengeId = crypto.randomUUID();
+  const code = createEducatorOtp();
+  await pool.query(
+    `INSERT INTO login_verification_codes(id,user_id,active_role,channel,code_hash,expires_at)
+     VALUES ($1,$2,$3,$4,$5,NOW()+INTERVAL '10 minutes')`,
+    [challengeId, user.id, activeRole, otpChannel, hashLoginOtp(challengeId, otpChannel, code)],
+  );
+  const delivery = await deliverEducatorOtp(
+    { id: challengeId, email: user.email, phone_e164: user.phone_e164 },
+    otpChannel,
+    code,
+    "account sign-in",
+  );
+  await audit({ user }, "account.login.otp_requested", "user", String(user.id), { channel: otpChannel });
+  return res.status(202).json({
+    otpRequired: true,
+    challengeId,
+    channel: otpChannel,
+    maskedDestination: otpChannel === "email"
+      ? `${user.email.slice(0, 2)}***${user.email.includes("@") ? `@${user.email.split("@")[1]}` : ""}`
+      : `${user.phone_e164.slice(0, 4)}${"*".repeat(Math.max(0, user.phone_e164.length - 7))}${user.phone_e164.slice(-3)}`,
+    delivery,
+  });
+});
+
+app.post("/api/auth/login/resend-otp", async (req, res) => {
+  const challengeId = String(req.body.challengeId || "").trim();
+  if (!isUuid(challengeId)) return res.status(400).json({ error: "Invalid sign-in challenge." });
+  const found = await pool.query(
+    `SELECT c.id,c.channel,c.sent_at,c.resend_count,c.resend_window_started_at,
+            u.email,u.phone_e164
+     FROM login_verification_codes c JOIN users u ON u.id=c.user_id
+     WHERE c.id=$1`,
+    [challengeId],
+  );
+  if (!found.rowCount) return res.status(404).json({ error: "This sign-in OTP has expired. Sign in again." });
+  const challenge = found.rows[0];
+  if (Date.now() - new Date(challenge.sent_at).getTime() < 30_000) {
+    return res.status(429).json({ error: "Wait 30 seconds before requesting another code." });
+  }
+  const withinWindow = Date.now() - new Date(challenge.resend_window_started_at).getTime() < 60 * 60 * 1000;
+  if (withinWindow && challenge.resend_count >= 5) {
+    return res.status(429).json({ error: "The resend limit has been reached. Try again in an hour." });
+  }
+  const code = createEducatorOtp();
+  await pool.query(
+    `UPDATE login_verification_codes SET code_hash=$1,expires_at=NOW()+INTERVAL '10 minutes',
+       attempts=0,sent_at=NOW(),resend_count=$2,resend_window_started_at=$3
+     WHERE id=$4`,
+    [
+      hashLoginOtp(challengeId, challenge.channel, code),
+      withinWindow ? challenge.resend_count + 1 : 1,
+      withinWindow ? challenge.resend_window_started_at : new Date(),
+      challengeId,
+    ],
+  );
+  const delivery = await deliverEducatorOtp(
+    { id: challengeId, email: challenge.email, phone_e164: challenge.phone_e164 },
+    challenge.channel,
+    code,
+    "account sign-in",
+  );
+  return res.json({ delivery, message: "A new sign-in OTP was sent." });
 });
 
 app.get("/api/educator-applications", authenticate, requireRole("admin", "system"), async (req, res) => {
@@ -10873,25 +11008,22 @@ app.get("/api/student-leaderboard/:learnerId/avatar", authenticate, async (req, 
 
 app.post("/api/auth/family-applications/:applicationId/profile", authenticate, async (req, res) => {
   const applicationId = String(req.params.applicationId || "");
-  const phone = String(req.body.phone || "").trim();
   const displayName = String(req.body.displayName || "").trim();
   const city = String(req.body.city || "").trim();
   const timezone = String(req.body.timezone || "").trim();
   const preferredLanguage = String(req.body.preferredLanguage || "").trim();
   const gradeLevel = String(req.body.gradeLevel || "").trim();
   const profileConfirmed = req.body.profileConfirmed === true;
-  const phoneConsent = req.body.phoneConsent === true;
-  if (!isUuid(applicationId) || !isValidPhoneNumber(phone) || !displayName || displayName.length > 100
+  if (!isUuid(applicationId) || !displayName || displayName.length > 100
       || !city || city.length > 120 || !timezone || timezone.length > 80
       || !["English", "Urdu"].includes(preferredLanguage)
       || (req.user.primary_role === "student" && (!gradeLevel || gradeLevel.length > 40))
       || !["parent", "student"].includes(req.user.primary_role)
-      || !profileConfirmed || !phoneConsent) {
-    return res.status(400).json({ error: "Complete the required profile and contact details, and confirm the information and phone contact are authorized." });
+      || !profileConfirmed) {
+    return res.status(400).json({ error: "Complete the required profile details and confirm the information." });
   }
   const client = await pool.connect();
   let application;
-  const phoneCode = createEducatorOtp();
   try {
     await client.query("BEGIN");
     const found = await client.query(
@@ -10921,25 +11053,16 @@ app.post("/api/auth/family-applications/:applicationId/profile", authenticate, a
       preferredLanguage,
       ...(application.role === "student" ? { gradeLevel } : {}),
       profileConfirmedAt: new Date().toISOString(),
-      phoneConsent: true,
     };
     await client.query(
       `UPDATE family_account_applications
-       SET profile=$1::jsonb,phone_e164=$2,status='pending_phone_verification',updated_at=NOW()
-       WHERE id=$3`,
-      [JSON.stringify(profile), phone, applicationId],
+       SET profile=$1::jsonb,status='pending_review',updated_at=NOW()
+       WHERE id=$2`,
+      [JSON.stringify(profile), applicationId],
     );
     await client.query(
-      "UPDATE users SET account_approval_status='pending_phone_verification',phone_verified_at=NULL WHERE id=$1",
+      "UPDATE users SET account_approval_status='pending_review' WHERE id=$1",
       [req.user.id],
-    );
-    await client.query(
-      `INSERT INTO family_account_verification_codes(application_id,channel,code_hash,expires_at)
-       VALUES ($1,'phone',$2,NOW()+INTERVAL '10 minutes')
-       ON CONFLICT (application_id,channel) DO UPDATE SET code_hash=EXCLUDED.code_hash,
-         expires_at=EXCLUDED.expires_at,verified_at=NULL,attempts=0,resend_count=0,
-         resend_window_started_at=NOW(),sent_at=NOW()`,
-      [applicationId, hashEducatorOtp(applicationId, "phone", phoneCode)],
     );
     await client.query("COMMIT");
   } catch (error) {
@@ -10949,18 +11072,9 @@ app.post("/api/auth/family-applications/:applicationId/profile", authenticate, a
     client.release();
   }
   await audit(req, "family_account.profile.submit", "family_account_application", applicationId, { role: application.role });
-  let delivery;
-  try {
-    delivery = await deliverEducatorOtp({ id: applicationId, email: application.email, phone_e164: phone }, "phone", phoneCode, "family");
-  } catch (error) {
-    console.error(`[family-verification] phone delivery failed for application ${applicationId}: ${error.message}`);
-    delivery = { status: "failed" };
-  }
   res.status(201).json({
-    status: "pending_phone_verification",
-    maskedPhone: `${phone.slice(0, 4)}${"*".repeat(Math.max(0, phone.length - 7))}${phone.slice(-3)}`,
-    message: "Profile saved. Verify the phone number to submit your account for administrator review.",
-    delivery,
+    status: "pending_review",
+    message: "Profile saved and submitted for administrator review.",
   });
 });
 
