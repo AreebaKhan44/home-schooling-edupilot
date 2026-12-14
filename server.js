@@ -26,6 +26,12 @@ const { normalizeAdminApplicationInput } = require("./admin-application-validati
 const { normalizeSuperAdminBootstrapInput } = require("./super-admin-bootstrap-validation");
 const { calculateAge, normalizeDateOfBirth, normalizeStudentProfile } = require("./student-profile-validation");
 const {
+  MAX_LIVE_ROOM_PARTICIPANTS,
+  MAX_LIVE_CLASS_LEARNERS,
+  MAX_EDUCATOR_BATCH_LEARNERS,
+  normalizeLearnerIds,
+} = require("./live-class-validation");
+const {
   normalizeStudentRewardPolicy,
   studentRewardCatalogDefaults,
   studentRewardChallengeDefinitions,
@@ -66,7 +72,7 @@ const publicPlanOffers = [
   {
     id: "live-learning",
     name: "Live Learning",
-    description: "Small-group teacher-led sessions, subject to educator availability.",
+    description: "Teacher-led live classes for connected learner batches up to 100 participants.",
     amountPaisa: 500000,
     currency: "PKR",
     billingInterval: "monthly",
@@ -796,6 +802,41 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_family_links_tenant_guardian_learner
   ON family_links(tenant_id,guardian_id,learner_id);
 CREATE INDEX IF NOT EXISTS idx_family_links_guardian
   ON family_links(tenant_id, guardian_id, created_at DESC) WHERE revoked_at IS NULL;
+CREATE TABLE IF NOT EXISTS educator_connection_requests (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  teacher_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  learner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  requested_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','declined')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  accepted_at TIMESTAMPTZ,
+  UNIQUE (teacher_id,learner_id)
+);
+CREATE INDEX IF NOT EXISTS idx_educator_connection_requests_teacher
+  ON educator_connection_requests(tenant_id,teacher_id,status,created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_educator_connection_requests_learner
+  ON educator_connection_requests(tenant_id,learner_id,status,created_at DESC);
+CREATE TABLE IF NOT EXISTS educator_batches (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  teacher_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (teacher_id,name)
+);
+CREATE INDEX IF NOT EXISTS idx_educator_batches_teacher
+  ON educator_batches(tenant_id,teacher_id,name);
+CREATE TABLE IF NOT EXISTS educator_batch_members (
+  batch_id UUID NOT NULL REFERENCES educator_batches(id) ON DELETE CASCADE,
+  learner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (batch_id,learner_id)
+);
+CREATE INDEX IF NOT EXISTS idx_educator_batch_members_learner
+  ON educator_batch_members(learner_id,batch_id);
 CREATE TABLE IF NOT EXISTS family_planner_routines (
   id UUID PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -873,6 +914,8 @@ CREATE TABLE IF NOT EXISTS live_classes (
   started_at TIMESTAMPTZ,
   ended_at TIMESTAMPTZ
 );
+ALTER TABLE live_classes
+  ADD COLUMN IF NOT EXISTS batch_id UUID REFERENCES educator_batches(id) ON DELETE SET NULL;
 CREATE TABLE IF NOT EXISTS live_class_participants (
   class_id UUID NOT NULL REFERENCES live_classes(id) ON DELETE CASCADE,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1909,6 +1952,361 @@ async function authenticateToken(token) {
   return result.rows[0] || null;
 }
 
+function getLiveKitConfig() {
+  const liveKitUrl = String(process.env.LIVEKIT_URL || "").trim();
+  const apiKey = String(process.env.LIVEKIT_API_KEY || "").trim();
+  const apiSecret = String(process.env.LIVEKIT_API_SECRET || "").trim();
+  if (!liveKitUrl || !apiKey || !apiSecret) {
+    const error = new Error("Self-hosted LiveKit is not configured. Set LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET.");
+    error.statusCode = 503;
+    throw error;
+  }
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(liveKitUrl);
+  } catch {
+    const error = new Error("LIVEKIT_URL must be a valid ws:// or wss:// address.");
+    error.statusCode = 503;
+    throw error;
+  }
+  if (!["ws:", "wss:"].includes(parsedUrl.protocol)
+      || (isProduction && parsedUrl.protocol !== "wss:")
+      || parsedUrl.username || parsedUrl.password
+      || (parsedUrl.pathname && parsedUrl.pathname !== "/")
+      || parsedUrl.search || parsedUrl.hash) {
+    const error = new Error("LIVEKIT_URL must use wss:// in production and must not contain credentials.");
+    error.statusCode = 503;
+    throw error;
+  }
+  return {
+    liveKitUrl: parsedUrl.toString().replace(/\/$/, ""),
+    apiKey,
+    apiSecret,
+    serviceUrl: `${parsedUrl.protocol === "wss:" ? "https:" : "http:"}//${parsedUrl.host}`,
+  };
+}
+
+function createLiveKitServiceToken(config, roomName = "") {
+  const now = Math.floor(Date.now() / 1000);
+  const video = { roomCreate: true, roomList: true };
+  if (roomName) {
+    video.roomAdmin = true;
+    video.room = roomName;
+  }
+  return jwt.sign(
+    { iss: config.apiKey, sub: "edupilot-server", nbf: now, exp: now + 60, video },
+    config.apiSecret,
+    { algorithm: "HS256" },
+  );
+}
+
+async function liveKitRoomService(config, method, payload) {
+  const response = await fetch(`${config.serviceUrl}/twirp/livekit.RoomService/${method}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${createLiveKitServiceToken(config, payload.room || "")}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) {
+    const error = new Error(`Self-hosted LiveKit ${method} request failed with HTTP ${response.status}.`);
+    error.statusCode = 502;
+    throw error;
+  }
+  return response.json();
+}
+
+async function ensureLiveKitRoom(classId) {
+  const config = getLiveKitConfig();
+  const listed = await liveKitRoomService(config, "ListRooms", { names: [classId] });
+  if (listed.rooms?.some((room) => room.name === classId)) return;
+  await liveKitRoomService(config, "CreateRoom", {
+    name: classId,
+    maxParticipants: MAX_LIVE_ROOM_PARTICIPANTS,
+    emptyTimeout: 14400,
+  });
+}
+
+async function endLiveKitRoom(classId) {
+  const config = getLiveKitConfig();
+  await liveKitRoomService(config, "DeleteRoom", { room: classId });
+}
+
+app.get("/api/live/classes/:classId/token", authenticate, requirePlanEntitlement("live-learning"), requireRole("student", "teacher", "tutor"), async (req, res) => {
+  const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
+  if (!liveClass || liveClass.status !== "live") {
+    return res.status(404).json({ error: "Live class not found or you are not invited." });
+  }
+  const config = getLiveKitConfig();
+  const now = Math.floor(Date.now() / 1000);
+  const token = jwt.sign(
+    {
+      iss: config.apiKey,
+      sub: String(req.user.id),
+      name: req.user.name,
+      nbf: now,
+      exp: now + 4 * 60 * 60,
+      video: {
+        roomJoin: true,
+        room: liveClass.id,
+        canPublish: true,
+        canSubscribe: true,
+        canPublishData: true,
+      },
+    },
+    config.apiSecret,
+    { algorithm: "HS256" },
+  );
+  res.json({ url: config.liveKitUrl, token });
+});
+
+app.get("/api/educator-directory", authenticate, requireRole("student", "parent"), async (req, res) => {
+  if (req.user.account_approval_status !== "approved") {
+    return res.status(403).json({ error: "Account approval is required before requesting an educator connection." });
+  }
+  const educators = await pool.query(
+    `SELECT id,name,role,secondary_role FROM users
+     WHERE tenant_id=$1 AND is_demo=false AND account_approval_status='approved'
+       AND educator_approval_status='approved'
+       AND (role IN ('teacher','tutor') OR secondary_role IN ('teacher','tutor'))
+     ORDER BY name`,
+    [req.user.tenant_id],
+  );
+  const learners = req.user.role === "parent"
+    ? await pool.query(
+      `SELECT u.id,u.name FROM family_links fl
+       JOIN users u ON u.id=fl.learner_id
+       WHERE fl.tenant_id=$1 AND fl.guardian_id=$2 AND fl.revoked_at IS NULL
+         AND u.account_approval_status='approved'
+       ORDER BY u.name`,
+      [req.user.tenant_id, req.user.id],
+    )
+    : { rows: [{ id: req.user.id, name: req.user.name }] };
+  res.json({ educators: educators.rows, learners: learners.rows });
+});
+
+app.get("/api/educator-connections", authenticate, requireRole("student", "parent", "teacher", "tutor"), async (req, res) => {
+  const rows = await pool.query(
+    `SELECT r.id,r.teacher_id,r.learner_id,r.requested_by,r.status,r.created_at,r.accepted_at,
+       t.name AS teacher_name,l.name AS learner_name,requester.name AS requested_by_name,
+       CASE WHEN r.requested_by=r.learner_id THEN 'student' ELSE 'parent' END AS requested_by_role
+     FROM educator_connection_requests r
+     JOIN users t ON t.id=r.teacher_id
+     JOIN users l ON l.id=r.learner_id
+     JOIN users requester ON requester.id=r.requested_by
+     WHERE r.tenant_id=$1 AND (
+       r.teacher_id=$2
+       OR r.learner_id=$2
+       OR ($3='parent' AND EXISTS (
+         SELECT 1 FROM family_links fl
+         WHERE fl.tenant_id=r.tenant_id AND fl.guardian_id=$2
+           AND fl.learner_id=r.learner_id AND fl.revoked_at IS NULL
+       ))
+     )
+     ORDER BY r.created_at DESC`,
+    [req.user.tenant_id, req.user.id, req.user.role],
+  );
+  res.json({ connections: rows.rows });
+});
+
+app.post("/api/educator-connections", authenticate, requireRole("student", "parent"), async (req, res) => {
+  const teacherId = Number(req.body.teacherId);
+  const learnerId = req.user.role === "student" ? req.user.id : Number(req.body.learnerId);
+  if (req.user.account_approval_status !== "approved"
+      || !Number.isInteger(teacherId) || teacherId <= 0
+      || !Number.isInteger(learnerId) || learnerId <= 0) {
+    return res.status(400).json({ error: "Choose an approved educator and learner." });
+  }
+  const educator = await pool.query(
+    `SELECT id FROM users WHERE id=$1 AND tenant_id=$2 AND is_demo=false
+       AND account_approval_status='approved' AND educator_approval_status='approved'
+       AND (role IN ('teacher','tutor') OR secondary_role IN ('teacher','tutor'))`,
+    [teacherId, req.user.tenant_id],
+  );
+  if (!educator.rowCount) return res.status(404).json({ error: "Approved educator not found in your workspace." });
+  const learner = await pool.query(
+    `SELECT id,name FROM users WHERE id=$1 AND tenant_id=$2 AND role='student'
+       AND is_demo=false AND account_approval_status='approved'`,
+    [learnerId, req.user.tenant_id],
+  );
+  if (!learner.rowCount) return res.status(404).json({ error: "Approved learner not found in your workspace." });
+  if (req.user.role === "parent") {
+    const familyLink = await pool.query(
+      `SELECT 1 FROM family_links
+       WHERE tenant_id=$1 AND guardian_id=$2 AND learner_id=$3 AND revoked_at IS NULL`,
+      [req.user.tenant_id, req.user.id, learnerId],
+    );
+    if (!familyLink.rowCount) return res.status(403).json({ error: "You can request connections only for your actively linked learners." });
+  }
+  const inserted = await pool.query(
+    `INSERT INTO educator_connection_requests(id,tenant_id,teacher_id,learner_id,requested_by)
+     VALUES ($1,$2,$3,$4,$5)
+     ON CONFLICT (teacher_id,learner_id) DO UPDATE SET
+       status='pending',requested_by=EXCLUDED.requested_by,created_at=NOW(),updated_at=NOW(),accepted_at=NULL
+     WHERE educator_connection_requests.status='declined'
+     RETURNING id,status`,
+    [crypto.randomUUID(), req.user.tenant_id, teacherId, learnerId, req.user.id],
+  );
+  if (!inserted.rowCount) {
+    return res.status(409).json({ error: "A request or accepted connection already exists for this educator and learner." });
+  }
+  await pool.query(
+    "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3)",
+    [teacherId, "Educator connection request", `${req.user.name} requested a teacher connection for ${learner.rows[0].name}.`],
+  );
+  broadcast({ type: "notification", userId: teacherId });
+  await audit(req, "educator_connection.requested", "educator_connection", inserted.rows[0].id);
+  res.status(201).json({ connection: inserted.rows[0] });
+});
+
+app.put("/api/educator-connections/:connectionId", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const decision = String(req.body.status || "");
+  if (!isUuid(req.params.connectionId) || !["accepted", "declined"].includes(decision)) {
+    return res.status(400).json({ error: "Choose to accept or decline a valid connection request." });
+  }
+  const updated = await pool.query(
+    `UPDATE educator_connection_requests SET status=$1,updated_at=NOW(),
+       accepted_at=CASE WHEN $1='accepted' THEN NOW() ELSE NULL END
+     WHERE id=$2 AND tenant_id=$3 AND teacher_id=$4 AND status='pending'
+     RETURNING id,learner_id,requested_by`,
+    [decision, req.params.connectionId, req.user.tenant_id, req.user.id],
+  );
+  if (!updated.rowCount) return res.status(404).json({ error: "Pending connection request not found for this educator." });
+  const connection = updated.rows[0];
+  const recipients = new Set([connection.requested_by, connection.learner_id]);
+  if (decision === "accepted") {
+    const guardians = await pool.query(
+      `SELECT guardian_id FROM family_links
+       WHERE tenant_id=$1 AND learner_id=$2 AND revoked_at IS NULL`,
+      [req.user.tenant_id, connection.learner_id],
+    );
+    for (const guardian of guardians.rows) recipients.add(guardian.guardian_id);
+  }
+  const notice = decision === "accepted"
+    ? "The teacher accepted your learner connection request."
+    : "The teacher declined your learner connection request.";
+  for (const recipientId of recipients) {
+    await pool.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3)",
+      [recipientId, "Educator connection updated", notice],
+    );
+    broadcast({ type: "notification", userId: recipientId });
+  }
+  await audit(req, `educator_connection.${decision}`, "educator_connection", connection.id);
+  res.json({ connection: { id: connection.id, learnerId: connection.learner_id, status: decision } });
+});
+
+app.get("/api/educator-roster", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const [roster, requests] = await Promise.all([
+    pool.query(
+      `SELECT r.learner_id AS id,u.name,r.accepted_at,
+         COALESCE(json_agg(json_build_object('id',b.id,'name',b.name))
+           FILTER (WHERE b.id IS NOT NULL),'[]'::json) AS batches
+       FROM educator_connection_requests r
+       JOIN users u ON u.id=r.learner_id
+       LEFT JOIN educator_batch_members bm ON bm.learner_id=r.learner_id
+       LEFT JOIN educator_batches b ON b.id=bm.batch_id AND b.teacher_id=r.teacher_id
+       WHERE r.tenant_id=$1 AND r.teacher_id=$2 AND r.status='accepted'
+       GROUP BY r.learner_id,u.name,r.accepted_at
+       ORDER BY u.name`,
+      [req.user.tenant_id, req.user.id],
+    ),
+    pool.query(
+      `SELECT r.id,r.learner_id,u.name AS learner_name,requester.name AS requested_by_name,
+         CASE WHEN r.requested_by=r.learner_id THEN 'student' ELSE 'parent' END AS requested_by_role,
+         r.created_at
+       FROM educator_connection_requests r
+       JOIN users u ON u.id=r.learner_id
+       JOIN users requester ON requester.id=r.requested_by
+       WHERE r.tenant_id=$1 AND r.teacher_id=$2 AND r.status='pending'
+       ORDER BY r.created_at`,
+      [req.user.tenant_id, req.user.id],
+    ),
+  ]);
+  res.json({ students: roster.rows, requests: requests.rows });
+});
+
+app.get("/api/educator-batches", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT b.id,b.name,b.created_at,
+       COALESCE(json_agg(json_build_object('id',u.id,'name',u.name))
+         FILTER (WHERE u.id IS NOT NULL),'[]'::json) AS students
+     FROM educator_batches b
+     LEFT JOIN educator_batch_members bm ON bm.batch_id=b.id
+     LEFT JOIN users u ON u.id=bm.learner_id
+     WHERE b.tenant_id=$1 AND b.teacher_id=$2
+     GROUP BY b.id
+     ORDER BY b.name`,
+    [req.user.tenant_id, req.user.id],
+  );
+  res.json({ batches: result.rows });
+});
+
+async function saveEducatorBatch(req, res, batchId = crypto.randomUUID()) {
+  const name = String(req.body.name || "").trim();
+  const learnerIds = normalizeLearnerIds(req.body.learnerIds, MAX_EDUCATOR_BATCH_LEARNERS);
+  if (!name || name.length > 80 || learnerIds === null) {
+    return res.status(400).json({ error: "Enter a batch name and choose up to 100 connected learners." });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const connected = await client.query(
+      `SELECT learner_id FROM educator_connection_requests
+       WHERE tenant_id=$1 AND teacher_id=$2 AND status='accepted' AND learner_id=ANY($3::int[])`,
+      [req.user.tenant_id, req.user.id, learnerIds],
+    );
+    if (connected.rowCount !== learnerIds.length) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Every batch member must have an accepted connection to this educator." });
+    }
+    if (req.method === "POST") {
+      await client.query(
+        "INSERT INTO educator_batches(id,tenant_id,teacher_id,name) VALUES ($1,$2,$3,$4)",
+        [batchId, req.user.tenant_id, req.user.id, name],
+      );
+    } else {
+      const updated = await client.query(
+        `UPDATE educator_batches SET name=$1,updated_at=NOW()
+         WHERE id=$2 AND tenant_id=$3 AND teacher_id=$4 RETURNING id`,
+        [name, batchId, req.user.tenant_id, req.user.id],
+      );
+      if (!updated.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ error: "Batch not found for this educator." });
+      }
+      await client.query("DELETE FROM educator_batch_members WHERE batch_id=$1", [batchId]);
+    }
+    if (learnerIds.length) {
+      await client.query(
+        `INSERT INTO educator_batch_members(batch_id,learner_id)
+         SELECT $1,selected.learner_id FROM unnest($2::int[]) AS selected(learner_id)`,
+        [batchId, learnerIds],
+      );
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if (error.code === "23505") return res.status(409).json({ error: "A batch with this name already exists." });
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, `educator_batch.${req.method === "POST" ? "created" : "updated"}`, "educator_batch", batchId);
+  res.status(req.method === "POST" ? 201 : 200).json({ batch: { id: batchId, name, learnerIds } });
+}
+
+app.post("/api/educator-batches", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  await saveEducatorBatch(req, res);
+});
+
+app.put("/api/educator-batches/:batchId", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  if (!isUuid(req.params.batchId)) return res.status(400).json({ error: "Invalid batch id." });
+  await saveEducatorBatch(req, res, req.params.batchId);
+});
+
 function getSessionToken(headers) {
   const authorization = headers.authorization || "";
   if (authorization.startsWith("Bearer ")) return authorization.slice(7);
@@ -2137,7 +2535,6 @@ async function leaveLiveClassSocket(socket, classId) {
        WHERE class_id=$1 AND user_id=$2 AND left_at IS NULL`,
       [classId, user.id, seconds],
     );
-    broadcastLiveClass(classId, { type: "live-class-peer-left", classId, userId: user.id });
   }
 }
 
@@ -6399,9 +6796,11 @@ app.use("/api/live", authenticate, requirePlanEntitlement("live-learning"));
 app.get("/api/live/classes", authenticate, requireRole("student", "parent", "teacher", "tutor", "admin", "system"), async (req, res) => {
   const result = await pool.query(
     `SELECT c.id,c.title,c.subject,c.scheduled_at,c.duration_minutes,c.status,c.teacher_id,
+       c.batch_id,b.name AS batch_name,
        u.name AS teacher_name, (c.teacher_id=$2) AS is_teacher
      FROM live_classes c
      JOIN users u ON u.id=c.teacher_id
+     LEFT JOIN educator_batches b ON b.id=c.batch_id
      LEFT JOIN live_class_participants p ON p.class_id=c.id AND p.user_id=$2
      WHERE c.tenant_id=$1 AND (c.teacher_id=$2 OR p.user_id IS NOT NULL OR $3 IN ('admin','system')
        OR ($3='parent' AND EXISTS (
@@ -6420,47 +6819,69 @@ app.post("/api/live/classes", authenticate, requireRole("teacher", "tutor"), asy
   const subject = String(req.body.subject || "").trim();
   const scheduledAt = new Date(req.body.scheduledAt);
   const durationMinutes = Number(req.body.durationMinutes);
-  const invitedEmails = Array.isArray(req.body.studentEmails)
-    ? [...new Set(req.body.studentEmails.map((email) => String(email).trim().toLowerCase()).filter(Boolean))]
-    : [];
+  const learnerIds = normalizeLearnerIds(req.body.studentIds, MAX_LIVE_CLASS_LEARNERS);
+  const batchId = req.body.batchId ? String(req.body.batchId) : null;
   if (!title || title.length > 120 || !subject || subject.length > 80
       || Number.isNaN(scheduledAt.getTime()) || scheduledAt.getTime() < Date.now() - 60000
       || scheduledAt.getTime() > Date.now() + 366 * 24 * 60 * 60 * 1000
       || !Number.isInteger(durationMinutes) || durationMinutes < 15 || durationMinutes > 180
-      || invitedEmails.length > 5
-      || invitedEmails.some((email) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
-    return res.status(400).json({ error: "Enter a valid class title, subject, future date, 15–180 minute duration, and up to five student email addresses." });
+      || learnerIds === null
+      || (batchId && !isUuid(batchId))) {
+    return res.status(400).json({ error: "Enter a valid class title, subject, future date, 15–180 minute duration, and up to 99 learners plus the teacher." });
   }
   const classId = crypto.randomUUID();
   const client = await pool.connect();
   let students = [];
   try {
     await client.query("BEGIN");
-    if (invitedEmails.length) {
+    let selectedLearnerIds = learnerIds;
+    if (batchId) {
       const roster = await client.query(
-        `SELECT id,email FROM users WHERE tenant_id=$1 AND role='student'
-         AND account_approval_status='approved' AND lower(email)=ANY($2::text[])`,
-        [req.user.tenant_id, invitedEmails],
+        `SELECT b.id,bm.learner_id FROM educator_batches b
+         LEFT JOIN educator_batch_members bm ON bm.batch_id=b.id
+         WHERE b.id=$1 AND b.tenant_id=$2 AND b.teacher_id=$3`,
+        [batchId, req.user.tenant_id, req.user.id],
       );
-      if (roster.rowCount !== invitedEmails.length) {
+      if (!roster.rowCount) {
         await client.query("ROLLBACK");
-        return res.status(400).json({ error: "Every invited email must belong to an approved student in your workspace." });
+        return res.status(404).json({ error: "Batch not found for this educator." });
+      }
+      selectedLearnerIds = [...new Set([...selectedLearnerIds, ...roster.rows.map((row) => row.learner_id).filter(Boolean).map(Number)])];
+    }
+    if (selectedLearnerIds.length > MAX_LIVE_CLASS_LEARNERS) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "A live class supports up to 99 learners plus the teacher (100 participants total)." });
+    }
+    if (selectedLearnerIds.length) {
+      const roster = await client.query(
+        `SELECT u.id,u.name FROM users u
+         JOIN educator_connection_requests r ON r.learner_id=u.id AND r.teacher_id=$2
+           AND r.tenant_id=$1 AND r.status='accepted'
+         WHERE u.tenant_id=$1 AND u.role='student' AND u.account_approval_status='approved'
+           AND u.id=ANY($3::int[])`,
+        [req.user.tenant_id, req.user.id, selectedLearnerIds],
+      );
+      if (roster.rowCount !== selectedLearnerIds.length) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: "Every invited learner must have an accepted connection to this educator." });
       }
       students = roster.rows;
     }
     await client.query(
-      `INSERT INTO live_classes(id,tenant_id,teacher_id,title,subject,scheduled_at,duration_minutes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [classId, req.user.tenant_id, req.user.id, title, subject, scheduledAt, durationMinutes],
+      `INSERT INTO live_classes(id,tenant_id,teacher_id,title,subject,scheduled_at,duration_minutes,batch_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [classId, req.user.tenant_id, req.user.id, title, subject, scheduledAt, durationMinutes, batchId],
     );
-    for (const student of students) {
+    if (students.length) {
       await client.query(
-        "INSERT INTO live_class_participants(class_id,user_id,invited_by) VALUES ($1,$2,$3)",
-        [classId, student.id, req.user.id],
+        `INSERT INTO live_class_participants(class_id,user_id,invited_by)
+         SELECT $1,selected.student_id,$3 FROM unnest($2::int[]) AS selected(student_id)`,
+        [classId, students.map((student) => student.id), req.user.id],
       );
       await client.query(
-        "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3)",
-        [student.id, "Live class scheduled", `${title} · ${scheduledAt.toLocaleString()}`],
+        `INSERT INTO notifications(user_id,title,body)
+         SELECT selected.student_id,$2,$3 FROM unnest($1::int[]) AS selected(student_id)`,
+        [students.map((student) => student.id), "Live class scheduled", `${title} · ${scheduledAt.toLocaleString()}`],
       );
     }
     await client.query("COMMIT");
@@ -6470,7 +6891,7 @@ app.post("/api/live/classes", authenticate, requireRole("teacher", "tutor"), asy
   } finally {
     client.release();
   }
-  await audit(req, "live_class.create", "live_class", classId, { invitedCount: students.length });
+  await audit(req, "live_class.create", "live_class", classId, { invitedCount: students.length, batchId });
   for (const student of students) {
     broadcast({ type: "notification", userId: student.id, notification: { title: "Live class scheduled", body: title } });
   }
@@ -6511,6 +6932,8 @@ app.post("/api/live/classes/:classId/status", authenticate, requireRole("teacher
   if (nextStatus === "ended" && liveClass.status !== "live") {
     return res.status(409).json({ error: "Only a live class can be ended." });
   }
+  if (nextStatus === "live") await ensureLiveKitRoom(liveClass.id);
+  if (nextStatus === "ended") await endLiveKitRoom(liveClass.id);
   const updated = await pool.query(
     `UPDATE live_classes SET status=$1,
        started_at=CASE WHEN $1='live' THEN NOW() ELSE started_at END,
@@ -6655,16 +7078,6 @@ app.put("/api/live/classes/:classId/resources/:kind", authenticate, requireRole(
     [liveClass.id, ownerId, kind, JSON.stringify(content), req.user.id],
   );
   res.json({ saved: true, updatedAt: result.rows[0].updated_at });
-});
-
-app.get("/api/live/ice-config", authenticate, requireRole("student", "teacher", "tutor"), (req, res) => {
-  const turnUrl = String(process.env.TURN_URL || "").trim();
-  const sharedSecret = String(process.env.TURN_SHARED_SECRET || "").trim();
-  if (!turnUrl || !sharedSecret) return res.json({ iceServers: [] });
-  const expiry = Math.floor(Date.now() / 1000) + 15 * 60;
-  const username = `${expiry}:${req.user.id}`;
-  const credential = crypto.createHmac("sha1", sharedSecret).update(username).digest("base64");
-  res.json({ iceServers: [{ urls: turnUrl.split(",").map((url) => url.trim()).filter(Boolean), username, credential }] });
 });
 
 const learningUuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -10249,6 +10662,7 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
     );
     const storedProfile = {
       dateOfBirth: profile.dateOfBirth,
+      ...(profile.gender ? { gender: profile.gender } : {}),
       academicProfile: profile.academicProfile,
       hasProfilePhoto: false,
       leaderboardDisplayName: profile.leaderboardOptIn ? profile.leaderboardDisplayName : "",
@@ -11462,6 +11876,10 @@ app.get("/app.js", (req, res) => {
   res.set("Cache-Control", "no-store");
   res.sendFile(path.join(__dirname, "app.js"));
 });
+app.get("/livekit-client.js", (req, res) => {
+  res.set("Cache-Control", "public, max-age=3600");
+  res.sendFile(path.join(__dirname, "node_modules", "livekit-client", "dist", "livekit-client.umd.js"));
+});
 app.get("/styles.css", (req, res) => {
   res.set("Cache-Control", "no-store");
   res.sendFile(path.join(__dirname, "styles.css"));
@@ -11563,8 +11981,8 @@ wss.on("connection", (socket, request) => {
             );
             const activeUserIds = new Set(joined.rows.map((row) => Number(row.user_id)));
             activeUserIds.add(user.id);
-            if (activeUserIds.size > 6) {
-              joinError = "This small-group room has reached its six-person limit.";
+            if (activeUserIds.size > MAX_LIVE_ROOM_PARTICIPANTS) {
+              joinError = "This live class has reached its 100-participant limit.";
             } else {
               await client.query(
                 `INSERT INTO live_class_attendance(class_id,user_id)
@@ -11591,16 +12009,7 @@ wss.on("connection", (socket, request) => {
         session.liveRooms.add(classId);
         const startKey = `${classId}:${user.id}`;
         if (!liveRoomStartTimes.has(startKey)) liveRoomStartTimes.set(startKey, Date.now());
-        const roomPeers = [...clients].filter(([peerSocket, peerSession]) =>
-          peerSocket !== socket && peerSession.user.id !== user.id && peerSession.liveRooms.has(classId));
-        const peers = [...new Map(roomPeers.map(([, peerSession]) =>
-          [peerSession.user.id, { id: peerSession.user.id, name: peerSession.user.name }])).values()];
-        socket.send(JSON.stringify({ type: "live-class-joined", classId, peers }));
-        broadcastLiveClass(classId, {
-          type: "live-class-peer-joined",
-          classId,
-          peer: { id: user.id, name: user.name },
-        }, socket);
+        socket.send(JSON.stringify({ type: "live-class-joined", classId }));
       } else if (message.type === "live-class-heartbeat") {
         const classId = String(message.classId || "");
         if (session.liveRooms.has(classId)) {
@@ -11611,37 +12020,6 @@ wss.on("connection", (socket, request) => {
         }
       } else if (message.type === "live-class-leave") {
         await leaveLiveClassSocket(socket, String(message.classId || ""));
-      } else if (message.type === "live-class-signal") {
-        const classId = String(message.classId || "");
-        const targetUserId = Number(message.targetUserId);
-        const signalType = String(message.signalType || "");
-        const payload = message.payload;
-        if (!session.liveRooms.has(classId) || !Number.isInteger(targetUserId)
-            || !["offer", "answer", "ice"].includes(signalType)
-            || !payload || typeof payload !== "object"
-            || Buffer.byteLength(JSON.stringify(payload), "utf8") > 12000) {
-          socket.send(JSON.stringify({ type: "live-class-error", classId, message: "Invalid classroom signaling message." }));
-          return;
-        }
-        const roomStatus = await pool.query(
-          "SELECT status FROM live_classes WHERE id=$1 AND tenant_id=$2",
-          [classId, user.tenant_id],
-        );
-        if (roomStatus.rows[0]?.status !== "live") {
-          socket.send(JSON.stringify({ type: "live-class-error", classId, message: "This classroom is no longer live." }));
-          return;
-        }
-        const target = [...clients].find(([peerSocket, peerSession]) =>
-          peerSocket !== socket && peerSession.user.id === targetUserId && peerSession.liveRooms.has(classId));
-        if (target && target[0].readyState === WebSocket.OPEN) {
-          target[0].send(JSON.stringify({
-            type: "live-class-signal",
-            classId,
-            fromUserId: user.id,
-            signalType,
-            payload,
-          }));
-        }
       } else if (message.type === "live-class-operation") {
         const classId = String(message.classId || "");
         const kind = String(message.kind || "");
@@ -11727,9 +12105,6 @@ const staleLiveAttendanceTimer = setInterval(async () => {
        RETURNING class_id,user_id`,
     );
     for (const attendance of stale.rows) {
-      broadcastLiveClass(attendance.class_id, {
-        type: "live-class-peer-left", classId: attendance.class_id, userId: attendance.user_id,
-      });
       for (const [socket, session] of clients) {
         if (session.user.id === attendance.user_id && session.liveRooms?.delete(attendance.class_id)) {
           socket.close(1011, "Live classroom heartbeat expired.");

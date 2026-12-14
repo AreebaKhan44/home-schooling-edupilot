@@ -5390,6 +5390,44 @@ textarea:focus-visible {
   color: #64748b;
 }
 
+.live-student-picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+  max-height: 280px;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid #e8edf4;
+  border-radius: 12px;
+}
+
+.live-student-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.live-student-option[hidden] {
+  display: none;
+}
+
+.educator-batch-card {
+  padding: 12px 0;
+  border-bottom: 1px solid #e8edf4;
+}
+
+.educator-batch-card > summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.educator-batch-form {
+  margin-top: 12px;
+}
+
 .live-media-controls {
   display: flex;
   flex-wrap: wrap;
@@ -6150,6 +6188,27 @@ button.support-option {
   display: grid;
   gap: 12px;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.custom-academic-fields {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+}
+
+.custom-academic-fields[hidden] {
+  display: none;
+}
+
+.custom-academic-fields legend {
+  padding: 0 6px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 700;
 }
 
 .mock-field {

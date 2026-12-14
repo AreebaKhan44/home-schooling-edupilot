@@ -23,6 +23,7 @@ test("calculates age correctly before and on a birthday", () => {
 test("normalizes the parent-provided academic profile and explicit leaderboard consent", () => {
   const input = {
     dateOfBirth: "2014-06-15",
+    gender: "female",
     board: "Sindh Board",
     curriculum: "Local",
     grade: "5",
@@ -33,8 +34,10 @@ test("normalizes the parent-provided academic profile and explicit leaderboard c
   };
   const profile = normalizeStudentProfile(input);
   assert.deepEqual(profile.academicProfile.subjects, ["Mathematics", "English"]);
+  assert.equal(profile.gender, "female");
   assert.equal(profile.leaderboardOptIn, true);
   assert.equal(normalizeStudentProfile({ ...input, dateOfBirth: "2030-01-01" }), null);
   assert.equal(normalizeStudentProfile({ ...input, leaderboardDisplayName: "" }), null);
+  assert.equal(normalizeStudentProfile({ ...input, gender: "unknown" }), null);
   assert.equal(normalizeStudentProfile({ ...input, leaderboardOptIn: "false", leaderboardDisplayName: "" }).leaderboardOptIn, false);
 });

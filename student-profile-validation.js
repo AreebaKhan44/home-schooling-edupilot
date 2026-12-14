@@ -20,6 +20,7 @@ function calculateAge(dateOfBirth, today = new Date()) {
 
 function normalizeStudentProfile(input = {}) {
   const dateOfBirth = normalizeDateOfBirth(input.dateOfBirth);
+  const gender = String(input.gender || "").trim();
   const board = String(input.board || "").trim();
   const curriculum = String(input.curriculum || "").trim();
   const grade = String(input.grade || "").trim();
@@ -30,7 +31,8 @@ function normalizeStudentProfile(input = {}) {
     .filter(Boolean))];
   const leaderboardDisplayName = String(input.leaderboardDisplayName || "").trim();
   const leaderboardOptIn = input.leaderboardOptIn === "true";
-  if (!dateOfBirth || !board || board.length > 120 || !curriculum || curriculum.length > 120
+  if (!dateOfBirth || (gender && !["female", "male"].includes(gender))
+      || !board || board.length > 120 || !curriculum || curriculum.length > 120
       || !grade || grade.length > 40 || academicYear.length > 20 || subjects.length < 1
       || subjects.length > 20 || subjects.some((subject) => subject.length > 80)
       || (leaderboardOptIn && (leaderboardDisplayName.length < 2 || leaderboardDisplayName.length > 40))
@@ -39,6 +41,7 @@ function normalizeStudentProfile(input = {}) {
   }
   return {
     dateOfBirth,
+    ...(gender ? { gender } : {}),
     academicProfile: {
       board,
       curriculum,
