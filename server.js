@@ -2051,7 +2051,7 @@ async function endLiveKitRoom(classId) {
   await liveKitRoomService(config, "DeleteRoom", { room: classId });
 }
 
-app.get("/api/live/classes/:classId/token", authenticate, requirePlanEntitlement("live-learning"), requireRole("student", "teacher", "tutor"), async (req, res) => {
+app.get("/api/live/classes/:classId/token", authenticate, requireRole("student", "teacher", "tutor"), async (req, res) => {
   const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
   if (!liveClass || liveClass.status !== "live") {
     return res.status(404).json({ error: "Live class not found or you are not invited." });
@@ -2412,39 +2412,6 @@ function requireRealSuperAdmin(req, res, next) {
   next();
 }
 
-async function accountHasPlanEntitlement(user, planCode) {
-  const result = await pool.query(
-    `SELECT EXISTS (
-       SELECT 1
-       FROM plan_subscriptions s
-       WHERE s.tenant_id=$1 AND s.plan_code=$2 AND s.status='active'
-         AND s.starts_at<=NOW() AND s.ends_at>NOW()
-         AND (
-           s.user_id=$3
-           OR ($4='student' AND EXISTS (
-             SELECT 1 FROM family_links f
-             WHERE f.tenant_id=$1 AND f.guardian_id=s.user_id AND f.learner_id=$3
-               AND f.revoked_at IS NULL
-           ))
-       )
-     ) AS entitled`,
-    [user.tenant_id, planCode, user.id, user.role],
-  );
-  return result.rows[0].entitled;
-}
-
-function requirePlanEntitlement(planCode) {
-  return async (req, res, next) => {
-    if (!["parent", "student"].includes(req.user.role)) return next();
-    if (await accountHasPlanEntitlement(req.user, planCode)) return next();
-    return res.status(403).json({
-      error: `An active ${publicPlanOfferById.get(planCode)?.name ?? "subscription"} plan is required for this feature.`,
-      code: "plan_required",
-      planCode,
-    });
-  };
-}
-
 const familyPlannerRoutineCategories = new Set(["Learning", "Reading", "Movement", "Break", "Family time", "Other"]);
 const familyPlannerGoalCategories = new Set(["Study hours", "Lesson completion", "Homework", "Reading", "Offline activity", "Wellbeing"]);
 const familyPlannerExpenseCategories = new Set(["Books and materials", "Tutor", "Trips and transport", "Activities", "Other"]);
@@ -2701,7 +2668,7 @@ function getAiConfiguration() {
 
 async function requestAiCompletion(systemPrompt, conversation) {
   if (!aiApiKey) {
-    throw new AIProviderError("AI is not configured. Set AI_API_KEY on the server and restart EduPilot.", 503);
+    throw new AIProviderError("The AI service is currently unavailable. Try again later.", 503);
   }
   let aiResponse;
   try {
@@ -2724,17 +2691,17 @@ async function requestAiCompletion(systemPrompt, conversation) {
     });
   } catch (error) {
     console.error("AI provider connection failed:", error.message);
-    throw new AIProviderError("The AI provider could not be reached. Check the server endpoint and network, then try again.");
+    throw new AIProviderError("The AI service could not be reached. Try again later.");
   }
   if (!aiResponse.ok) {
     console.error(`AI provider returned HTTP ${aiResponse.status}.`);
     if (aiResponse.status === 401 || aiResponse.status === 403) {
-      throw new AIProviderError("The AI provider rejected its credentials. Check AI_API_KEY and the provider account.");
+      throw new AIProviderError("The AI service could not process this request. Try again later.");
     }
     if (aiResponse.status === 429) {
-      throw new AIProviderError("The AI provider quota or rate limit was reached. Check your provider account and try again.");
+      throw new AIProviderError("The AI service is busy. Try again later.");
     }
-    throw new AIProviderError(`The AI provider returned an error (HTTP ${aiResponse.status}). Check the configured model and endpoint.`);
+    throw new AIProviderError("The AI service returned an error. Try again later.");
   }
   let aiJson;
   try {
@@ -2744,7 +2711,7 @@ async function requestAiCompletion(systemPrompt, conversation) {
   }
   const response = aiJson.choices?.[0]?.message?.content || aiJson.response || aiJson.message;
   if (typeof response !== "string" || !response.trim()) {
-    throw new AIProviderError("The AI provider returned no text response. Check that the selected model supports chat completions.");
+    throw new AIProviderError("The AI service returned an empty response. Try again later.");
   }
   return response.trim().slice(0, 8000);
 }
@@ -5658,10 +5625,14 @@ app.get("/api/family/insights", authenticate, requireRole("parent"), async (req,
                AND attempt.status='teacher_reviewed') AS reviewed_assessments,
             (SELECT COUNT(*)::int FROM schoolwork_recipients recipient
              JOIN schoolwork_items item ON item.id=recipient.item_id AND item.tenant_id=recipient.tenant_id
+             JOIN users author ON author.id=item.created_by AND author.is_demo=false
+            JOIN learning_courses course ON course.id=item.course_id AND course.tenant_id=item.tenant_id
+            JOIN users course_author ON course_author.id=course.created_by AND course_author.is_demo=false
              WHERE recipient.tenant_id=$1 AND recipient.learner_id=learner.id
                AND item.status='published') AS assigned_schoolwork
      FROM family_links link
      JOIN users learner ON learner.id=link.learner_id AND learner.tenant_id=link.tenant_id
+       AND learner.is_demo=false
        AND learner.role='student' AND learner.account_approval_status='approved'
      WHERE link.tenant_id=$1 AND link.guardian_id=$2 AND link.revoked_at IS NULL
      ORDER BY learner.name`,
@@ -6152,7 +6123,7 @@ app.get("/api/family/leaderboard-consent", authenticate, requireRole("parent"), 
      FROM family_links f
      JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id AND u.role='student'
      LEFT JOIN student_reward_accounts a ON a.user_id=u.id AND a.tenant_id=u.tenant_id
-     WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.revoked_at IS NULL
+     WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.revoked_at IS NULL AND u.is_demo=false
      ORDER BY f.created_at DESC`,
     [req.user.tenant_id, req.user.id],
   );
@@ -6623,7 +6594,7 @@ async function findAccessibleLiveClass(classId, user) {
   return result.rows[0] || null;
 }
 
-app.use("/api/live", authenticate, requirePlanEntitlement("live-learning"));
+app.use("/api/live", authenticate);
 
 app.get("/api/live/classes", authenticate, requireRole("student", "parent", "teacher", "tutor", "admin", "system"), async (req, res) => {
   const result = await pool.query(
@@ -6634,10 +6605,12 @@ app.get("/api/live/classes", authenticate, requireRole("student", "parent", "tea
      JOIN users u ON u.id=c.teacher_id
      LEFT JOIN educator_batches b ON b.id=c.batch_id
      LEFT JOIN live_class_participants p ON p.class_id=c.id AND p.user_id=$2
-     WHERE c.tenant_id=$1 AND (c.teacher_id=$2 OR p.user_id IS NOT NULL OR $3 IN ('admin','system')
+     WHERE c.tenant_id=$1 AND u.is_demo=false
+       AND (c.teacher_id=$2 OR p.user_id IS NOT NULL OR $3 IN ('admin','system')
        OR ($3='parent' AND EXISTS (
          SELECT 1 FROM family_links fl
          JOIN live_class_participants cp ON cp.class_id=c.id AND cp.user_id=fl.learner_id
+         JOIN users learner ON learner.id=fl.learner_id AND learner.is_demo=false
          WHERE fl.tenant_id=c.tenant_id AND fl.guardian_id=$2 AND fl.revoked_at IS NULL
        )))
      ORDER BY c.scheduled_at DESC`,
@@ -6980,7 +6953,7 @@ app.get("/api/public/site-content", async (req, res) => {
     pages,
     planOffers: publicPlanOffers,
     paymentInstructions: jazzcashCheckoutEnabled
-      ? "Complete payment in the JazzCash sandbox. Access begins only after the server verifies the signed payment response."
+      ? "Complete payment in the JazzCash sandbox. A verified payment is saved to your subscription and invoice history."
       : jazzcashPaymentInstructions,
     onlineCheckoutEnabled: jazzcashCheckoutEnabled,
   });
@@ -7103,7 +7076,7 @@ app.patch("/api/admin/public-site/inquiries/:inquiryId", authenticate, requireRo
   res.json({ inquiry: result.rows[0] });
 });
 
-app.use("/api/learning", authenticate, requirePlanEntitlement("academy-core"));
+app.use("/api/learning", authenticate);
 
 app.get("/api/learning/courses", authenticate, async (req, res) => {
   const result = await pool.query(
@@ -7499,8 +7472,9 @@ app.get("/api/learning/roster", authenticate, requireRole("teacher", "tutor", "a
      FROM learning_courses c
      JOIN learning_enrollments e ON e.course_id=c.id AND e.tenant_id=c.tenant_id
      JOIN users u ON u.id=e.learner_id AND u.tenant_id=c.tenant_id
+     JOIN users creator ON creator.id=c.created_by AND creator.is_demo=false
      WHERE c.tenant_id=$1 AND c.status='published'
-       AND u.role='student' AND u.account_approval_status='approved'
+       AND u.role='student' AND u.account_approval_status='approved' AND u.is_demo=false
        AND ($2 IN ('admin','system') OR EXISTS (
          SELECT 1 FROM learning_course_staff s
          WHERE s.course_id=c.id AND s.staff_user_id=$3
@@ -7515,24 +7489,39 @@ app.get("/api/academy/operations/overview", authenticate, requireRole("admin", "
   const result = await pool.query(
     `SELECT
        (SELECT COUNT(*)::int FROM users WHERE tenant_id=$1 AND role='student'
-          AND account_approval_status='approved') AS learners,
+          AND account_approval_status='approved' AND is_demo=false) AS learners,
        (SELECT COUNT(*)::int FROM users WHERE tenant_id=$1 AND role IN ('teacher','tutor')
-          AND account_approval_status='approved') AS educators,
-       (SELECT COUNT(*)::int FROM learning_courses WHERE tenant_id=$1 AND status='published') AS published_courses,
+          AND account_approval_status='approved' AND is_demo=false) AS educators,
+       (SELECT COUNT(*)::int FROM learning_courses c WHERE c.tenant_id=$1 AND c.status='published'
+          AND NOT EXISTS (SELECT 1 FROM users creator WHERE creator.id=c.created_by AND creator.is_demo=true)) AS published_courses,
        (SELECT COUNT(*)::int FROM learning_enrollments e
           JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
-          WHERE e.tenant_id=$1 AND e.status='active') AS active_enrollments,
+          JOIN users creator ON creator.id=c.created_by AND creator.is_demo=false
+          JOIN users learner ON learner.id=e.learner_id AND learner.tenant_id=e.tenant_id
+          WHERE e.tenant_id=$1 AND e.status='active' AND learner.is_demo=false) AS active_enrollments,
        (SELECT COUNT(*)::int FROM learning_assessment_attempts a
-          WHERE a.tenant_id=$1 AND a.status IN ('pending_review','needs_revision')) AS pending_assessment_reviews,
+          JOIN learning_assessments assessment ON assessment.id=a.assessment_id AND assessment.tenant_id=a.tenant_id
+          JOIN learning_courses c ON c.id=assessment.course_id AND c.tenant_id=assessment.tenant_id
+          JOIN users creator ON creator.id=c.created_by AND creator.is_demo=false
+          JOIN users learner ON learner.id=a.learner_id AND learner.tenant_id=a.tenant_id
+          WHERE a.tenant_id=$1 AND a.status IN ('pending_review','needs_revision')
+            AND learner.is_demo=false) AS pending_assessment_reviews,
        (SELECT COUNT(*)::int FROM schoolwork_submissions s
           JOIN schoolwork_items i ON i.id=s.item_id AND i.tenant_id=$1
-          WHERE s.status='submitted') AS pending_schoolwork_reviews,
-       (SELECT COUNT(*)::int FROM learning_curriculum_objectives
-          WHERE tenant_id=$1 AND status='in_review')
-       + (SELECT COUNT(*)::int FROM learning_question_bank
-          WHERE tenant_id=$1 AND status='in_review')
-       + (SELECT COUNT(*)::int FROM learning_assessment_blueprints
-          WHERE tenant_id=$1 AND status='in_review') AS pending_academic_approvals`,
+          JOIN users author ON author.id=i.created_by AND author.is_demo=false
+          JOIN learning_courses c ON c.id=i.course_id AND c.tenant_id=i.tenant_id
+          JOIN users creator ON creator.id=c.created_by AND creator.is_demo=false
+          JOIN users learner ON learner.id=s.learner_id
+          WHERE s.status='submitted' AND learner.is_demo=false) AS pending_schoolwork_reviews,
+       (SELECT COUNT(*)::int FROM learning_curriculum_objectives o
+          JOIN users author ON author.id=o.created_by
+          WHERE o.tenant_id=$1 AND o.status='in_review' AND author.is_demo=false)
+       + (SELECT COUNT(*)::int FROM learning_question_bank q
+          JOIN users author ON author.id=q.created_by
+          WHERE q.tenant_id=$1 AND q.status='in_review' AND author.is_demo=false)
+       + (SELECT COUNT(*)::int FROM learning_assessment_blueprints b
+          JOIN users author ON author.id=b.created_by
+          WHERE b.tenant_id=$1 AND b.status='in_review' AND author.is_demo=false) AS pending_academic_approvals`,
     [req.user.tenant_id],
   );
   res.json({ overview: result.rows[0] });
@@ -9150,6 +9139,8 @@ async function querySchoolworkRecords(req, kind = null, gradedOnly = false) {
             ),'[]'::jsonb) AS submission_files
      FROM schoolwork_items i
      JOIN learning_courses c ON c.id=i.course_id AND c.tenant_id=i.tenant_id
+     JOIN users creator ON creator.id=i.created_by AND creator.is_demo=false
+     JOIN users course_creator ON course_creator.id=c.created_by AND course_creator.is_demo=false
      JOIN schoolwork_recipients r ON r.item_id=i.id AND r.tenant_id=i.tenant_id
      JOIN users u ON u.id=r.learner_id
      LEFT JOIN LATERAL (
@@ -9161,6 +9152,7 @@ async function querySchoolworkRecords(req, kind = null, gradedOnly = false) {
        LIMIT 1
      ) latest ON TRUE
      WHERE i.tenant_id=$1 AND i.status='published'
+       AND u.is_demo=false
        AND ($4::text IS NULL OR i.kind=$4)
        AND (NOT $5::boolean OR latest.status='graded')
        AND (
@@ -9588,9 +9580,6 @@ app.get("/api/ai/status", authenticate, (req, res) => {
     configured: configuration.configured,
     provider: configuration.provider,
     model: configuration.configured ? configuration.model : null,
-    setup: configuration.configured
-      ? "AI provider credentials are configured on the server."
-      : "Set AI_API_KEY in the server environment and restart EduPilot.",
   });
 });
 
@@ -9717,7 +9706,7 @@ app.post("/api/recommendations", authenticate, rateLimit({
     recommendation = JSON.parse(jsonText);
   } catch {
     console.error("AI recommendation provider returned invalid JSON.");
-    throw new AIProviderError("The AI provider returned an invalid recommendation. Try again or check the configured model.");
+    throw new AIProviderError("The AI service returned an invalid recommendation. Try again later.");
   }
   const allowedDifficulties = ["Foundational", "Guided", "Practice", "Stretch"];
   const allowedPriorities = ["Low", "Medium", "High"];
@@ -9727,7 +9716,7 @@ app.post("/api/recommendations", authenticate, rateLimit({
       !allowedDifficulties.includes(recommendation.difficulty) ||
       !allowedPriorities.includes(recommendation.priority) ||
       !Number.isInteger(recommendation.minutes) || recommendation.minutes < 5 || recommendation.minutes > 60) {
-    throw new AIProviderError("The AI provider returned an incomplete recommendation. Try again or check the configured model.");
+    throw new AIProviderError("The AI service returned an incomplete recommendation. Try again later.");
   }
   recommendation = {
     ...recommendation,
@@ -9874,7 +9863,7 @@ app.post("/api/checkout", authenticate, requireRole("parent"), async (req, res) 
   res.status(201).json({
     invoice: result.rows[0],
     checkout,
-    message: "Invoice created. Complete the JazzCash sandbox checkout; access activates only after the signed payment response is verified.",
+    message: "Invoice created. Complete the JazzCash sandbox checkout; verified payments are saved to subscription and invoice history.",
   });
 });
 
@@ -10004,7 +9993,6 @@ app.get("/api/plan-subscriptions", authenticate, requireRole("parent"), async (r
 const familyPlannerAccess = [
   authenticate,
   requireRole("parent"),
-  requirePlanEntitlement("family-home-school"),
 ];
 
 app.get("/api/family/planner", ...familyPlannerAccess, async (req, res) => {
@@ -10015,7 +10003,8 @@ app.get("/api/family/planner", ...familyPlannerAccess, async (req, res) => {
          r.is_active AS "isActive",r.learner_id AS "learnerId",u.name AS "learnerName",
          r.created_at AS "createdAt"
        FROM family_planner_routines r LEFT JOIN users u ON u.id=r.learner_id
-       WHERE r.tenant_id=$1 AND r.user_id=$2 ORDER BY r.is_active DESC,r.time_of_day,r.created_at DESC`,
+       WHERE r.tenant_id=$1 AND r.user_id=$2 AND (r.learner_id IS NULL OR u.is_demo=false)
+       ORDER BY r.is_active DESC,r.time_of_day,r.created_at DESC`,
       [req.user.tenant_id, req.user.id],
     ),
     pool.query(
@@ -10023,7 +10012,8 @@ app.get("/api/family/planner", ...familyPlannerAccess, async (req, res) => {
          g.support_note AS "supportNote",g.status,g.learner_id AS "learnerId",
          u.name AS "learnerName",g.created_at AS "createdAt"
        FROM family_planner_goals g LEFT JOIN users u ON u.id=g.learner_id
-       WHERE g.tenant_id=$1 AND g.user_id=$2 ORDER BY g.created_at DESC`,
+       WHERE g.tenant_id=$1 AND g.user_id=$2 AND (g.learner_id IS NULL OR u.is_demo=false)
+       ORDER BY g.created_at DESC`,
       [req.user.tenant_id, req.user.id],
     ),
     pool.query(
@@ -10031,7 +10021,8 @@ app.get("/api/family/planner", ...familyPlannerAccess, async (req, res) => {
          e.expense_date AS "expenseDate",e.note,e.learner_id AS "learnerId",
          u.name AS "learnerName",e.created_at AS "createdAt"
        FROM family_planner_expenses e LEFT JOIN users u ON u.id=e.learner_id
-       WHERE e.tenant_id=$1 AND e.user_id=$2 ORDER BY e.expense_date DESC,e.created_at DESC`,
+       WHERE e.tenant_id=$1 AND e.user_id=$2 AND (e.learner_id IS NULL OR u.is_demo=false)
+       ORDER BY e.expense_date DESC,e.created_at DESC`,
       [req.user.tenant_id, req.user.id],
     ),
     pool.query(
@@ -10039,13 +10030,14 @@ app.get("/api/family/planner", ...familyPlannerAccess, async (req, res) => {
          a.duration_minutes AS "durationMinutes",a.note,a.status,
          a.learner_id AS "learnerId",u.name AS "learnerName",a.created_at AS "createdAt"
        FROM family_planner_activities a LEFT JOIN users u ON u.id=a.learner_id
-       WHERE a.tenant_id=$1 AND a.user_id=$2 ORDER BY a.starts_at DESC,a.created_at DESC`,
+       WHERE a.tenant_id=$1 AND a.user_id=$2 AND (a.learner_id IS NULL OR u.is_demo=false)
+       ORDER BY a.starts_at DESC,a.created_at DESC`,
       [req.user.tenant_id, req.user.id],
     ),
     pool.query(
       `SELECT u.id,u.name
        FROM family_links f JOIN users u ON u.id=f.learner_id
-       WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.revoked_at IS NULL
+       WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.revoked_at IS NULL AND u.is_demo=false
        ORDER BY f.created_at DESC`,
       [req.user.tenant_id, req.user.id],
     ),
@@ -10385,7 +10377,7 @@ app.get("/api/family/learners", authenticate, requireRole("parent"), async (req,
      JOIN users u ON u.id=f.learner_id
      LEFT JOIN family_account_applications a ON a.user_id=u.id AND a.role='student'
      LEFT JOIN student_profile_certificates c ON c.student_id=u.id AND c.tenant_id=f.tenant_id
-     WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.revoked_at IS NULL
+     WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.revoked_at IS NULL AND u.is_demo=false
      GROUP BY f.id,u.id,a.profile
      ORDER BY f.created_at DESC`,
     [req.user.tenant_id, req.user.id],
@@ -11329,29 +11321,36 @@ app.get("/api/audit", authenticate, requireRole("admin", "system"), async (req, 
 app.get("/api/analytics/summary", authenticate, async (req, res) => {
   if (["admin", "system"].includes(req.user.role)) {
     const [users, evidence, attempts, schoolwork, files, learning, courseAttempts, content] = await Promise.all([
-      pool.query("SELECT COUNT(*)::int count FROM users WHERE tenant_id=$1", [req.user.tenant_id]),
+      pool.query("SELECT COUNT(*)::int count FROM users WHERE tenant_id=$1 AND is_demo=false", [req.user.tenant_id]),
       pool.query(
         `SELECT COUNT(*)::int count,COALESCE(AVG(e.score),0) average,
                 COALESCE(SUM(e.time_minutes),0)::int minutes
          FROM learning_evidence e JOIN users u ON u.id=e.user_id
-         WHERE u.tenant_id=$1 AND e.verification_status='teacher_reviewed'`,
+         WHERE u.tenant_id=$1 AND u.is_demo=false AND e.verification_status='teacher_reviewed'`,
         [req.user.tenant_id],
       ),
       pool.query(
         `SELECT COUNT(*)::int count,COALESCE(AVG(a.score),0) average
-         FROM exam_attempts a JOIN users u ON u.id=a.user_id WHERE u.tenant_id=$1`,
+         FROM exam_attempts a JOIN users u ON u.id=a.user_id
+         WHERE u.tenant_id=$1 AND u.is_demo=false`,
         [req.user.tenant_id],
       ),
       pool.query(
-        `SELECT COUNT(DISTINCT i.id)::int items,COUNT(s.id)::int submissions
+        `SELECT COUNT(DISTINCT i.id) FILTER (WHERE author.is_demo=false)::int items,
+                COUNT(s.id) FILTER (WHERE author.is_demo=false AND submitter.is_demo=false)::int submissions
          FROM schoolwork_items i
+         JOIN learning_courses course ON course.id=i.course_id AND course.tenant_id=i.tenant_id
+         JOIN users course_author ON course_author.id=course.created_by
          LEFT JOIN schoolwork_submissions s ON s.item_id=i.id
-         WHERE i.tenant_id=$1`,
+         LEFT JOIN users author ON author.id=i.created_by
+         LEFT JOIN users submitter ON submitter.id=s.learner_id
+         WHERE i.tenant_id=$1 AND course_author.is_demo=false`,
         [req.user.tenant_id],
       ),
       pool.query(
         `SELECT COUNT(*)::int total
-         FROM uploads f WHERE f.tenant_id=$1
+         FROM uploads f JOIN users owner ON owner.id=f.user_id
+         WHERE f.tenant_id=$1 AND owner.is_demo=false
            AND NOT EXISTS (
              SELECT 1 FROM admin_applications a
              WHERE f.id IN (
@@ -11365,22 +11364,30 @@ app.get("/api/analytics/summary", authenticate, async (req, res) => {
                 COUNT(DISTINCT e.course_id)::int courses,
                 COUNT(p.lesson_id) FILTER (WHERE p.status='completed')::int completed_lessons
          FROM learning_enrollments e
+         JOIN users learner ON learner.id=e.learner_id AND learner.tenant_id=e.tenant_id
+         JOIN learning_courses course ON course.id=e.course_id AND course.tenant_id=e.tenant_id
+         JOIN users creator ON creator.id=course.created_by AND creator.is_demo=false
          LEFT JOIN learning_lesson_progress p ON p.learner_id=e.learner_id
            AND p.lesson_id IN (SELECT id FROM learning_lessons WHERE course_id=e.course_id)
-         WHERE e.tenant_id=$1 AND e.status='active'`,
+         WHERE e.tenant_id=$1 AND e.status='active' AND learner.is_demo=false`,
         [req.user.tenant_id],
       ),
       pool.query(
         `SELECT COUNT(*)::int attempts,
                 COUNT(*) FILTER (WHERE a.status='teacher_reviewed')::int reviewed
          FROM learning_assessment_attempts a
-         WHERE a.tenant_id=$1`,
+         JOIN learning_assessments assessment ON assessment.id=a.assessment_id AND assessment.tenant_id=a.tenant_id
+         JOIN learning_courses course ON course.id=assessment.course_id AND course.tenant_id=assessment.tenant_id
+         JOIN users creator ON creator.id=course.created_by AND creator.is_demo=false
+         JOIN users learner ON learner.id=a.learner_id AND learner.tenant_id=a.tenant_id
+         WHERE a.tenant_id=$1 AND learner.is_demo=false`,
         [req.user.tenant_id],
       ),
       pool.query(
         `SELECT COUNT(*)::int total,
                 COUNT(*) FILTER (WHERE status='pending_review')::int pending
-         FROM content_intake_items WHERE tenant_id=$1`,
+         FROM content_intake_items item JOIN users author ON author.id=item.created_by
+         WHERE item.tenant_id=$1 AND author.is_demo=false`,
         [req.user.tenant_id],
       ),
     ]);
@@ -11407,11 +11414,16 @@ app.get("/api/analytics/summary", authenticate, async (req, res) => {
   }
   const [evidence, attempts, learning, learningAttempts] = await Promise.all([
     pool.query(
-      "SELECT COALESCE(AVG(score),0) avg_score,COUNT(*) evidence_count,COALESCE(SUM(time_minutes),0)::int total_minutes FROM learning_evidence WHERE user_id=$1 AND verification_status='teacher_reviewed'",
+      `SELECT COALESCE(AVG(e.score),0) avg_score,COUNT(*) evidence_count,
+              COALESCE(SUM(e.time_minutes),0)::int total_minutes
+       FROM learning_evidence e JOIN users learner ON learner.id=e.user_id
+       WHERE e.user_id=$1 AND learner.is_demo=false AND e.verification_status='teacher_reviewed'`,
       [req.user.id],
     ),
     pool.query(
-      "SELECT COALESCE(AVG(score),0) avg_exam_score,COUNT(*) exam_count FROM exam_attempts WHERE user_id=$1",
+      `SELECT COALESCE(AVG(a.score),0) avg_exam_score,COUNT(*) exam_count
+       FROM exam_attempts a JOIN users learner ON learner.id=a.user_id
+       WHERE a.user_id=$1 AND learner.is_demo=false`,
       [req.user.id],
     ),
     pool.query(
@@ -11419,9 +11431,11 @@ app.get("/api/analytics/summary", authenticate, async (req, res) => {
               COUNT(p.lesson_id) FILTER (WHERE p.status='completed')::int completed_lessons
        FROM learning_enrollments e
        JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
+       JOIN users creator ON creator.id=c.created_by AND creator.is_demo=false
+       JOIN users learner ON learner.id=e.learner_id AND learner.tenant_id=e.tenant_id
        LEFT JOIN learning_lesson_progress p ON p.learner_id=e.learner_id
          AND p.lesson_id IN (SELECT id FROM learning_lessons WHERE course_id=e.course_id)
-       WHERE e.tenant_id=$2 AND e.status='active' AND (
+       WHERE e.tenant_id=$2 AND e.status='active' AND learner.is_demo=false AND (
          e.learner_id=$1
          OR ($3='parent' AND EXISTS (
            SELECT 1 FROM family_links f WHERE f.tenant_id=$2 AND f.guardian_id=$1
@@ -11441,7 +11455,9 @@ app.get("/api/analytics/summary", authenticate, async (req, res) => {
        FROM learning_assessment_attempts a
        JOIN learning_assessments s ON s.id=a.assessment_id AND s.tenant_id=a.tenant_id
        JOIN learning_courses c ON c.id=s.course_id AND c.tenant_id=s.tenant_id
-       WHERE a.tenant_id=$2 AND (
+       JOIN users creator ON creator.id=c.created_by AND creator.is_demo=false
+       JOIN users learner ON learner.id=a.learner_id AND learner.tenant_id=a.tenant_id
+       WHERE a.tenant_id=$2 AND learner.is_demo=false AND (
          a.learner_id=$1
          OR ($3='parent' AND EXISTS (
            SELECT 1 FROM family_links f WHERE f.tenant_id=$2 AND f.guardian_id=$1
@@ -11748,11 +11764,6 @@ wss.on("connection", (socket, request) => {
         const classId = String(message.classId || "");
         if (!isRealtimeLiveUser(user) || !isUuid(classId)) {
           socket.send(JSON.stringify({ type: "live-class-error", classId, message: "This account cannot join that live class." }));
-          return;
-        }
-        if (["parent", "student"].includes(user.role)
-          && !await accountHasPlanEntitlement(user, "live-learning")) {
-          socket.send(JSON.stringify({ type: "live-class-error", classId, message: "An active Live Learning plan is required to join classes." }));
           return;
         }
         if (session.liveRooms.has(classId)) return;

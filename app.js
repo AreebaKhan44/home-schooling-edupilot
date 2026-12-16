@@ -1978,7 +1978,7 @@ function renderStudentGamificationPage(route, state) {
     return `<section class="panel"><h2>Student account required</h2><p>Sign in as a student to view persisted XP, purchases, and leaderboard records.</p><a class="button button-primary" href="#student-login">Student sign in</a></section>`;
   }
   if (!studentRewardSnapshot) {
-    return '<section class="panel"><p role="status">Loading your saved rewards…</p></section>';
+    return renderLoadingPanel("Loading your saved rewards…");
   }
   if (route === "challenges") {
     return `<div class="sample-banner">${icon("shield")}<span>Progress updates from published lesson completions and assessment submissions. Rewards are not grades or verified mastery.</span></div>${renderStudentRewardsPanel(state, true)}<section class="panel student-challenges-panel">${cardHeader("Learning challenges", '<span class="subtle-label">LIVE COURSE ACTIVITY</span>')}<div class="student-challenge-grid">${renderStudentChallengeCards()}</div></section>`;
@@ -2038,7 +2038,7 @@ async function renderSignedInStudentLeaderboard() {
   const routeAtStart = window.location.hash.slice(1);
   const title = "Learning community";
   const subtitle = "CONSENT-GATED GLOBAL XP LEADERBOARD";
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading the signed-in learner leaderboard…</p></section>', title, subtitle);
+  app.innerHTML = renderShell(renderLoadingPanel("Loading the signed-in learner leaderboard…"), title, subtitle);
   try {
     const { learners } = await edupilotApi.request("/api/student-rewards/leaderboard");
     if (window.location.hash.slice(1) !== routeAtStart) return;
@@ -2153,7 +2153,7 @@ async function renderOperationsAnalyticsPage(route = "analytics-overview") {
     ? "Recorded learning progress"
     : route === "analytics-studio" ? "PostgreSQL analytics detail" : "Learning and operations analytics";
   const subtitle = "DATABASE AGGREGATES · ACCOUNT OR TENANT SCOPE · NO PREDICTIONS";
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading recorded analytics…</p></section>', title, subtitle);
+  app.innerHTML = renderShell(renderLoadingPanel("Loading recorded analytics…"), title, subtitle);
   try {
     const data = await edupilotApi.request("/api/analytics/summary");
     const isTenant = data.scope === "tenant-aggregate";
@@ -2367,7 +2367,7 @@ async function renderLearningExperienceService() {
   const route = "learning-experience-hub";
   const title = specScreenByRoute[route]?.title ?? "Learning experiences";
   const subtitle = "ACCOUNT-PERSISTED ACTIVITIES · TENANT-SHARED DISCUSSIONS";
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading learning experience records…</p></section>', title, subtitle);
+  app.innerHTML = renderShell(renderLoadingPanel("Loading learning experience records…"), title, subtitle);
   try {
     const data = await edupilotApi.request("/api/operations/records?route=learning-experience-hub");
     if (window.location.hash.slice(1) !== route) return;
@@ -2534,7 +2534,7 @@ async function renderAssessmentIntelligenceService() {
   const app = document.querySelector("#app");
   const route = "assessment-intelligence";
   const title = specScreenByRoute[route]?.title ?? "Assessment intelligence";
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading recorded assessment data…</p></section>', title, "RECORDED COURSE ASSESSMENTS");
+  app.innerHTML = renderShell(renderLoadingPanel("Loading recorded assessment data…"), title, "RECORDED COURSE ASSESSMENTS");
   try {
     const data = await edupilotApi.request("/api/learning/assessment-intelligence");
     if (window.location.hash.slice(1) !== route) return;
@@ -2636,7 +2636,7 @@ async function renderFamilyInsightsService() {
     app.innerHTML = renderShell('<section class="panel"><h2>Parent access required</h2><p>Family insights are available only to a signed-in parent with linked learners.</p></section>', title, "PRIVATE FAMILY DATA");
     return;
   }
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading linked family records…</p></section>', title, "PRIVATE FAMILY DATA · LIVE SCHOOLWORK AND ASSESSMENTS");
+  app.innerHTML = renderShell(renderLoadingPanel("Loading linked family records…"), title, "PRIVATE FAMILY DATA · LIVE SCHOOLWORK AND ASSESSMENTS");
   try {
     const data = await edupilotApi.request("/api/family/insights");
     if (window.location.hash.slice(1) !== route) return;
@@ -2703,6 +2703,97 @@ function renderParentLearningSummary(learning, live) {
   const plannedPlans = learning.planItems.length;
   const completedActivities = Number(learning.lessonCompleted) + completedPlans;
   return `<section class="panel parent-weekly-insights">${cardHeader("Weekly learning snapshot", '<span class="subtle-label">SESSION ACTIVITY · DEMO</span>')}<div class="report-stat-row"><div><strong>${completedActivities}</strong><span>Lesson and plan activities complete</span></div><div><strong>${learning.practiceAnswers.length}</strong><span>Practice responses · not graded</span></div><div><strong>${escapeHtml(live.equationsAttendance)}</strong><span>Sample class attendance</span></div></div><div class="parent-suggestion"><span class="recommendation-icon">${icon("sparkles")}</span><div><strong>AI learning recommendations</strong><p>Generate a suggestion from a learner-stated goal and available teacher-reviewed evidence.</p></div><a class="secondary-button" href="#recommendation-center">Open AI recommendations ${icon("arrow")}</a></div><p class="demo-disclaimer">${plannedPlans} study-plan activities currently recorded. These session actions are not verified academic evidence.</p></section>`;
+}
+
+async function renderParentDashboardPage(route) {
+  const app = document.querySelector("#app");
+  const routeAtStart = window.location.hash.slice(1);
+  const homeSchool = route === "home-parent-dashboard";
+  const title = homeSchool ? "Home School family overview" : "Parent & family overview";
+  const subtitle = "LIVE FAMILY RECORDS · PRIVATE TO YOUR ACCOUNT";
+  if (currentApiUser()?.role !== "parent") {
+    app.innerHTML = renderShell(
+      '<section class="panel home-gate"><h2>Parent account required</h2><p>Sign in with a parent account to view linked learners and family activity.</p><a class="button button-primary" href="#parent-login">Parent sign in</a></section>',
+      title,
+      "PRIVATE FAMILY DATA",
+    );
+    return;
+  }
+  app.innerHTML = renderShell(renderLoadingPanel("Loading your family records…"), title, subtitle);
+  try {
+    const [learnersData, insightsData, plannerData, classesData, schoolworkData] = await Promise.all([
+      edupilotApi.request("/api/family/learners"),
+      edupilotApi.request("/api/family/insights"),
+      edupilotApi.request("/api/family/planner"),
+      edupilotApi.request("/api/live/classes"),
+      edupilotApi.request("/api/schoolwork"),
+    ]);
+    if (window.location.hash.slice(1) !== routeAtStart) return;
+
+    const learners = learnersData.learners ?? [];
+    const learnerInsights = insightsData.learners ?? [];
+    const activeLearners = learners.filter((learner) => learner.account_approval_status === "approved");
+    const now = Date.now();
+    const formatDate = (value) => {
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? "Time not recorded" : date.toLocaleString();
+    };
+    const allSessions = [
+      ...(classesData.classes ?? [])
+        .filter((item) => item.status === "live" || (new Date(item.scheduled_at).getTime() >= now && item.status !== "cancelled"))
+        .map((item) => ({
+          title: item.title,
+          detail: `${item.subject} · ${item.teacher_name} · ${formatDate(item.scheduled_at)}`,
+          status: item.status === "live" ? "Live now" : "Scheduled",
+          time: new Date(item.scheduled_at).getTime(),
+        })),
+      ...(plannerData.activities ?? [])
+        .filter((item) => new Date(item.startsAt).getTime() >= now && !["completed", "cancelled"].includes(item.status))
+        .map((item) => ({
+          title: item.title,
+          detail: `${item.learnerName || "Family activity"} · ${formatDate(item.startsAt)}`,
+          status: item.status || "Planned",
+          time: new Date(item.startsAt).getTime(),
+        })),
+    ].sort((a, b) => a.time - b.time);
+    const sessions = allSessions.slice(0, 5);
+    const routines = (plannerData.routines ?? []).filter((item) => item.isActive);
+    const workItems = [...(schoolworkData.items ?? [])]
+      .sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime())
+      .slice(0, 5);
+    const learnerRows = learners.map((learner) => {
+      const status = learner.account_approval_status || "approved";
+      const statusLabel = status === "approved" ? "Active" : status.replaceAll("_", " ");
+      const learnerInsight = learnerInsights.find((item) => String(item.learnerId) === String(learner.learner_id));
+      return `<article class="spec-record"><span class="spec-record-mark">${icon("users")}</span><span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${escapeHtml(learner.relationship)} · ${learnerInsight?.assignedSchoolwork ?? 0} assigned item(s) · ${learnerInsight?.pendingAssessments ?? 0} assessment review(s) pending</small></span><span class="status-chip ${status === "approved" ? "status-complete" : "status-progress"}">${escapeHtml(statusLabel)}</span></article>`;
+    }).join("");
+    const sessionRows = sessions.map((item) => `<article class="spec-record"><span class="spec-record-mark">${icon("calendar")}</span><span class="spec-record-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.detail)}</small></span><span class="status-chip ${item.status === "Live now" ? "status-complete" : "status-progress"}">${escapeHtml(item.status)}</span></article>`).join("");
+    const routineRows = routines.slice(0, 5).map((item) => `<article class="spec-record"><span class="spec-record-mark">${icon("clock")}</span><span class="spec-record-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.learnerName || "Family routine")} · ${escapeHtml((item.weekdays ?? []).join(", ") || "Days not set")} · ${escapeHtml(item.timeOfDay || "Time not set")}</small></span><span class="status-chip status-progress">Active routine</span></article>`).join("");
+    const workRows = workItems.map((item) => `<article class="spec-record"><span class="spec-record-mark">${icon("clipboard")}</span><span class="spec-record-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.learner_name)} · ${escapeHtml(item.course_title)} · Due ${escapeHtml(formatDate(item.due_at))}</small></span><span class="status-chip ${item.submission_status === "graded" ? "status-complete" : "status-progress"}">${escapeHtml(item.submission_status || "Not submitted")}</span></article>`).join("");
+    const activeGoals = learnerInsights.reduce((total, item) => total + Number(item.activeGoals || 0), 0);
+    const assignedItems = (schoolworkData.items ?? []).length;
+    const context = homeSchool
+      ? "This overview combines linked learner accounts, family planner entries, scheduled classes, and published schoolwork. Only saved records are shown."
+      : "Counts and schedules come from linked learner accounts, the family planner, live classes, and published schoolwork. Only saved records are shown.";
+    const content = `<div class="sample-banner">${icon("shield")}<span>${escapeHtml(context)}</span></div>
+      <div class="spec-stats">
+        <article class="spec-stat-card"><strong>${activeLearners.length}</strong><small>Active linked learners</small></article>
+        <article class="spec-stat-card"><strong>${assignedItems}</strong><small>Published schoolwork items</small></article>
+        <article class="spec-stat-card"><strong>${activeGoals}</strong><small>Active family goals</small></article>
+        <article class="spec-stat-card"><strong>${allSessions.length}</strong><small>Upcoming sessions and activities</small></article>
+      </div>
+      <section class="panel">${cardHeader("Linked learner accounts", '<a class="text-link" href="#family-setup">Manage learners ' + icon("arrow") + "</a>")}<div class="spec-record-list">${learnerRows || '<p class="empty-state">No learners are linked to this parent account yet.</p>'}</div></section>
+      <div class="dashboard-grid">
+        <section class="panel">${cardHeader("Upcoming classes and family activities", '<a class="text-link" href="#live-classes">Open classes ' + icon("arrow") + "</a>")}<div class="spec-record-list">${sessionRows || '<p class="empty-state">No upcoming classes or planned family activities.</p>'}</div></section>
+        <section class="panel">${cardHeader("Active family routines", '<a class="text-link" href="#family-planner">Open planner ' + icon("arrow") + "</a>")}<div class="spec-record-list">${routineRows || '<p class="empty-state">No active routines have been saved.</p>'}</div></section>
+      </div>
+      <section class="panel">${cardHeader("Published assignments and exams", '<a class="text-link" href="#exams-reports">Open schoolwork ' + icon("arrow") + "</a>")}<div class="spec-record-list">${workRows || '<p class="empty-state">No published schoolwork is assigned to linked learners.</p>'}</div></section>
+      <div class="spec-record-actions"><a class="secondary-button" href="#family-insights">Open family learning insights ${icon("arrow")}</a><a class="secondary-button" href="#parent-report">View reviewed marks ${icon("arrow")}</a><a class="secondary-button" href="#invoices">View invoices ${icon("arrow")}</a></div>`;
+    app.innerHTML = renderShell(content, title, subtitle);
+  } catch (error) {
+    if (window.location.hash.slice(1) !== routeAtStart) return;
+    app.innerHTML = renderShell(`<section class="panel"><h2>Family dashboard unavailable</h2><p role="alert">${escapeHtml(error.message)}</p><button class="secondary-button" type="button" data-action="reload-workspace">Try again</button></section>`, title, "PRIVATE FAMILY DATA");
+  }
 }
 
 function summarizeCourseEnrollmentRequests(requests = {}) {
@@ -2902,7 +2993,7 @@ function renderParentPortalPage(route) {
   const homeFamilyOverview = `<section class="panel unified-home-family">${cardHeader("Home School family learning", '<span class="subtle-label">SAME PARENT PORTAL</span>')}<p>Use the same family portal to manage home-learning setup, consent, a guardian-approved plan, weekly activities, portfolio and exam-pathway guidance.</p><div class="home-family-status"><span class="status-chip status-progress">${escapeHtml(home.enrollmentStatus)}</span><span class="status-chip ${home.ilpStatus === "Approved" ? "status-complete" : "status-locked"}">Plan · ${escapeHtml(home.ilpStatus)}</span><span class="status-chip status-locked">${home.blocks.filter((block) => block.status === "Complete").length} / ${home.blocks.length} sample activities done</span></div><div class="spec-record-actions"><a class="secondary-button" href="#home-parent-dashboard">Home learning overview ${icon("arrow")}</a><a class="secondary-button" href="#home-reports">Family reports ${icon("arrow")}</a><a class="secondary-button" href="#home-exams">Exam pathways ${icon("arrow")}</a></div></section>`;
   const activePlans = billing.subscriptions.filter((subscription) => subscription.status === "active");
   const activePlanNames = activePlans.map((subscription) => subscription.plan).join(", ");
-  const dashboard = `<div class="sample-banner">${icon("shield")}<span>Learner progress and class activity shown here are illustrative; payment status is account-backed from sandbox verification or Finance-verified legacy invoices.</span></div><section class="panel family-header"><span class="avatar avatar-student">AS</span><span><small>LINKED LEARNER · GRADE 9 · SINDH BOARD</small><h2>${learnerName}</h2><p>${linkedNotice}</p></span><span class="status-chip ${state.learnerLinked ? "status-complete" : "status-locked"}">${state.learnerLinked ? "Linked demo learner" : "Not linked"}</span></section>${state.learnerLinked ? `<div class="spec-stats"><article class="spec-stat-card"><span class="spec-stat-icon stat-blue">${icon("chart")}</span><strong>${learning.lessonCompleted ? "1" : "0"}</strong><small>Lessons completed</small></article><article class="spec-stat-card"><span class="spec-stat-icon stat-teal">${icon("video")}</span><strong>${escapeHtml(live.equationsAttendance)}</strong><small>Equations clinic attendance</small></article><article class="spec-stat-card"><span class="spec-stat-icon stat-gold">${icon("credit")}</span><strong>${escapeHtml(activePlanNames || (billing.loading ? "Loading" : "No active plan"))}</strong><small>Active plan entitlements</small></article></div><div class="dashboard-grid">${progress}<section class="panel">${cardHeader("Family actions")}<div class="spec-record-list"><div class="spec-record"><span class="spec-record-mark">${icon("calendar")}</span><span class="spec-record-copy"><strong>Next class · Equations clinic</strong><small>Fri, Oct 16 · 4:30 PM PKT · sample schedule</small></span><span class="status-chip ${live.equationsAttendance === "Attended · sample" ? "status-complete" : "status-progress"}">${escapeHtml(live.equationsAttendance)}</span><a class="icon-button record-link" href="#live-classes" aria-label="Open class calendar">${icon("arrow")}</a></div><div class="spec-record"><span class="spec-record-mark">${icon("credit")}</span><span class="spec-record-copy"><strong>${escapeHtml(activePlanNames || "No active plan")}</strong><small>Online payments activate after a signed success response; prior manual invoices still require Finance verification.</small></span><a class="icon-button record-link" href="#plan-subscription" aria-label="Review plans">${icon("arrow")}</a></div></div><div class="spec-record-actions"><a class="secondary-button" href="#parent-report">Open family report ${icon("arrow")}</a><a class="secondary-button" href="#invoices">View invoices ${icon("arrow")}</a></div></section></div>` : `<section class="panel"><h2>Link a learner to view family information</h2><p>Use the child access screen to link the sample learner. No real identity or relationship is verified.</p><a class="button button-primary" href="#family-setup">Manage demo learner link ${icon("arrow")}</a></section>`}`;
+  const dashboard = `<div class="sample-banner">${icon("shield")}<span>Learner progress and class activity shown here are illustrative; payment status is account-backed from sandbox verification or Finance-verified legacy invoices.</span></div><section class="panel family-header"><span class="avatar avatar-student">AS</span><span><small>LINKED LEARNER · GRADE 9 · SINDH BOARD</small><h2>${learnerName}</h2><p>${linkedNotice}</p></span><span class="status-chip ${state.learnerLinked ? "status-complete" : "status-locked"}">${state.learnerLinked ? "Linked demo learner" : "Not linked"}</span></section>${state.learnerLinked ? `<div class="spec-stats"><article class="spec-stat-card"><span class="spec-stat-icon stat-blue">${icon("chart")}</span><strong>${learning.lessonCompleted ? "1" : "0"}</strong><small>Lessons completed</small></article><article class="spec-stat-card"><span class="spec-stat-icon stat-teal">${icon("video")}</span><strong>${escapeHtml(live.equationsAttendance)}</strong><small>Equations clinic attendance</small></article><article class="spec-stat-card"><span class="spec-stat-icon stat-gold">${icon("credit")}</span><strong>${escapeHtml(activePlanNames || (billing.loading ? "Loading" : "No subscription record"))}</strong><small>Plan subscriptions</small></article></div><div class="dashboard-grid">${progress}<section class="panel">${cardHeader("Family actions")}<div class="spec-record-list"><div class="spec-record"><span class="spec-record-mark">${icon("calendar")}</span><span class="spec-record-copy"><strong>Next class · Equations clinic</strong><small>Fri, Oct 16 · 4:30 PM PKT · sample schedule</small></span><span class="status-chip ${live.equationsAttendance === "Attended · sample" ? "status-complete" : "status-progress"}">${escapeHtml(live.equationsAttendance)}</span><a class="icon-button record-link" href="#live-classes" aria-label="Open class calendar">${icon("arrow")}</a></div><div class="spec-record"><span class="spec-record-mark">${icon("credit")}</span><span class="spec-record-copy"><strong>${escapeHtml(activePlanNames || "No subscription record")}</strong><small>Verified payments are recorded in billing history and do not control feature access.</small></span><a class="icon-button record-link" href="#plan-subscription" aria-label="Review plans">${icon("arrow")}</a></div></div><div class="spec-record-actions"><a class="secondary-button" href="#parent-report">Open family report ${icon("arrow")}</a><a class="secondary-button" href="#invoices">View invoices ${icon("arrow")}</a></div></section></div>` : `<section class="panel"><h2>Link a learner to view family information</h2><p>Use the child access screen to link the sample learner. No real identity or relationship is verified.</p><a class="button button-primary" href="#family-setup">Manage demo learner link ${icon("arrow")}</a></section>`}`;
   const report = `<div class="sample-banner">${icon("shield")}<span>This report is assembled from session demo activity and fictional schedule data. It is not verified academic evidence.</span></div>${state.learnerLinked ? `<section class="panel family-header"><span class="avatar avatar-student">AS</span><span><small>LEARNER · GRADE 9 · SINDH BOARD</small><h2>${learnerName}</h2><p>Family learning report · session snapshot</p></span><span class="status-chip status-progress">Demo report</span></section><div class="dashboard-grid">${progress}<section class="panel">${cardHeader("Classes and attendance")}<div class="spec-record-list"><div class="spec-record"><span class="spec-record-mark">${icon("check")}</span><span class="spec-record-copy"><strong>Algebra foundations</strong><small>Tue, Oct 13 · sample attendance</small></span><span class="status-chip status-complete">Attended · sample</span></div><div class="spec-record"><span class="spec-record-mark">${icon(live.equationsAttendance === "Attended · sample" ? "check" : "calendar")}</span><span class="spec-record-copy"><strong>Equations clinic</strong><small>Fri, Oct 16 · 4:30 PM PKT · sample</small></span><span class="status-chip ${live.equationsAttendance === "Attended · sample" ? "status-complete" : "status-progress"}">${escapeHtml(live.equationsAttendance)}</span></div></div><a class="secondary-button report-message" href="#live-classes">Open class calendar ${icon("arrow")}</a></section></div><section class="panel">${cardHeader("Study plan activity")}<div class="spec-record-list">${learning.planItems.length ? learning.planItems.map((item) => `<div class="spec-record"><span class="spec-record-mark">${icon("calendar")}</span><span class="spec-record-copy"><strong>${escapeHtml(item.day)} · ${escapeHtml(item.topic)}</strong><small>${escapeHtml(item.minutes)} minutes · added in student demo</small></span><span class="status-chip ${item.status === "Complete" ? "status-complete" : "status-progress"}">${escapeHtml(item.status)}</span></div>`).join("") : '<p class="empty-state">No custom study-plan activities added to this account.</p>'}</div><a class="secondary-button" href="#study-plan">Review learner study plan ${icon("arrow")}</a></section>` : '<section class="panel"><p>No learner is linked. Add a demo learner link to view a family report.</p><a class="button button-primary" href="#family-setup">Manage learner link</a></section>'}`;
   const familySetup = `<div class="sample-banner">${icon("shield")}<span>This simulated link is only for the prototype. It does not verify a guardian identity, relationship, consent, or real child account.</span></div><section class="panel family-link-panel">${cardHeader("Child access and learner link", '<span class="subtle-label">LOCAL DEMO · NO INVITATION SENT</span>')}<div class="spec-record"><span class="spec-record-mark">${icon("users")}</span><span class="spec-record-copy"><strong>${learnerName}</strong><small>Grade 9 · Sindh Board · fictional learner profile</small></span><span class="status-chip ${state.learnerLinked ? "status-complete" : "status-locked"}">${state.learnerLinked ? "Linked" : "Not linked"}</span></div><form class="mock-form parent-demo-form" data-form="parent-demo" data-parent-flow="link-learner"><div class="mock-fields"><label class="mock-field"><span>Learner profile</span><select name="learner" required><option value="Ayaan Siddiqui">Ayaan Siddiqui · Grade 9 (demo)</option></select></label><label class="mock-field"><span>Relationship</span><select name="relationship" required><option value="">Choose relationship</option><option>Parent / guardian (demo)</option></select></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">${state.learnerLinked ? "Confirm demo link" : "Link demo learner"} ${icon("arrow")}</button></div></form>${state.learnerLinked ? '<div class="spec-record-actions"><button class="secondary-button" type="button" data-parent-action="unlink-learner">Remove demo link</button></div>' : ""}</section>`;
   const planOfferCards = billing.offers.map((offer) => `
@@ -2914,7 +3005,9 @@ function renderParentPortalPage(route) {
       <button class="button button-primary" type="button" data-action="purchase-public-plan" data-offer-id="${escapeHtml(offer.id)}" ${billing.onlineCheckoutEnabled ? "" : "disabled"}>${billing.onlineCheckoutEnabled ? "Pay with JazzCash sandbox" : "Sandbox checkout not configured"} ${icon("arrow")}</button>
       <p class="mock-feedback" role="status" aria-live="polite"></p>
     </article>`).join("");
-  const planOfferContent = planOfferCards || `<p class="empty-state">${billing.loading ? "Loading available plans…" : "Plan offers could not be loaded."}</p>`;
+  const planOfferContent = planOfferCards || (billing.loading
+    ? renderLoadingState("Loading available plans…")
+    : '<p class="empty-state">Plan offers could not be loaded.</p>');
   const billingError = billing.error ? `<p class="inline-feedback" role="status">${escapeHtml(billing.error)} <button class="secondary-button" type="button" data-action="reload-parent-billing">Try again</button></p>` : "";
   const subscriptionRows = billing.subscriptions.map((subscription) => `
     <article class="spec-record">
@@ -2922,8 +3015,8 @@ function renderParentPortalPage(route) {
       <span class="spec-record-copy"><strong>${escapeHtml(subscription.plan)}</strong><small>${escapeHtml(new Date(subscription.startsAt).toLocaleDateString())} - ${escapeHtml(new Date(subscription.endsAt).toLocaleDateString())}</small></span>
       <span class="status-chip ${subscription.status === "active" ? "status-complete" : "status-locked"}">${escapeHtml(subscription.status)}</span>
     </article>`).join("");
-  const plans = `<div class="sample-banner">${icon("shield")}<span>Local JazzCash sandbox payments are verified on the server before a one-month plan subscription activates. Each plan unlocks only its named feature area; there is no automatic renewal.</span></div>${billingError}<section class="panel">${cardHeader("Monthly plans", '<span class="subtle-label">JAZZCASH SANDBOX CHECKOUT</span>')}<div class="public-plan-grid">${planOfferContent}</div><p class="report-copy">${escapeHtml(billing.paymentInstructions || "JazzCash sandbox settings must be configured locally before checkout.")}</p></section><section class="panel">${cardHeader("Your active and past plans")}<div class="spec-record-list">${subscriptionRows || '<p class="empty-state">No plan has been activated on this account.</p>'}</div></section><div class="spec-record-actions"><a class="secondary-button" href="#invoices">View invoices ${icon("arrow")}</a></div>`;
-  const checkout = `<div class="sample-banner">${icon("shield")}<span>JazzCash sandbox checkout is used for local testing. Access activates only after the server verifies the signed payment response.</span></div>${billingError}<section class="panel">${cardHeader("Choose a plan")}<div class="public-plan-grid">${planOfferContent}</div><p class="report-copy">${escapeHtml(billing.paymentInstructions || "JazzCash sandbox settings must be configured locally before checkout.")}</p></section><div class="result-actions"><a class="secondary-button" href="#plan-subscription">Back to plans ${icon("arrow")}</a><a class="text-link" href="#invoices">View invoice history ${icon("arrow")}</a></div>`;
+  const plans = `<div class="sample-banner">${icon("shield")}<span>Local JazzCash sandbox payments are verified by the server and saved to your subscription and invoice history. Feature access does not require an active plan; there is no automatic renewal.</span></div>${billingError}<section class="panel">${cardHeader("Monthly plans", '<span class="subtle-label">JAZZCASH SANDBOX CHECKOUT</span>')}<div class="public-plan-grid">${planOfferContent}</div><p class="report-copy">${escapeHtml(billing.paymentInstructions || "JazzCash sandbox settings must be configured locally before checkout.")}</p></section><section class="panel">${cardHeader("Your active and past plans")}<div class="spec-record-list">${subscriptionRows || '<p class="empty-state">No plan has been activated on this account.</p>'}</div></section><div class="spec-record-actions"><a class="secondary-button" href="#invoices">View invoices ${icon("arrow")}</a></div>`;
+  const checkout = `<div class="sample-banner">${icon("shield")}<span>JazzCash sandbox checkout is used for local testing. Verified payments are saved in your subscription and invoice history; feature access does not require a plan.</span></div>${billingError}<section class="panel">${cardHeader("Choose a plan")}<div class="public-plan-grid">${planOfferContent}</div><p class="report-copy">${escapeHtml(billing.paymentInstructions || "JazzCash sandbox settings must be configured locally before checkout.")}</p></section><div class="result-actions"><a class="secondary-button" href="#plan-subscription">Back to plans ${icon("arrow")}</a><a class="text-link" href="#invoices">View invoice history ${icon("arrow")}</a></div>`;
   const invoiceRows = billing.invoices.map((invoice) => {
     const pendingPlanInvoice = invoice.status === "pending_manual" && invoice.plan_code;
     return `<article class="spec-record">
@@ -2988,10 +3081,188 @@ const iconPaths = {
   message: '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8A8.5 8.5 0 0 1 8.7 4a8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8z"/>',
   eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   eyeOff: '<path d="m3 3 18 18M10.6 10.6a2 2 0 0 0 2.8 2.8"/><path d="M9.9 5.2A10.8 10.8 0 0 1 12 5c6.4 0 10 7 10 7a15.7 15.7 0 0 1-3.1 3.8M6.2 6.2C3.5 8 2 12 2 12s3.6 7 10 7a10.7 10.7 0 0 0 4-.8"/>',
+  "graduation-cap": '<path d="m2 9 10-5 10 5-10 5z"/><path d="M6 11v5c3.5 2.5 8.5 2.5 12 0v-5M22 9v6"/>',
+  "circle-check": '<circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/>',
+  trophy: '<path d="M8 21h8m-4-4v4M7 4h10v5a5 5 0 0 1-10 0zM7 7H4v2a4 4 0 0 0 4 4m9-6h3v2a4 4 0 0 1-4 4"/>',
+  activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+  "book-open": '<path d="M3 5.5A3.5 3.5 0 0 1 6.5 2H20v17H6.5A3.5 3.5 0 0 0 3 22z"/><path d="M3 5.5v13A3.5 3.5 0 0 1 6.5 15H20M12 3v12"/>',
+  "play-circle": '<circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/>',
+  layers: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/>',
+  "calendar-check": '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 11h18"/><path d="m8 15 2.5 2.5L16 12"/>',
+  "clipboard-check": '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4.5h6a1.5 1.5 0 0 0-1.5-1.5h-3A1.5 1.5 0 0 0 9 4.5Zm0 8 2 2 4-4"/>',
+  target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
+  award: '<circle cx="12" cy="8" r="6"/><path d="m8 13-1 8 5-3 5 3-1-8"/>',
+  medal: '<circle cx="12" cy="9" r="6"/><path d="m8 14-1 7 5-3 5 3-1-7"/>',
+  "shopping-bag": '<path d="M5 8h14l1 13H4z"/><path d="M9 9V6a3 3 0 0 1 6 0v3"/>',
+  star: '<path d="m12 3 2.7 5.5 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/>',
+  "folder-open": '<path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v2H5l-2 9z"/><path d="M3 19h15l3-9H5z"/>',
+  "file-up": '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10z"/><path d="M13 3v7h7M12 18v-5m-3 3 3-3 3 3"/>',
+  "user-round": '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  "clipboard-list": '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4.5h6a1.5 1.5 0 0 0-1.5-1.5h-3A1.5 1.5 0 0 0 9 4.5ZM9 11h6M9 15h6"/>',
+  workflow: '<rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="15" width="6" height="6" rx="1"/><path d="M9 6h3a3 3 0 0 1 3 3v6"/>',
+  presentation: '<rect x="3" y="4" width="18" height="12" rx="1"/><path d="M12 16v5m-4 0h8M8 12l3-3 2 2 3-4"/>',
+  headset: '<path d="M3 13v-2a9 9 0 0 1 18 0v2"/><rect x="3" y="12" width="5" height="8" rx="2"/><rect x="16" y="12" width="5" height="8" rx="2"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>',
+  "chart-no-axes-column-increasing": '<path d="M4 20V4m0 16h17"/><rect x="7" y="12" width="3" height="5" rx="1"/><rect x="13" y="8" width="3" height="9" rx="1"/><rect x="19" y="4" width="3" height="13" rx="1"/>',
+  "chart-no-axes-combined": '<path d="M4 20V4m0 16h17"/><path d="m7 15 4-4 3 2 6-7"/><rect x="7" y="16" width="3" height="2" rx="1"/><rect x="14" y="15" width="3" height="3" rx="1"/>',
+  zap: '<path d="m13 2-3 8h7l-6 12 1-9H6l7-11z"/>',
+  "circle-gauge": '<path d="M4.9 19a9 9 0 1 1 14.2 0"/><path d="m12 13 4-4m-9 9h10"/>',
+  "circle-x": '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>',
+};
+
+const iconAliases = {
+  "book-plus": "book-open",
+  "book-text": "book-open",
+  "chart-line": "chart",
+  "file-chart-column": "chart-no-axes-column-increasing",
+  "file-question": "file",
+  "file-check": "circle-check",
+  "shield-check": "shield",
+  "user-plus": "users",
+  "users-round": "users",
+  "monitor-play": "play-circle",
+  "book-user": "book-open",
+  "file-pen-line": "file",
+  "file-text": "file",
+  server: "settings",
+  "panels-top-left": "grid",
+  crown: "award",
+  "log-in": "logout",
+  "key-round": "lock",
+  "circle-dot": "circle-check",
+  tag: "file",
+  "triangle-alert": "warning",
+  "package-open": "folder-open",
 };
 
 function icon(name, className = "") {
-  return `<svg class="icon ${className}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name] ?? ""}</svg>`;
+  const path = iconPaths[name] ?? iconPaths[iconAliases[name]] ?? "";
+  return `<svg class="icon ${className}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+}
+
+function metricCardIcon(cardText) {
+  const text = cardText.toLowerCase().replace(/(\d)([a-z])/g, "$1 $2");
+  const rules = [
+    [/\b(enrollment|enrolled courses|course catalog)\b/, "graduation-cap", "blue"],
+    [/\b(completed|lessons? complete|approved|success)\b/, "circle-check", "green"],
+    [/\b(awaiting|pending|review queue|not reviewed)\b/, "clock", "orange"],
+    [/\b(teacher.reviewed|leaderboard|ranking)\b/, "trophy", "purple"],
+    [/\b(xp|experience points)\b/, "zap", "orange"],
+    [/\b(certificate)\b/, "medal", "gold"],
+    [/\b(reward|achievement|badge)\b/, "award", "gold"],
+    [/\b(challenge|goal)\b/, "target", "purple"],
+    [/\b(attendance)\b/, "calendar-check", "green"],
+    [/\b(weekly|activity|calendar|study plan)\b/, "calendar-check", "teal"],
+    [/\b(family|parent|learner|student|roster)\b/, "users", "teal"],
+    [/\b(feature status|service status|system status)\b/, "activity", "green"],
+    [/\b(report|result|submission|evidence)\b/, "file-chart-column", "indigo"],
+    [/\b(progress|score|average|analytics|metric|statistics)\b/, "chart-no-axes-combined", "blue"],
+    [/\b(question|assessment|exam|quiz)\b/, "clipboard-check", "purple"],
+    [/\b(lesson|chapter|course|subject)\b/, "book-open", "blue"],
+  ];
+  return rules.find(([pattern]) => pattern.test(text))?.slice(1) ?? ["info", "slate"];
+}
+
+const sharedSurfaceCardSelector = [
+  ".panel:not([data-surface-enhanced])",
+  ".course-card:not([data-surface-enhanced])",
+  ".learning-course-card:not([data-surface-enhanced])",
+  ".student-challenge-card:not([data-surface-enhanced])",
+  ".student-badge-card:not([data-surface-enhanced])",
+  ".student-certificate:not([data-surface-enhanced])",
+  ".student-store-item:not([data-surface-enhanced])",
+  ".student-level-panel:not([data-surface-enhanced])",
+  ".student-rewards-panel:not([data-surface-enhanced])",
+  ".student-challenges-panel:not([data-surface-enhanced])",
+  ".student-store-panel:not([data-surface-enhanced])",
+  ".student-badges-panel:not([data-surface-enhanced])",
+  ".student-certificate-panel:not([data-surface-enhanced])",
+  ".family-report-card:not([data-surface-enhanced])",
+  ".parent-monitor-card:not([data-surface-enhanced])",
+  ".family-submission-card:not([data-surface-enhanced])",
+  ".educator-application-card:not([data-surface-enhanced])",
+  ".educator-batch-card:not([data-surface-enhanced])",
+  ".live-class-card:not([data-surface-enhanced])",
+  ".live-recording-card:not([data-surface-enhanced])",
+  ".live-peer-tile:not([data-surface-enhanced])",
+  ".feature-status-card:not([data-surface-enhanced])",
+  ".screen-index-card:not([data-surface-enhanced])",
+  ".public-feature-card:not([data-surface-enhanced])",
+  ".public-contact-panel:not([data-surface-enhanced])",
+  ".public-plan-card:not([data-surface-enhanced])",
+  ".portal-choice-card:not([data-surface-enhanced])",
+  ".placeholder-card:not([data-surface-enhanced])",
+].join(", ");
+
+function decorateSharedCards(root) {
+  root.querySelectorAll(".stat-card:not([data-icon-enhanced])").forEach((card) => {
+    card.dataset.iconEnhanced = "true";
+    const [iconName, tone] = metricCardIcon(card.textContent);
+    card.classList.add(`ds-surface-${tone}`);
+    if (card.querySelector(".stat-icon")) return;
+    const iconTile = document.createElement("span");
+    iconTile.className = `stat-icon stat-${tone}`;
+    iconTile.setAttribute("aria-hidden", "true");
+    iconTile.innerHTML = icon(iconName);
+    let statTop = card.querySelector(".stat-top");
+    if (!statTop) {
+      statTop = document.createElement("div");
+      statTop.className = "stat-top";
+      card.prepend(statTop);
+    }
+    statTop.prepend(iconTile);
+  });
+
+  root.querySelectorAll(".spec-stat-card:not([data-icon-enhanced])").forEach((card) => {
+    card.dataset.iconEnhanced = "true";
+    const [iconName, tone] = metricCardIcon(card.textContent);
+    card.classList.add(`ds-surface-${tone}`);
+    if (card.querySelector(".spec-stat-icon")) return;
+    const iconTile = document.createElement("span");
+    iconTile.className = `spec-stat-icon ds-tone-${tone}`;
+    iconTile.setAttribute("aria-hidden", "true");
+    iconTile.innerHTML = icon(iconName);
+    card.prepend(iconTile);
+  });
+
+  root.querySelectorAll(sharedSurfaceCardSelector).forEach((card) => {
+    card.dataset.surfaceEnhanced = "true";
+    if (card.classList.contains("learning-course-card")) {
+      card.classList.add("ds-surface-blue");
+      return;
+    }
+    const headingIcon = card.querySelector(".section-heading .ds-card-icon, .panel-heading .ds-card-icon");
+    const toneClass = Array.from(headingIcon?.classList || []).find((className) => className.startsWith("ds-tone-"));
+    const heading = card.querySelector(".section-heading h2, .panel-heading, h2, h3, strong");
+    const tone = toneClass?.replace("ds-tone-", "") || (heading ? metricCardIcon(heading.textContent)[1] : "slate");
+    if (tone !== "slate") card.classList.add(`ds-surface-${tone}`);
+  });
+}
+
+const appRoot = document.querySelector("#app");
+let sharedCardsUpdateScheduled = false;
+const sharedCardsObserver = new MutationObserver(() => {
+  if (sharedCardsUpdateScheduled) return;
+  sharedCardsUpdateScheduled = true;
+  requestAnimationFrame(() => {
+    sharedCardsUpdateScheduled = false;
+    decorateSharedCards(appRoot);
+  });
+});
+sharedCardsObserver.observe(appRoot, { childList: true, subtree: true });
+
+function renderLoadingState(label) {
+  const accessibleLabel = escapeHtml(label);
+  return `<div class="ds-loading-state" role="status" aria-label="${accessibleLabel}">
+    <span class="sr-only">${accessibleLabel}</span>
+    <span class="ds-skeleton ds-skeleton-heading" aria-hidden="true"></span>
+    <span class="ds-skeleton ds-skeleton-line" aria-hidden="true"></span>
+    <span class="ds-skeleton ds-skeleton-line ds-skeleton-line-short" aria-hidden="true"></span>
+  </div>`;
+}
+
+function renderLoadingPanel(label) {
+  return `<section class="panel">${renderLoadingState(label)}</section>`;
 }
 
 function renderShell(content, title, subtitle = "Your learning space") {
@@ -3153,7 +3424,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
       <summary>${area}<span>${screens.length}</span></summary>
       <div class="nav-section-links">
         ${screens.map(({ id, label, route }) => `
-          <a class="nav-link nav-link-secondary ${activeRoute === route ? "active" : ""}" href="#${route}" title="${id} · ${label}" ${activeRoute === route ? 'aria-current="page"' : ""}>
+          <a class="nav-link nav-link-secondary ${activeRoute === route ? "active" : ""}" href="#${route}" title="${id} · ${label}" aria-label="${escapeHtml(label)}" ${activeRoute === route ? 'aria-current="page"' : ""}>
             ${icon(areaIcons[area] ?? "grid")}<span>${label}</span><small>${id}</small>
           </a>`).join("")}
       </div>
@@ -3169,6 +3440,9 @@ function renderShell(content, title, subtitle = "Your learning space") {
     && String(studentRewardSnapshot?.userId) === String(currentApiUserId())
     ? studentRewardSnapshot.activeCosmetic
     : "";
+  const sidebarExpanded = window.matchMedia("(max-width: 760px)").matches
+    ? document.body.classList.contains("menu-open")
+    : !document.body.classList.contains("sidebar-collapsed");
   const cosmeticClass = activeCosmetic === "study-theme" ? "student-cosmetic-study-theme" : "";
   const avatarCosmeticClass = activeCosmetic === "avatar-frame" ? "student-cosmetic-avatar-frame" : "";
   const studentDesignRoutes = [
@@ -3202,6 +3476,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
         <a class="brand" href="#dashboard" aria-label="EduPilot Academy home">
           <img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" />
         </a>
+        <button class="icon-button mobile-nav-close" type="button" data-action="close-menu" aria-label="Close navigation">${icon("close")}</button>
         <div class="workspace-label">${workspace.toUpperCase()}</div>
         <a class="learner-switcher" href="#${screenNavigation[0]?.[2] ?? "dashboard"}" aria-label="Open workspace home">
           <span class="avatar avatar-student ${avatarCosmeticClass}">${actor[2]}</span>
@@ -3211,11 +3486,11 @@ function renderShell(content, title, subtitle = "Your learning space") {
         <nav class="side-nav">
           <span class="nav-caption">${isTeacher && navArea === "Tutor portal" ? "TEACHER PORTAL" : navArea.toUpperCase()}</span>
           ${screenNavigation.map(([label, itemIcon, route]) => `
-            <a class="nav-link ${activeRoute === route ? "active" : ""}" href="#${route}" ${activeRoute === route ? 'aria-current="page"' : ""}>
+            <a class="nav-link ${activeRoute === route ? "active" : ""}" href="#${route}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}" ${activeRoute === route ? 'aria-current="page"' : ""}>
               ${icon(itemIcon)}<span>${label}</span>${route === "support" ? '<span class="nav-dot"></span>' : ""}
             </a>`).join("")}
           ${extraNavigation}
-          ${navArea === "Student learning" && !primaryRoutes.has("leaderboard") ? `<a class="nav-link ${activeRoute === "leaderboard" ? "active" : ""}" href="#leaderboard" ${activeRoute === "leaderboard" ? 'aria-current="page"' : ""}>${icon("sparkles")}<span>XP leaderboard</span></a>` : ""}
+          ${navArea === "Student learning" && !primaryRoutes.has("leaderboard") ? `<a class="nav-link ${activeRoute === "leaderboard" ? "active" : ""}" href="#leaderboard" aria-label="XP leaderboard" title="XP leaderboard" ${activeRoute === "leaderboard" ? 'aria-current="page"' : ""}>${icon("sparkles")}<span>XP leaderboard</span></a>` : ""}
         </nav>
         <div class="sidebar-bottom">
           ${sidebarPlanCard}
@@ -3225,20 +3500,20 @@ function renderShell(content, title, subtitle = "Your learning space") {
       </aside>
       <main class="main-area">
         <header class="topbar">
-          <button class="icon-button menu-button" type="button" data-action="open-menu" aria-label="Open navigation">${icon("menu")}</button>
+          <button class="icon-button menu-button" type="button" data-action="toggle-sidebar" aria-label="Toggle navigation" aria-expanded="${sidebarExpanded}">${icon("menu")}</button>
           <div class="breadcrumb"><span>Academy</span><span class="breadcrumb-slash">/</span><strong>${activeTitle}</strong></div>
           <div class="topbar-actions">
             <label class="search-box">${icon("search")}<input type="search" placeholder="Search this portal..." aria-label="Search this portal"><kbd>⌘ K</kbd></label>
             ${["admin", "parent"].includes(role) ? "" : `<a class="icon-button notification-button" href="#notifications" aria-label="Notifications">${icon("bell")}<span class="notification-dot"></span></a>`}
             <div class="topbar-divider"></div>
             <a class="profile-button" href="#account-profile" aria-label="Account settings">
-              <span class="avatar avatar-student ${avatarCosmeticClass}">${actor[2]}</span><span class="profile-name">${actor[0]}</span>${icon("chevron", "profile-chevron")}
+              <span class="avatar avatar-student ${avatarCosmeticClass}">${actor[2]}</span><span class="profile-copy"><span class="profile-name">${escapeHtml(actor[0])}</span><small class="profile-workspace">${escapeHtml(actor[1])}</small></span>${icon("chevron", "profile-chevron")}
             </a>
           </div>
           <div id="workspace-search-results" class="workspace-search-results" role="listbox" aria-label="Portal search results" hidden></div>
         </header>
         <div class="page-content">
-          <div class="page-heading"><div><p class="eyebrow">${subtitle}</p><h1>${title}</h1></div><div class="heading-date">${icon("calendar")} Thursday, October 15</div></div>
+          <div class="page-heading"><div><p class="eyebrow">${subtitle}</p><h1>${title}</h1></div><div class="heading-date">${icon("calendar")} ${new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</div></div>
           ${content}
         </div>
       </main>
@@ -3563,10 +3838,10 @@ const publicPageData = {
   "public-pricing": {
     eyebrow: "PLANS",
     title: "Choose the kind of learning support you need.",
-    intro: "Choose a monthly plan. Eligible parents can pay through the local JazzCash sandbox; production payments are not enabled.",
+    intro: "Review optional monthly subscriptions. Eligible parents can pay through the local JazzCash sandbox; feature access does not require an active plan.",
     cards: [
       ["Local sandbox checkout", "Checkout is available only when local JazzCash sandbox credentials are configured.", "Sandbox only"],
-      ["Plan activation", "A verified successful response activates one month and unlocks only that plan's named feature area.", "No auto-renewal"],
+      ["Plan activation", "Verified payments are recorded in subscription and invoice history; features do not require a plan.", "No auto-renewal"],
     ],
   },
   "public-contact": {
@@ -3599,7 +3874,7 @@ function renderPublicPage(route, catalog = null, catalogError = "") {
   const cards = pageCards.map(([title, detail, note = "Explore the demo"]) => `
     <article class="public-feature-card">
       <span class="tag tag-blue">${escapeHtml(note)}</span>
-      <h2>${escapeHtml(title)}</h2>
+      ${cardHeader(escapeHtml(title))}
       <p>${escapeHtml(detail)}</p>
     </article>`).join("");
   const catalogSection = route === "public-programs"
@@ -3609,7 +3884,7 @@ function renderPublicPage(route, catalog = null, catalogError = "") {
       : "";
   const contactForm = route === "public-contact" ? `
     <section class="public-contact-panel">
-      <h2>Send an inquiry</h2>
+      ${cardHeader("Send an inquiry", "", "contact")}
       <form class="mock-form" data-form="public-contact">
         <div class="mock-fields">
           <label class="mock-field"><span>Your name</span><input name="name" maxlength="80" autocomplete="name" required></label>
@@ -3626,16 +3901,22 @@ function renderPublicPage(route, catalog = null, catalogError = "") {
       ? publicPlanOffersCache.map((offer) => `
         <article class="public-feature-card public-plan-card">
           <span class="tag tag-blue">MONTHLY · ${escapeHtml(offer.currency)}</span>
-          <h2>${escapeHtml(offer.name)}</h2>
+          ${cardHeader(escapeHtml(offer.name))}
           <p>${escapeHtml(offer.description)}</p>
           <p class="public-plan-price">${escapeHtml(formatPublicPlanPrice(offer.amountPaisa, offer.currency))}<span> / month</span></p>
-          <p class="report-copy">${publicOnlineCheckoutEnabled ? "Pay securely through the local JazzCash sandbox. Access activates only after the signed payment response is verified." : "Local JazzCash sandbox credentials are not configured yet."}</p>
+          <p class="report-copy">${publicOnlineCheckoutEnabled ? "Pay securely through the local JazzCash sandbox. Verified payments are saved to subscription and invoice history; feature access does not require a plan." : "Local JazzCash sandbox credentials are not configured yet."}</p>
           <button class="button button-primary" type="button" data-action="purchase-public-plan" data-offer-id="${escapeHtml(offer.id)}" ${currentApiUser()?.role === "parent" && !publicOnlineCheckoutEnabled ? "disabled" : ""}>${currentApiUser()?.role === "parent" ? "Pay with JazzCash sandbox" : "Sign in as parent to purchase"} ${icon("arrow")}</button>
           <p class="mock-feedback" role="status" aria-live="polite"></p>
         </article>`).join("")
-      : `<article class="public-feature-card"><h2>${publicPageContentError ? "Plans are temporarily unavailable" : "Loading plans…"}</h2><p>${publicPageContentError ? escapeHtml(publicPageContentError) : "Plan prices will appear when the plan service responds."}</p></article>`}</section>
-      <p class="report-copy public-payment-instructions">${escapeHtml(publicPaymentInstructions || "JazzCash sandbox payment settings are not configured.")}</p>`
+      : `<article class="public-feature-card">${cardHeader(publicPageContentError ? "Plans are temporarily unavailable" : "Loading plans…", "", publicPageContentError ? "error" : "plan")}<p>${publicPageContentError ? escapeHtml(publicPageContentError) : "Plan prices will appear when the plan service responds."}</p></article>`}</section>`
     : "";
+  const publicDemoNote = route === "public-pricing"
+    ? publicPageContentError
+      ? `<div class="public-demo-note">${icon("warning")} <span>Page content could not be refreshed: ${escapeHtml(publicPageContentError)} <button class="secondary-button" type="button" data-action="reload-public-page-content">Try again</button></span></div>`
+      : ""
+    : `<div class="public-demo-note">${icon("shield")} <span>${liveCatalogPage ? "Live catalog data · curriculum references are sourced · EduPilot course alignment is not implied." : route === "public-contact" ? "Contact inquiries are saved to the administrator inbox and forwarded by email when SMTP is configured." : "Public information managed by EduPilot."}${publicPageContentError && !liveCatalogPage ? ` Page content could not be refreshed: ${escapeHtml(publicPageContentError)} <button class="secondary-button" type="button" data-action="reload-public-page-content">Try again</button>` : ""}</span></div>`;
+  const footerLinks = publicPageLinks.slice(1).filter(([, target]) =>
+    route !== "public-pricing" || target !== "public-contact");
   return `<div class="public-site">
     <header class="public-header">
       <a class="public-brand" href="#splash" aria-label="EduPilot home"><img src="assets/edupilot-logo.jpeg" alt=""><strong>EduPilot</strong></a>
@@ -3653,9 +3934,9 @@ function renderPublicPage(route, catalog = null, catalogError = "") {
       ${catalogSection}
       ${planOffersSection}
       ${contactForm}
-      <div class="public-demo-note">${icon("shield")} <span>${liveCatalogPage ? "Live catalog data · curriculum references are sourced · EduPilot course alignment is not implied." : route === "public-contact" ? "Contact inquiries are saved to the administrator inbox and forwarded by email when SMTP is configured." : route === "public-pricing" ? "JazzCash sandbox checkout is local-only; signed successful payments activate one month of the selected plan, without automatic renewal." : "Public information managed by EduPilot."}${publicPageContentError && !liveCatalogPage ? ` Page content could not be refreshed: ${escapeHtml(publicPageContentError)} <button class="secondary-button" type="button" data-action="reload-public-page-content">Try again</button>` : ""}</span></div>
+      ${publicDemoNote}
     </main>
-    <footer class="public-footer"><span>© 2026 EduPilot Academy · Public website</span><nav aria-label="Footer navigation">${publicPageLinks.slice(1).map(([label, target]) => `<a href="#${target}">${label}</a>`).join("")}</nav></footer>
+    <footer class="public-footer"><span>© 2026 EduPilot Academy · Public website</span><nav aria-label="Footer navigation">${footerLinks.map(([label, target]) => `<a href="#${target}">${label}</a>`).join("")}</nav></footer>
   </div>`;
 }
 
@@ -3713,10 +3994,10 @@ async function loadPublicSiteAdmin(force = false) {
 
 function renderPublicPrograms(catalog, catalogError) {
   if (catalogError) {
-    return `<section class="public-feature-grid"><article class="public-feature-card"><h2>Public catalog unavailable</h2><p>${escapeHtml(catalogError)}</p><button class="secondary-button" type="button" data-action="reload-public-catalog">Try again</button></article></section>`;
+    return `<section class="public-feature-grid"><article class="public-feature-card public-status-card">${cardHeader("Public catalog unavailable", "", "error")}<p>${escapeHtml(catalogError)}</p><button class="secondary-button" type="button" data-action="reload-public-catalog">Try again</button></article></section>`;
   }
   if (!catalog) {
-    return `<section class="public-feature-grid" aria-live="polite"><article class="public-feature-card"><p role="status">Loading published courses…</p></article></section>`;
+    return `<section class="public-feature-grid" aria-live="polite"><article class="public-feature-card public-status-card">${cardHeader("Loading published courses…", "", "course")}<p role="status">The public catalog is being refreshed.</p><span class="ds-skeleton ds-skeleton-line" aria-hidden="true"></span></article></section>`;
   }
   const courses = Array.isArray(catalog.courses) ? catalog.courses : [];
   const grades = [...new Set(courses.map((course) => String(course.grade || "").trim()).filter(Boolean))].sort();
@@ -3732,36 +4013,36 @@ function renderPublicPrograms(catalog, catalogError) {
     ${courses.length ? courses.map((course) => `
       <article class="public-feature-card course-card-option" data-course-grade="${escapeHtml(course.grade || "")}" data-course-subject="${escapeHtml(course.subject || "")}" data-course-board="" data-course-language="">
         <span class="tag tag-blue">Published course</span>
-        <h2>${escapeHtml(course.title)}</h2>
+        ${cardHeader(escapeHtml(course.title), "", "course")}
         <p>${escapeHtml(course.description || "No course description has been provided.")}</p>
         <p><strong>${escapeHtml(course.subject)} · ${escapeHtml(course.grade)}</strong></p>
         <p>${escapeHtml(course.curriculum)} · Alignment: ${escapeHtml(String(course.alignment_status).replaceAll("_", " "))}</p>
         <a class="secondary-button" href="#signup">Create an account to explore</a>
-      </article>`).join("") : '<article class="public-feature-card"><h2>No public courses listed yet</h2><p>Published courses will appear here after an administrator chooses to list them publicly.</p></article>'}
+      </article>`).join("") : `<article class="public-feature-card public-empty-card"><span class="tag tag-blue">COURSE CATALOG</span>${cardHeader("No public courses listed yet", "", "course")}<p>Published courses will appear here after an administrator chooses to list them publicly.</p><a class="secondary-button" href="#public-contact">Ask about programs ${icon("arrow")}</a></article>`}
   </section>`;
 }
 
 function renderPublicCurricula(catalog, catalogError) {
   if (catalogError) {
-    return `<section class="public-curriculum-list"><article class="public-feature-card"><h2>Curriculum directory unavailable</h2><p>${escapeHtml(catalogError)}</p><button class="secondary-button" type="button" data-action="reload-public-catalog">Try again</button></article></section>`;
+    return `<section class="public-curriculum-list"><article class="public-feature-card public-status-card">${cardHeader("Curriculum directory unavailable", "", "error")}<p>${escapeHtml(catalogError)}</p><button class="secondary-button" type="button" data-action="reload-public-catalog">Try again</button></article></section>`;
   }
   if (!catalog) {
-    return `<section class="public-curriculum-list" aria-live="polite"><article class="public-feature-card"><p role="status">Loading verified references…</p></article></section>`;
+    return `<section class="public-curriculum-list" aria-live="polite"><article class="public-feature-card public-status-card">${cardHeader("Loading curriculum references…", "", "curriculum")}<p role="status">Verified reference details are being refreshed.</p><span class="ds-skeleton ds-skeleton-line" aria-hidden="true"></span></article></section>`;
   }
   const curricula = Array.isArray(catalog.curricula) ? catalog.curricula : [];
   return `<section class="public-curriculum-list" aria-label="Curriculum and examination board references">
     ${curricula.length ? curricula.map((item) => `
       <article class="public-feature-card">
         <span class="tag tag-blue">${escapeHtml(item.category)}</span>
-        <h2>${escapeHtml(item.name)}</h2>
+        ${cardHeader(escapeHtml(item.name), "", "curriculum")}
         <p><strong>${escapeHtml(item.organization)}</strong></p>
         <p>${escapeHtml(item.coverage)}</p>
         <p>${escapeHtml(item.description)}</p>
         <p class="public-source"><a href="${escapeHtml(item.source_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.source_label)} ↗</a></p>
         ${item.local_evidence_url ? `<p class="public-source"><a href="${escapeHtml(item.local_evidence_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.local_evidence_label)} ↗</a></p>` : ""}
         <small>Reference checked ${escapeHtml(String(item.verified_on).slice(0, 10))}</small>
-      </article>`).join("") : '<article class="public-feature-card"><h2>No curriculum references are available</h2><p>Please try again later.</p></article>'}
-    <article class="public-feature-card"><span class="tag tag-blue">Important</span><h2>Confirm with the school and board</h2><p>There is no single public registry that establishes every current Karachi school affiliation. Ask each school which board and pathway it uses for the learner's grade, and verify current affiliation directly with that authority.</p></article>
+      </article>`).join("") : `<article class="public-feature-card public-empty-card"><span class="tag tag-blue">CURRICULUM DIRECTORY</span>${cardHeader("No curriculum references are available", "", "curriculum")}<p>Please try again later.</p></article>`}
+    <article class="public-feature-card"><span class="tag tag-blue">Important</span>${cardHeader("Confirm with the school and board", "", "policy")}<p>There is no single public registry that establishes every current Karachi school affiliation. Ask each school which board and pathway it uses for the learner's grade, and verify current affiliation directly with that authority.</p></article>
   </section>`;
 }
 
@@ -3822,13 +4103,11 @@ function renderFamilyPlannerPage(route) {
       </section>`
     : "";
   if (familyPlannerState.loading && familyPlannerState.accountId === currentApiUserId()) {
-    return { title, subtitle, content: '<section class="panel"><p role="status">Loading your family planner…</p></section>' };
+    return { title, subtitle, content: renderLoadingPanel("Loading your family planner…") };
   }
   if (familyPlannerState.error) {
     const error = familyPlannerState.error;
-    const plannerErrorPanel = error.code === "plan_required"
-      ? `<section class="panel home-gate">${icon("lock")}<h2>Family Home School plan required</h2><p>An active Family Home School plan is required to access planner records.</p><a class="button button-primary" href="#plan-subscription">Review plans ${icon("arrow")}</a></section>`
-      : `<section class="panel"><h2>Planner unavailable</h2><p>${escapeHtml(error.message)}</p><button class="secondary-button" type="button" data-planner-action="reload">Try again</button></section>`;
+    const plannerErrorPanel = `<section class="panel"><h2>Planner unavailable</h2><p>${escapeHtml(error.message)}</p><button class="secondary-button" type="button" data-planner-action="reload">Try again</button></section>`;
     return { title, subtitle, content: `${plannerErrorPanel}${leaderboardConsentPanel}${rewardApprovalPanel}` };
   }
 
@@ -3916,7 +4195,6 @@ async function loadFamilyPlannerPage(route, force = false) {
     || currentApiUser()?.role !== "parent") return;
   const accountId = currentApiUserId();
   const cacheFresh = familyPlannerState.accountId === accountId
-    && familyPlannerState.error?.code !== "plan_required"
     && familyPlannerState.loadedAt && Date.now() - familyPlannerState.loadedAt < 10000
     && (route !== "parent-monitoring"
       || (familyPlannerState.leaderboardLoadedAt && Date.now() - familyPlannerState.leaderboardLoadedAt < 10000));
@@ -4058,13 +4336,6 @@ async function handleFamilyPlannerForm(form) {
   } catch (error) {
     if (feedback) feedback.textContent = error.message;
     if (button) button.disabled = false;
-    if (error.code === "plan_required") {
-      familyPlannerState.error = error;
-      familyPlannerState.loadedAt = 0;
-      const route = window.location.hash.slice(1);
-      const page = renderFamilyPlannerPage(route);
-      document.querySelector("#app").innerHTML = renderShell(page.content, page.title, page.subtitle);
-    }
   }
 }
 
@@ -4115,14 +4386,6 @@ async function handleFamilyPlannerAction(button) {
       await loadFamilyPlannerPage(window.location.hash.slice(1), true);
     }
   } catch (error) {
-    if (error.code === "plan_required") {
-      familyPlannerState.error = error;
-      familyPlannerState.loadedAt = 0;
-      const route = window.location.hash.slice(1);
-      const page = renderFamilyPlannerPage(route);
-      document.querySelector("#app").innerHTML = renderShell(page.content, page.title, page.subtitle);
-      return;
-    }
     showDemoToast(error.message);
     button.disabled = false;
   }
@@ -4172,8 +4435,77 @@ async function loadPublicHomeCatalog() {
   }
 }
 
-function cardHeader(title, action = "") {
-  return `<div class="section-heading"><h2>${title}</h2>${action}</div>`;
+function cardHeader(title, action = "", categoryTitle = title) {
+  const plainTitle = String(categoryTitle).replace(/<[^>]*>/g, " ").replace(/&[a-z]+;/gi, " ").toLowerCase();
+  const iconRules = [
+    [/\b(unavailable|error|failed|failure)\b/, "warning", "orange"],
+    [/\blocal sandbox checkout\b/, "credit", "teal"],
+    [/\bplan activation\b/, "circle-check", "green"],
+    [/\bacademy core\b/, "book-open", "blue"],
+    [/\blive learning\b/, "video", "red"],
+    [/\bfamily home school\b/, "users", "teal"],
+    [/\b(curriculum|reference)\b/, "book-open", "indigo"],
+    [/\b(confirm with the school|board affiliation)\b/, "shield-check", "green"],
+    [/\b(learner-first|learner|student)\b/, "user-round", "blue"],
+    [/\b(family-connected|family)\b/, "users", "teal"],
+    [/\b(people-supported|educator|teacher|tutor)\b/, "graduation-cap", "indigo"],
+    [/\b(enrollment|enrolled courses)\b/, "book-plus", "teal"],
+    [/\b(course catalog|courses|course overview|my courses|course|program)\b/, "book-open", "blue"],
+    [/\b(lessons? completed|completed lessons)\b/, "circle-check", "green"],
+    [/\b(results? awaiting review|pending review)\b/, "clock", "orange"],
+    [/\bteacher.reviewed|reviewed results?\b/, "trophy", "purple"],
+    [/\b(xp|experience points|reward summary)\b/, "zap", "orange"],
+    [/\b(challenge|goal)\b/, "target", "purple"],
+    [/\b(badge|achievement)\b/, "award", "gold"],
+    [/\b(certificate)\b/, "medal", "gold"],
+    [/\b(store item|reward store)\b/, "shopping-bag", "teal"],
+    [/\b(level)\b/, "star", "blue"],
+    [/\b(leaderboard)\b/, "trophy", "gold"],
+    [/\b(family report|family overview|family learning)\b/, "users", "teal"],
+    [/\b(parent monitor|monitoring)\b/, "eye", "blue"],
+    [/\b(portfolio)\b/, "folder-open", "indigo"],
+    [/\b(submission)\b/, "file-up", "purple"],
+    [/\b(attendance)\b/, "calendar-check", "green"],
+    [/\b(study plan)\b/, "calendar-check", "purple"],
+    [/\b(weekly activity|weekly rhythm|calendar)\b/, "calendar-check", "teal"],
+    [/\b(learning activity)\b/, "activity", "cyan"],
+    [/\b(feature status|service status|system status)\b/, "activity", "green"],
+    [/\b(learner row|learner roster|learner list|student roster|my learners)\b/, "user-round", "blue"],
+    [/\bbatch\b/, "users-round", "teal"],
+    [/\b(approval|consent|safety|verification)\b/, "shield-check", "green"],
+    [/\b(policy)\b/, "shield-check", "slate"],
+    [/\b(audit|review queue|marking)\b/, "clipboard-list", "slate"],
+    [/\b(home workflow|workflow)\b/, "workflow", "teal"],
+    [/\b(educator application|registration)\b/, "user-plus", "blue"],
+    [/\b(educator onboarding)\b/, "graduation-cap", "indigo"],
+    [/\b(class recording|recording)\b/, "video", "purple"],
+    [/\b(live class|live classes)\b/, "video", "red"],
+    [/\b(video tile|video preview)\b/, "monitor-play", "blue"],
+    [/\b(peer tile|class participant)\b/, "user-round", "cyan"],
+    [/\b(classroom tools|presentation)\b/, "presentation", "indigo"],
+    [/\b(tutor panel|tutor|mentor)\b/, "book-user", "purple"],
+    [/\b(subject progress|subject)\b/, "chart-line", "teal"],
+    [/\b(progress|learning snapshot|mastery|analytics|statistics)\b/, "chart-no-axes-column-increasing", "blue"],
+    [/\b(report summary)\b/, "file-chart-column", "indigo"],
+    [/\b(report|result|evidence)\b/, "file-check", "green"],
+    [/\b(assessment|exam|quiz)\b/, "clipboard-check", "purple"],
+    [/\b(question)\b/, "file-question", "orange"],
+    [/\b(chapter|objective|course outline)\b/, "layers", "indigo"],
+    [/\b(lesson|learning|practice)\b/, "book-text", "blue"],
+    [/\b(screen index|screen directory)\b/, "panels-top-left", "blue"],
+    [/\b(specification form|form)\b/, "file-pen-line", "purple"],
+    [/\b(specification record|record|source)\b/, "file-text", "indigo"],
+    [/\b(service|system)\b/, "server", "teal"],
+    [/\b(portal choice|workspace)\b/, "panels-top-left", "blue"],
+    [/\b(plan|pricing|subscription|invoice|payment|checkout|sandbox)\b/, "crown", "gold"],
+    [/\b(contact|inquiry|support|help)\b/, "headset", "teal"],
+    [/\b(policy)\b/, "shield-check", "slate"],
+    [/\b(search|filter)\b/, "search", "blue"],
+    [/\b(login|sign in|password|account)\b/, "log-in", "blue"],
+    [/\b(public|features|about)\b/, "sparkles", "purple"],
+  ];
+  const [, iconName, tone] = iconRules.find(([pattern]) => pattern.test(plainTitle)) ?? ["", "file", "blue"];
+  return `<div class="section-heading"><h2><span class="ds-card-icon ds-tone-${tone}" aria-hidden="true">${icon(iconName)}</span><span class="ds-card-heading-text">${title}</span></h2>${action}</div>`;
 }
 
 const diagnosticQuestions = [
@@ -4550,10 +4882,10 @@ const specPageData = {
   },
   "plan-subscription": {
     description: "Review server-priced monthly offers and account-backed subscriptions after JazzCash sandbox verification.",
-    notice: "Local sandbox checkout activates a one-month plan only after a signed successful payment response; production payments and auto-renewal are disabled.",
+    notice: "Local sandbox checkout records a one-month subscription only after a signed successful payment response; features do not require an active plan.",
     stats: [["Monthly", "Billing interval"], ["PKR", "Offer currency"], ["JazzCash sandbox", "Local payment method"]],
     section: "Plans and subscriptions",
-    items: [["Academy Core", "Courses and guided practice only.", "PKR 1,500 / month"], ["Live Learning", "Live classes only.", "PKR 5,000 / month"], ["Family Home School", "Family planner only; Super Admin operations are not a family subscription entitlement.", "PKR 3,000 / month"], ["Plan activation", "Verified payment records one month and unlocks only the named feature area.", "No auto-renewal"]],
+    items: [["Academy Core", "Optional plan subscription record.", "PKR 1,500 / month"], ["Live Learning", "Optional plan subscription record.", "PKR 5,000 / month"], ["Family Home School", "Optional plan subscription record; Super Admin operations remain administrative.", "PKR 3,000 / month"], ["Plan activation", "Verified payments are saved to subscription history; features do not require a plan.", "No auto-renewal"]],
     action: "Review monthly plans",
     links: [["Choose a plan", "checkout"], ["View invoices", "invoices"]],
   },
@@ -4563,7 +4895,7 @@ const specPageData = {
     stats: [["Monthly offers", "PKR"], ["Sandbox checkout", "JazzCash"], ["Signed response", "Required"]],
     section: "Request a plan invoice",
     fields: [],
-    items: [["Invoice", "Created using the server-controlled offer and amount.", "Pending"], ["Activation", "One month of the selected plan's named entitlement.", "Verified"]],
+    items: [["Invoice", "Created using the server-controlled offer and amount.", "Pending"], ["Activation", "A verified one-month subscription record.", "Verified"]],
     action: "Choose a plan",
     links: [["Return to plans", "plan-subscription"], ["View payment history", "invoices"]],
   },
@@ -4743,7 +5075,7 @@ const specPageData = {
     fields: [["Request reference", "select", "REQ-DEMO-008 · parent refund request|REQ-DEMO-009 · cancel renewal"], ["Decision", "select", "Needs evidence|Approve demo|Decline demo"], ["Finance note", "textarea", "Record the policy reason and next step"]],
     items: [["REQ-DEMO-008", "Sample guardian asks about an unused course period.", "Review"], ["REQ-DEMO-009", "Sample renewal cancellation request · future access terms pending.", "Open"]],
     action: "Record sample finance decision",
-    links: [["Reconcile payments", "finance-reconciliation"], ["Plan entitlements", "plan-subscription"]],
+    links: [["Reconcile payments", "finance-reconciliation"], ["Plan subscriptions", "plan-subscription"]],
   },
   "access-admin": {
     description: "Review tenant roles, narrowly-scoped permissions and privileged access before approving role changes.",
@@ -5108,7 +5440,7 @@ function renderSpecPage(route) {
     ? `<section class="panel connected-workflow-panel">${cardHeader("Connected demo workflow", '<span class="subtle-label">ACCOUNT-SAVED DEMO ACTIVITY</span>')}<div class="spec-record-list">${linkedEvents.map((entry) => `<div class="spec-record"><span class="spec-record-mark">${icon("check")}</span><span class="spec-record-copy"><strong>${escapeHtml(specScreenByRoute[entry.route]?.title ?? "Related demo action")}</strong><small>${entry.summary ? `${escapeHtml(entry.summary)} · ` : ""}Saved ${new Date(entry.savedAt).toLocaleString()}</small></span><span class="status-chip ${demoStatusClass(entry.status)}">${escapeHtml(entry.status)}</span><a class="icon-button record-link" href="#${entry.route}" aria-label="Open related workspace">${icon("arrow")}</a></div>`).join("")}</div></section>`
     : "";
   const persistedOperationPanel = data.fields?.length
-    ? `<section class="panel connected-workflow-panel">${cardHeader("Saved operations records", '<span class="subtle-label">POSTGRESQL · ACCOUNT OR TENANT STAFF SCOPE</span>')}<div id="persistent-operation-records" class="spec-record-list"><p class="empty-state">Loading records…</p></div></section>`
+    ? `<section class="panel connected-workflow-panel">${cardHeader("Saved operations records", '<span class="subtle-label">POSTGRESQL · ACCOUNT OR TENANT STAFF SCOPE</span>')}<div id="persistent-operation-records" class="spec-record-list">${renderLoadingState("Loading records…")}</div></section>`
     : "";
   const related = (data.links ?? []).map(([label, link]) => `<a href="#${link}" class="spec-related-link">${icon(relatedLinkIcon(label), "related-link-icon")}<span>${label}</span>${icon("arrow", "related-link-arrow")}</a>`).join("");
   let localBackendPanel = "";
@@ -5356,7 +5688,7 @@ async function renderFamilyCollaborationPage(route) {
     app.innerHTML = renderShell('<section class="panel"><h2>Parent or educator access required</h2><p>Sign in as an approved parent, assigned teacher/tutor, or administrator to use this family workspace.</p><a class="button button-primary" href="#login">Sign in</a></section>', title, "PRIVATE FAMILY LEARNING WORKSPACE");
     return;
   }
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading family submissions…</p></section>', title, "POSTGRESQL · SCANNED FILES · PRIVATE EDUCATOR REPLIES");
+  app.innerHTML = renderShell(renderLoadingPanel("Loading family submissions…"), title, "POSTGRESQL · SCANNED FILES · PRIVATE EDUCATOR REPLIES");
   try {
     const [recordsData, candidateData, curriculaData] = await Promise.all([
       edupilotApi.request(`/api/home-school/family-records?kind=${encodeURIComponent(config.kind)}`),
@@ -5514,7 +5846,7 @@ async function renderHomeSchoolAdminPage() {
     app.innerHTML = renderShell(`<section class="panel home-gate">${icon("lock")}<h2>Super Admin access required</h2><p>Sign in with a Super Admin account to manage the Home School learner roster, calendar and attendance.</p><a class="button button-primary" href="#admin-login">Admin sign in ${icon("arrow")}</a></section>`, title, "RESTRICTED SYSTEM OPERATIONS");
     return;
   }
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading Home School records…</p></section>', title, subtitle);
+  app.innerHTML = renderShell(renderLoadingPanel("Loading Home School records…"), title, subtitle);
   try {
     const monthStart = new Date(homeSchoolAdminState.month.getFullYear(), homeSchoolAdminState.month.getMonth(), 1);
     const monthEnd = new Date(homeSchoolAdminState.month.getFullYear(), homeSchoolAdminState.month.getMonth() + 1, 1);
@@ -5982,12 +6314,12 @@ function renderHomeOperationsPage(route) {
       item.status,
     )).join("");
     const publicSiteStatus = publicSite.loading
-      ? '<p class="report-copy" role="status">Loading published pages and inquiries…</p>'
+      ? renderLoadingState("Loading published pages and inquiries…")
       : publicSite.error
         ? `<p class="form-feedback" role="alert">Public site data could not be loaded: ${escapeHtml(publicSite.error)}</p><button class="secondary-button" type="button" data-action="reload-public-site-admin">Retry</button>`
         : "";
     const inquiryList = publicSite.loading
-      ? '<p class="empty-state">Loading inquiries…</p>'
+      ? renderLoadingState("Loading inquiries…")
       : inquiryRows || '<p class="empty-state">No inquiries have been received.</p>';
     content = `<div class="sample-banner">${icon("shield")}<span>Public page content and contact inquiries are managed in PostgreSQL. Other homeschool administration previews on this screen remain separate workflows.</span></div>
       <div class="homeops-two-column"><section class="panel">${cardHeader("Academic session and curriculum settings")}<form class="mock-form" data-form="home-ops" data-home-flow="save-admin-settings"><div class="mock-fields">
@@ -6082,6 +6414,7 @@ function learningCourseCard(course, enrolledView = false) {
   const status = course.enrollment_status === "active" ? "Enrolled" : "Open · free resource";
   return `<article class="panel learning-course-card">
     <div class="panel-heading"><span class="tag tag-blue">${escapeHtml(course.subject)} · ${escapeHtml(course.grade)}</span><span class="status-chip ${course.enrollment_status === "active" ? "status-complete" : "status-progress"}">${status}</span></div>
+    <span class="ds-course-art ds-tone-blue" aria-hidden="true">${icon("book-open")}</span>
     <h2>${escapeHtml(course.title)}</h2><p>${escapeHtml(course.description)}</p>
     <p class="demo-disclaimer">${escapeHtml(course.curriculum)} · ${escapeHtml(course.content_origin)} · Board alignment: ${escapeHtml(course.alignment_status)}. Not official or approved curriculum.</p>
     <div class="course-card-progress"><div><span>${Number(course.completed_lessons)} of ${Number(course.lesson_count)} lessons completed</span><strong>${percent}%</strong></div><div class="progress-track"><i style="width:${percent}%"></i></div></div>
@@ -6207,7 +6540,7 @@ async function renderLearningService(route) {
   };
   const subtitle = "ACCOUNT-PERSISTED LEARNING SERVICE · ORIGINAL CONTENT · NOT OFFICIAL CURRICULUM";
   const initialRoute = window.location.hash.slice(1) || "dashboard";
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading learning records…</p></section>', titles[route], subtitle);
+  app.innerHTML = renderShell(renderLoadingPanel("Loading learning records…"), titles[route], subtitle);
   try {
     let content = "";
     if (route === "source-viewer") {
@@ -6270,8 +6603,13 @@ async function renderLearningService(route) {
       ]);
       const courses = courseData.courses.filter((course) => course.enrollment_status === "active");
       const totals = reportData.report.totals;
-      content = `<section class="sample-banner">${icon("help")}<span>Only published service content and your account’s recorded activity appear here. Auto-checked results remain provisional until teacher review.</span></section>
-        <div class="stat-grid"><article class="stat-card"><strong class="stat-value">${totals.enrolledCourses}</strong><span class="stat-label">Enrolled courses</span></article><article class="stat-card"><strong class="stat-value">${totals.completedLessons}</strong><span class="stat-label">Lessons completed</span></article><article class="stat-card"><strong class="stat-value">${totals.pendingReviews}</strong><span class="stat-label">Results awaiting review</span></article><article class="stat-card"><strong class="stat-value">${totals.teacherReviewedAttempts}</strong><span class="stat-label">Teacher-reviewed results</span></article></div>
+      content = `<section class="sample-banner">${icon("info")}<span>Only published service content and your account’s recorded activity appear here. Auto-checked results remain provisional until teacher review.</span></section>
+        <div class="stat-grid">
+          <article class="stat-card"><div class="stat-top"><span class="stat-icon stat-blue">${icon("graduation-cap")}</span></div><strong class="stat-value">${totals.enrolledCourses}</strong><span class="stat-label">Enrolled courses</span></article>
+          <article class="stat-card"><div class="stat-top"><span class="stat-icon stat-green">${icon("circle-check")}</span></div><strong class="stat-value">${totals.completedLessons}</strong><span class="stat-label">Lessons completed</span></article>
+          <article class="stat-card"><div class="stat-top"><span class="stat-icon stat-orange">${icon("clock")}</span></div><strong class="stat-value">${totals.pendingReviews}</strong><span class="stat-label">Results awaiting review</span></article>
+          <article class="stat-card"><div class="stat-top"><span class="stat-icon stat-purple">${icon("trophy")}</span></div><strong class="stat-value">${totals.teacherReviewedAttempts}</strong><span class="stat-label">Teacher-reviewed results</span></article>
+        </div>
         <section class="learning-course-grid">${courses.length ? courses.map((course) => learningCourseCard(course, true)).join("") : '<section class="panel"><h2>Start with a course</h2><p>Enroll in an available original resource to unlock its lessons and checks.</p><a class="button button-primary" href="#courses">Browse courses</a></section>'}</section>
         <div class="spec-record-actions"><a class="secondary-button" href="#diagnostic">Take a starting check</a><a class="secondary-button" href="#progress">Open learning report</a></div>`;
     } else if (route === "course-detail" || route === "lesson" || route === "diagnostic" || route === "diagnostic-question" || route === "practice" || route === "assessments") {
@@ -6332,7 +6670,8 @@ async function renderLearningService(route) {
     } else if (route === "progress" || route === "results" || route === "parent-report") {
       const role = sessionStorage.getItem("edupilotRole");
       if (route === "parent-report" && role === "parent") {
-        content = `<section class="panel"><h2>Schoolwork report cards</h2><p>Reviewed assignment and exam marks are available for actively linked, approved learners. The detailed course-progress report remains learner-only.</p><a class="button button-primary" href="#exams-reports">Open schoolwork report cards ${icon("arrow")}</a></section>`;
+        const reportData = await edupilotApi.request("/api/schoolwork/reports");
+        content = `${renderSchoolworkReport(reportData.rows, "parent")}<p class="report-copy">${escapeHtml(reportData.notice)}</p>`;
       } else if (route === "results") {
         const attemptId = sessionStorage.getItem(learningContextKeys.attempt);
         if (!attemptId) throw new Error("No submitted learning result is selected.");
@@ -6674,10 +7013,10 @@ async function renderAIServicePage(route) {
   const app = document.querySelector("#app");
   const initialRoute = window.location.hash.slice(1);
   const pageInfo = {
-    tutor: ["AI tutor", "AI-GENERATED TUTORING · SERVER-CONFIGURED PROVIDER"],
-    "ai-assistant-lab": ["AI learning assistant", "LIVE AI ASSISTANT · SERVER-CONFIGURED PROVIDER"],
-    "ai-learning-center": ["AI learning assistant", "LIVE AI ASSISTANT · SERVER-CONFIGURED PROVIDER"],
-    "tutor-agent-hub": ["Specialized tutor agents", "LIVE SPECIALIST ASSISTANTS · SERVER-CONFIGURED PROVIDER"],
+    tutor: ["AI tutor", "AI-GENERATED TUTORING"],
+    "ai-assistant-lab": ["AI learning assistant", "LIVE AI ASSISTANT"],
+    "ai-learning-center": ["AI learning assistant", "LIVE AI ASSISTANT"],
+    "tutor-agent-hub": ["Specialized tutor agents", "LIVE SPECIALIST ASSISTANTS"],
     "recommendation-center": ["AI learning recommendations", "AI-GENERATED SUGGESTIONS · HUMAN REVIEW REQUIRED"],
     "learning-intelligence": ["AI learning recommendations", "AI-GENERATED SUGGESTIONS · HUMAN REVIEW REQUIRED"],
     "adaptive-profile": ["AI learning recommendations", "AI-GENERATED SUGGESTIONS · HUMAN REVIEW REQUIRED"],
@@ -6686,16 +7025,13 @@ async function renderAIServicePage(route) {
   app.innerHTML = renderShell('<section class="panel"><p role="status">Connecting to AI service…</p></section>', title, subtitle);
   try {
     const status = await edupilotApi.request("/api/ai/status");
-    const configuredBanner = status.configured
-      ? `<div class="sample-banner">${icon("check")}<span>AI provider configured: ${escapeHtml(status.provider)} · ${escapeHtml(status.model)}. Your prompt is sent to this provider and saved in your account history. Never include passwords, contact details, or sensitive personal information.</span></div>`
-      : `<div class="sample-banner">${icon("help")}<span>${escapeHtml(status.setup)} The API key stays on the server and is never placed in browser code.</span></div>`;
-    let content = configuredBanner;
+    let content = "";
     if (route === "tutor") {
       const history = await edupilotApi.request("/api/tutor/messages");
       const messages = history.messages.map((message) => `<div class="chat-row ${message.sender === "learner" ? "student-message" : "tutor-message"}"><span class="chat-avatar">${message.sender === "learner" ? "You" : icon("sparkles")}</span><div><small>${message.sender === "learner" ? "YOU" : message.source === "legacy" ? "EARLIER SAVED TUTOR RESPONSE · PREVIEW" : `AI TUTOR · ${escapeHtml(status.model || "provider")}`}</small><div class="chat-bubble">${escapeHtml(message.message)}</div></div></div>`).join("");
       const selectedCourse = sessionStorage.getItem(learningContextKeys.course) || "";
       const selectedLesson = sessionStorage.getItem(learningContextKeys.lesson) || "";
-      content += `<div class="tutor-layout"><section class="panel tutor-panel"><div class="tutor-top"><div class="tutor-identity"><span class="tutor-avatar">${icon("sparkles")}</span><span><strong>Your AI tutor</strong><small>${status.configured ? "Live provider response" : "Provider not configured"}</small></span></div></div>
+      content += `<div class="tutor-layout"><section class="panel tutor-panel"><div class="tutor-top"><div class="tutor-identity"><span class="tutor-avatar">${icon("sparkles")}</span><span><strong>Your AI tutor</strong>${status.configured ? "<small>Live tutor</small>" : ""}</span></div></div>
         <div class="tutor-chat"><div class="chat-date">YOUR SAVED CONVERSATION</div>${messages || '<p class="empty-state">Ask a learning question to start. Conversation history is private to your account.</p>'}</div>
         <form class="chat-composer ai-chat-composer" data-form="ai-tutor"><label class="sr-only" for="ai-tutor-subject">Subject</label><select id="ai-tutor-subject" name="subject"><option>Mathematics</option><option>General Science</option><option>English</option><option>Computer Science</option></select><textarea name="message" maxlength="2000" placeholder="Ask about an idea, step, or example…" rows="2" aria-label="Message your AI tutor" required></textarea><label class="mock-check ai-consent"><input type="checkbox" name="providerConsent" required><span>I understand my question is sent to the configured AI provider and saved to my account.</span></label><p class="inline-feedback" role="status" aria-live="polite"></p><button class="send-button" type="submit" ${status.configured ? "" : "disabled"} aria-label="Send message">${icon("arrow")}</button></form>
         <p class="tutor-disclaimer">AI can make mistakes. Check answers with your teacher. It does not award grades or certify curriculum content.</p>
@@ -6822,7 +7158,7 @@ async function renderAccountServicePage(route) {
     support: ["Academic support", "LOCAL SUPPORT REQUESTS · STAFF FOLLOW-UP"],
   };
   const [title, subtitle] = pageInfo[route];
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading your account data…</p></section>', title, subtitle);
+  app.innerHTML = renderShell(renderLoadingPanel("Loading your account data…"), title, subtitle);
   try {
     let content = "";
     if (route === "family-setup") {
@@ -7076,7 +7412,7 @@ async function renderAdminApplicationsPage() {
     window.location.hash = currentApiUser()?.role === "admin" ? "academy-overview" : "dashboard";
     return;
   }
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading applications…</p></section>', title, subtitle);
+  app.innerHTML = renderShell(renderLoadingPanel("Loading applications…"), title, subtitle);
   try {
     const adminData = await edupilotApi.request("/api/admin-applications");
     const adminRows = adminData.applications.map((application) => {
@@ -7333,7 +7669,7 @@ async function renderContentIntakePage(route) {
   const app = document.querySelector("#app");
   const title = route === "content-ingestion" ? "Content intake" : "Content review queue";
   const subtitle = "HISTORICAL CONTENT RECORDS · HUMAN REVIEW · NO NEW FILE SUBMISSIONS";
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading content review records…</p></section>', title, subtitle);
+  app.innerHTML = renderShell(renderLoadingPanel("Loading content review records…"), title, subtitle);
   try {
     const data = await edupilotApi.request("/api/content-intake");
     const items = data.items || [];
@@ -7365,7 +7701,7 @@ async function renderHomeLegacyRecordsPage(route) {
     app.innerHTML = renderShell('<section class="panel home-gate"><h2>Parent account required</h2><p>Sign in with an approved parent account to manage private Home School records.</p><a class="button button-primary" href="#parent-login">Parent sign in</a></section>', title, subtitle);
     return;
   }
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading Home School records…</p></section>', title, subtitle);
+  app.innerHTML = renderShell(renderLoadingPanel("Loading Home School records…"), title, subtitle);
   try {
     const data = await edupilotApi.request(`/api/home-school/legacy-records?kind=${kind}`);
     const records = data.records || [];
@@ -7409,7 +7745,7 @@ async function renderSchoolworkPage(route) {
   const title = route === "assignments-hub" ? "Assignments and homework" : "Exams and report cards";
   const subtitle = "SHARED COURSE WORKFLOW · REVIEWED SCORES ONLY · UNOFFICIAL RECORDS";
   const role = currentApiUser()?.role || sessionStorage.getItem("edupilotRole");
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading shared schoolwork…</p></section>', title, subtitle);
+  app.innerHTML = renderShell(renderLoadingPanel("Loading shared schoolwork…"), title, subtitle);
   try {
     const kind = route === "assignments-hub" ? "assignment" : "exam";
     const [itemData, coursesData, reportsData] = await Promise.all([
@@ -7524,7 +7860,7 @@ async function renderAcademyOperationsPage(route) {
     app.innerHTML = renderShell('<section class="panel"><h2>Sign in to continue</h2><p>Academy records are available to authorized account roles.</p><a class="button button-primary" href="#login">Sign in</a></section>', title, "LIVE ACADEMY RECORDS");
     return;
   }
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading live academy records…</p></section>', title, "POSTGRESQL RECORDS · TENANT-SCOPED ACCESS");
+  app.innerHTML = renderShell(renderLoadingPanel("Loading live academy records…"), title, "POSTGRESQL RECORDS · TENANT-SCOPED ACCESS");
   try {
     let content = "";
     const role = account.role;
@@ -8035,6 +8371,10 @@ function render() {
     void renderAcademyOperationsPage(route);
     return;
   }
+  if (["parent-dashboard", "home-parent-dashboard"].includes(route)) {
+    void renderParentDashboardPage(route);
+    return;
+  }
   if (["family-planner", "home-calendar", "parent-monitoring"].includes(route)) {
     if (account?.role !== "parent") {
       const title = route === "home-calendar" ? "Home learning calendar" : "Family planner";
@@ -8096,7 +8436,7 @@ function render() {
   }
   if (route === "ai-assistant-lab") {
     const screen = specScreenByRoute[route];
-    app.innerHTML = renderShell(renderAIAssistantLabPage(), screen?.title ?? "AI learning assistant", "LIVE AI SERVICE · SERVER-CONFIGURED PROVIDER");
+    app.innerHTML = renderShell(renderAIAssistantLabPage(), screen?.title ?? "AI learning assistant", "LIVE AI SERVICE");
     return;
   }
   if (route === "learning-experience-hub") {
@@ -9092,8 +9432,24 @@ document.addEventListener("click", async (event) => {
       actionButton.disabled = false;
     }
   }
+  if (action === "toggle-sidebar") {
+    if (window.matchMedia("(max-width: 760px)").matches) {
+      const open = document.body.classList.toggle("menu-open");
+      actionButton.setAttribute("aria-expanded", String(open));
+      actionButton.setAttribute("aria-label", "Toggle navigation");
+    } else {
+      const collapsed = document.body.classList.toggle("sidebar-collapsed");
+      actionButton.setAttribute("aria-expanded", String(!collapsed));
+      actionButton.setAttribute("aria-label", "Toggle navigation");
+    }
+  }
   if (action === "open-menu") document.body.classList.add("menu-open");
-  if (action === "close-menu") document.body.classList.remove("menu-open");
+  if (action === "close-menu") {
+    document.body.classList.remove("menu-open");
+    const menuButton = document.querySelector('[data-action="toggle-sidebar"]');
+    menuButton?.setAttribute("aria-expanded", "false");
+    menuButton?.setAttribute("aria-label", "Toggle navigation");
+  }
   if (action === "switch-educator-role") {
     const role = String(actionButton.dataset.role || "");
     try {
@@ -11996,5 +12352,13 @@ window.addEventListener("hashchange", () => {
     });
   }
   render();
+});
+window.addEventListener("resize", () => {
+  const menuButton = document.querySelector('[data-action="toggle-sidebar"]');
+  if (!menuButton) return;
+  const expanded = window.matchMedia("(max-width: 760px)").matches
+    ? document.body.classList.contains("menu-open")
+    : !document.body.classList.contains("sidebar-collapsed");
+  menuButton.setAttribute("aria-expanded", String(expanded));
 });
 void initializeApp();
