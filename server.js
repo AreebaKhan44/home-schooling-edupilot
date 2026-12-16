@@ -1521,6 +1521,14 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
     ALTER TABLE educator_applications DROP CONSTRAINT IF EXISTS educator_applications_status_check;
     ALTER TABLE educator_applications ADD CONSTRAINT educator_applications_status_check
       CHECK (status IN ('pending_verification','profile_incomplete','pending_phone_verification','pending_review','approved','rejected'));
+    UPDATE users SET account_approval_status='approved'
+      WHERE role IN ('parent','student') AND account_approval_status='pending_review';
+    UPDATE family_account_applications SET status='approved',updated_at=NOW()
+      WHERE role IN ('parent','student') AND status='pending_review';
+    UPDATE users SET educator_approval_status='approved'
+      WHERE role IN ('teacher','tutor') AND educator_approval_status='pending_review';
+    UPDATE educator_applications e SET status='approved',updated_at=NOW()
+      FROM users u WHERE e.user_id=u.id AND u.role IN ('teacher','tutor') AND e.status='pending_review';
     CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_e164_unique
       ON users(phone_e164) WHERE phone_e164 IS NOT NULL;
     ALTER TABLE exam_attempts ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'submitted';
@@ -2363,11 +2371,9 @@ async function authenticate(req, res, next) {
       || (req.path === "/api/auth/logout" && req.method === "POST");
     if (!applicationRoute && !accountRoute) {
       return res.status(403).json({
-        error: user.account_approval_status === "pending_review"
-          ? "Wait until an administrator reviews and approves your account."
-          : user.account_approval_status === "rejected"
-            ? "Your account application was not approved."
-            : "Complete your account verification before using this feature.",
+        error: user.account_approval_status === "rejected"
+          ? "Your account application was not approved."
+          : "Complete your account verification before using this feature.",
         accountStatus: user.account_approval_status,
       });
     }
@@ -2379,11 +2385,9 @@ async function authenticate(req, res, next) {
       || (req.path === "/api/auth/logout" && req.method === "POST");
     if (!applicationRoute && !accountRoute) {
       return res.status(403).json({
-        error: user.educator_approval_status === "pending_review"
-          ? "Wait until an administrator reviews and approves your educator profile."
-          : user.educator_approval_status === "rejected"
-            ? "Your educator profile was not approved."
-            : "Complete and submit your educator profile before using this feature.",
+        error: user.educator_approval_status === "rejected"
+          ? "Your educator profile was not approved."
+          : "Complete your educator profile before using this feature.",
         educatorStatus: user.educator_approval_status,
       });
     }
@@ -2788,10 +2792,10 @@ app.post("/api/auth/signup", async (req, res) => {
   const allowed = ["parent", "teacher", "tutor"];
   if (!allowed.includes(role)) return res.status(400).json({ error: "Only parent, teacher, or tutor signup is allowed." });
   if (role === "parent") {
-    return res.status(400).json({ error: "Parent accounts must complete email verification and administrator review through the family account application." });
+    return res.status(400).json({ error: "Parent accounts must be created through the parent signup flow and verified by email." });
   }
   if (role !== "parent") {
-    return res.status(400).json({ error: "Teacher and tutor accounts must complete contact verification and credential review through educator signup." });
+    return res.status(400).json({ error: "Teacher and tutor accounts must be created through the educator signup flow and verified by email." });
   }
   const secondaryRole = req.body.dualEducator === true
     ? role === "teacher" ? "tutor" : role === "tutor" ? "teacher" : null
@@ -2988,7 +2992,7 @@ app.post("/api/auth/account-applications/:applicationId/verify", async (req, res
   res.json({
     role: application.role,
     status: "profile_incomplete",
-    message: "Email verified. Sign in to complete your profile, verify a phone number, and submit your account for administrator review.",
+    message: "Email verified. Sign in to complete your profile and activate your account.",
   });
 });
 
@@ -4070,6 +4074,9 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     && routingCode.length <= 40 && /^[A-Z0-9 -]*$/.test(routingCode)
     && swiftBic.length <= 11 && /^[A-Z0-9]*$/.test(swiftBic)
     && (!payoutCurrency || /^[A-Z]{3}$/.test(payoutCurrency));
+  if (req.body.detailsConfirmed !== "true") {
+    return invalid(400, "Confirm that your educator profile information is accurate.");
+  }
   if (!isUuid(applicationId)
       || (phone && !/^\+[1-9]\d{7,14}$/.test(phone))
       || (registrationId && !/^[A-Z0-9][A-Z0-9./_-]{2,63}$/.test(registrationId))
@@ -4124,8 +4131,6 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     payoutCurrency,
   });
   const client = await pool.connect();
-  let application;
-  const staffNotifications = [];
   try {
     await client.query("BEGIN");
     const pending = await client.query(
@@ -4136,36 +4141,23 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
       await client.query("ROLLBACK");
       return invalid(409, "This application is no longer waiting for profile details.");
     }
-    const savedApplication = await client.query(
+    await client.query(
       `UPDATE educator_applications SET teacher_registration_id=$1,qualification=$2,institution=$3,
          subject_specialization=$4,experience_years=$5,profile_photo_upload_id=NULL,educator_id_upload_id=NULL,
          qualification_upload_id=NULL,identity_document_upload_id=NULL,background_check_upload_id=NULL,
          professional_profile=$6::jsonb,sensitive_details_encrypted=$7,
          profile_submitted_at=NOW(),profile_confirmed_at=CASE WHEN $8::boolean THEN NOW() ELSE NULL END,
-         status='pending_review',updated_at=NOW()
-       WHERE id=$9 AND user_id=$10
-       RETURNING id,tenant_id`,
+         status='approved',updated_at=NOW()
+       WHERE id=$9 AND user_id=$10`,
       [registrationId || null, qualification || null, institution || null, subject || null,
         experienceYearsInput ? experienceYears : null,
         JSON.stringify(professionalProfile), encryptedSensitiveDetails,
         req.body.detailsConfirmed === "true", applicationId, req.user.id],
     );
     await client.query(
-      "UPDATE users SET educator_approval_status='pending_review' WHERE id=$1",
+      "UPDATE users SET educator_approval_status='approved' WHERE id=$1",
       [req.user.id],
     );
-    const staff = await client.query(
-      "SELECT id FROM users WHERE role='system' OR (tenant_id=$1 AND role='admin')",
-      [req.user.tenant_id],
-    );
-    for (const member of staff.rows) {
-      const notification = await client.query(
-        "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
-        [member.id, "Educator profile needs review", `${req.user.name} submitted a ${req.user.role} application · #${applicationId}`],
-      );
-      staffNotifications.push({ userId: member.id, notification: notification.rows[0] });
-    }
-    application = savedApplication.rows[0];
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -4175,16 +4167,10 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     client.release();
   }
   await audit(req, "educator.profile.submit", "educator_application", applicationId);
-  for (const item of staffNotifications) {
-    broadcast({ type: "notification", userId: item.userId, notification: item.notification });
-  }
-  broadcast({ type: "educator-application-created", tenantId: application.tenant_id });
-  broadcast({ type: "educator-application-created", systemAdminsOnly: true });
-  broadcast({ type: "educator-profile-submitted", userId: req.user.id, status: "pending_review" });
   res.status(201).json({
     applicationId,
-    status: "pending_review",
-    message: "Your profile details have been submitted for administrator review.",
+    status: "approved",
+    message: "Your profile is complete and your educator account is active.",
   });
 });
 
@@ -4193,13 +4179,11 @@ app.post("/api/auth/educator-applications/:applicationId/verify-phone", authenti
   const submittedCode = String(req.body.phoneCode || "").trim();
   if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid educator application." });
   const client = await pool.connect();
-  let applicant;
-  const staffNotifications = [];
   try {
     await client.query("BEGIN");
     const application = await client.query(
-      `SELECT e.status,e.user_id,e.tenant_id,u.name,u.role
-       FROM educator_applications e JOIN users u ON u.id=e.user_id
+      `SELECT e.status,e.user_id
+       FROM educator_applications e
        WHERE e.id=$1 AND e.user_id=$2 FOR UPDATE OF e`,
       [applicationId, req.user.id],
     );
@@ -4241,25 +4225,13 @@ app.post("/api/auth/educator-applications/:applicationId/verify-phone", authenti
       [applicationId],
     );
     await client.query(
-      "UPDATE educator_applications SET status='pending_review',updated_at=NOW() WHERE id=$1",
+      "UPDATE educator_applications SET status='approved',updated_at=NOW() WHERE id=$1",
       [applicationId],
     );
     await client.query(
-      "UPDATE users SET phone_verified_at=NOW(),educator_approval_status='pending_review' WHERE id=$1",
+      "UPDATE users SET phone_verified_at=NOW(),educator_approval_status='approved' WHERE id=$1",
       [req.user.id],
     );
-    applicant = application.rows[0];
-    const staff = await client.query(
-      "SELECT id FROM users WHERE role='system' OR (tenant_id=$1 AND role='admin')",
-      [applicant.tenant_id],
-    );
-    for (const member of staff.rows) {
-      const notification = await client.query(
-        "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
-        [member.id, "Educator profile needs review", `${applicant.name} submitted a ${applicant.role} application · #${applicationId}`],
-      );
-      staffNotifications.push({ userId: member.id, notification: notification.rows[0] });
-    }
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -4268,15 +4240,9 @@ app.post("/api/auth/educator-applications/:applicationId/verify-phone", authenti
     client.release();
   }
   await audit(req, "educator.profile.phone_verified", "educator_application", applicationId);
-  for (const item of staffNotifications) {
-    broadcast({ type: "notification", userId: item.userId, notification: item.notification });
-  }
-  broadcast({ type: "educator-application-created", tenantId: applicant.tenant_id });
-  broadcast({ type: "educator-application-created", systemAdminsOnly: true });
-  broadcast({ type: "educator-profile-submitted", userId: req.user.id, status: "pending_review" });
   res.json({
-    status: "pending_review",
-    message: "Profile submitted. Wait until an administrator reviews and approves your profile before using dashboard features.",
+    status: "approved",
+    message: "Phone verified. Your educator account is active.",
   });
 });
 
@@ -4467,181 +4433,6 @@ app.post("/api/auth/login/resend-otp", async (req, res) => {
   return res.json({ delivery, message: "A new sign-in OTP was sent." });
 });
 
-app.get("/api/educator-applications", authenticate, requireRole("admin", "system"), async (req, res) => {
-  const isSystem = req.user.role === "system";
-  const result = await pool.query(
-    `SELECT e.id,e.user_id,e.tenant_id,e.teacher_registration_id,e.qualification,e.institution,
-       e.subject_specialization,e.status,e.review_note,e.reviewed_at,e.created_at,
-       e.experience_years,e.professional_profile,e.sensitive_details_encrypted,
-       u.name,u.email,u.phone_e164,u.role,u.secondary_role,u.email_verified_at,u.phone_verified_at,
-       idf.original_name AS educator_id_document_name,
-       f.id AS qualification_document_id,f.original_name AS qualification_document_name,
-       idf.id AS educator_id_document_id,
-       f.mime_type AS qualification_document_mime_type,f.size_bytes AS qualification_document_size,
-       photo.original_name AS profile_photo_name,
-       nic.original_name AS identity_document_name,
-       background.original_name AS background_check_document_name
-     FROM educator_applications e
-     JOIN users u ON u.id=e.user_id
-     LEFT JOIN uploads f ON f.id=e.qualification_upload_id
-     LEFT JOIN uploads idf ON idf.id=e.educator_id_upload_id
-     LEFT JOIN uploads photo ON photo.id=e.profile_photo_upload_id
-     LEFT JOIN uploads nic ON nic.id=e.identity_document_upload_id
-     LEFT JOIN uploads background ON background.id=e.background_check_upload_id
-     WHERE ($1::boolean=true OR e.tenant_id=$2)
-     ORDER BY CASE WHEN e.status='pending_review' THEN 0 ELSE 1 END,e.created_at DESC
-     LIMIT 100`,
-    [isSystem, req.user.tenant_id],
-  );
-  const applications = result.rows.map((row) => {
-    const { sensitive_details_encrypted, ...application } = row;
-    return {
-      ...application,
-      sensitiveDetails: sensitive_details_encrypted
-        ? decryptEducatorSensitiveDetails(sensitive_details_encrypted)
-        : {},
-    };
-  });
-  res.json({ applications });
-});
-
-app.get("/api/account-applications", authenticate, requireRole("admin", "system"), async (req, res) => {
-  const isSystem = req.user.role === "system";
-  const result = await pool.query(
-    `SELECT a.id,a.user_id,a.tenant_id,a.role,a.guardian_id,a.relationship,
-       a.guardian_consent_recorded_at,a.profile,a.phone_e164,a.status,a.review_note,
-       a.reviewed_at,a.created_at,u.name,u.email,u.email_verified_at,u.phone_verified_at,
-       guardian.name AS guardian_name,guardian.email AS guardian_email,
-       EXISTS (
-         SELECT 1 FROM uploads photo
-         WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status IN ('clean','unscanned')
-       ) AS has_profile_photo,
-       COALESCE((
-         SELECT json_agg(json_build_object(
-           'id',c.id,'title',c.title,'issuingOrganization',c.issuing_organization,
-           'issueDate',c.issue_date
-         ) ORDER BY c.created_at DESC)
-         FROM student_profile_certificates c
-         WHERE c.student_id=a.user_id AND c.tenant_id=a.tenant_id
-       ),'[]'::json) AS certificates
-     FROM family_account_applications a
-     JOIN users u ON u.id=a.user_id
-     LEFT JOIN users guardian ON guardian.id=a.guardian_id
-     WHERE ($1::boolean=true OR a.tenant_id=$2)
-     ORDER BY CASE WHEN a.status='pending_review' THEN 0 ELSE 1 END,a.created_at DESC
-     LIMIT 200`,
-    [isSystem, req.user.tenant_id],
-  );
-  res.json({
-    applications: result.rows.map((application) => ({
-      ...application,
-      profile: application.profile && {
-        ...application.profile,
-        age: calculateAge(application.profile.dateOfBirth),
-      },
-    })),
-  });
-});
-
-app.get("/api/account-applications/:applicationId/student-profile-photo", authenticate, requireRole("admin", "system"), async (req, res, next) => {
-  const result = await pool.query(
-    `SELECT up.stored_name,up.mime_type
-     FROM family_account_applications a
-     JOIN users u ON u.id=a.user_id AND u.profile_photo_upload_id IS NOT NULL
-     JOIN uploads up ON up.id=u.profile_photo_upload_id AND up.scan_status IN ('clean','unscanned')
-     WHERE a.id=$1 AND a.role='student'
-       AND ($2='system' OR a.tenant_id=$3)`,
-    [req.params.applicationId, req.user.role, req.user.tenant_id],
-  );
-  if (!result.rowCount) return res.status(404).json({ error: "Student profile photo not found." });
-  res.set({
-    "Cache-Control": "private, no-store",
-    "Content-Type": result.rows[0].mime_type,
-    "X-Content-Type-Options": "nosniff",
-  });
-  res.sendFile(path.join(uploadDirectory, result.rows[0].stored_name), (error) => {
-    if (error && !res.headersSent) next(error);
-  });
-});
-
-app.patch("/api/account-applications/:applicationId", authenticate, requireRole("admin", "system"), async (req, res) => {
-  const status = String(req.body.status || "");
-  const reviewNote = String(req.body.reviewNote || "").trim();
-  const applicationId = String(req.params.applicationId || "");
-  if (!["approved", "rejected"].includes(status) || reviewNote.length > 1000) {
-    return res.status(400).json({ error: "Choose approve or reject and enter an optional review note up to 1,000 characters." });
-  }
-  if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid account application." });
-  const client = await pool.connect();
-  let application;
-  const notifications = [];
-  try {
-    await client.query("BEGIN");
-    const updated = await client.query(
-      `UPDATE family_account_applications a
-       SET status=$1,review_note=$2,reviewed_by=$3,reviewed_at=NOW(),updated_at=NOW()
-       WHERE a.id=$4 AND a.status='pending_review'
-         AND ($5::boolean=true OR a.tenant_id=$6)
-       RETURNING a.id,a.user_id,a.tenant_id,a.role,a.guardian_id,a.status,a.review_note`,
-      [status, reviewNote || null, req.user.id, applicationId, req.user.role === "system", req.user.tenant_id],
-    );
-    if (!updated.rowCount) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({ error: "Pending family account application not found." });
-    }
-    application = updated.rows[0];
-    const user = await client.query("SELECT name FROM users WHERE id=$1", [application.user_id]);
-    await client.query(
-      "UPDATE users SET account_approval_status=$1 WHERE id=$2",
-      [status, application.user_id],
-    );
-    const notification = await client.query(
-      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
-      [
-        application.user_id,
-        status === "approved" ? "Account approved" : "Account application decision",
-        status === "approved"
-          ? "Your account has been approved. Your EduPilot portal is now available."
-          : `Your account application was not approved.${reviewNote ? ` Review note: ${reviewNote}` : ""}`,
-      ],
-    );
-    notifications.push({ userId: application.user_id, notification: notification.rows[0] });
-    if (application.guardian_id) {
-      const guardianNotification = await client.query(
-        "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
-        [
-          application.guardian_id,
-          status === "approved" ? "Student account approved" : "Student application decision",
-          status === "approved"
-            ? `${user.rows[0].name}'s student account has been approved.`
-            : `${user.rows[0].name}'s student account was not approved.${reviewNote ? ` Review note: ${reviewNote}` : ""}`,
-        ],
-      );
-      notifications.push({ userId: application.guardian_id, notification: guardianNotification.rows[0] });
-    }
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-  await audit(req, `family_account.application.${status}`, "family_account_application", applicationId, { reviewNote });
-  for (const item of notifications) {
-    broadcast({ type: "notification", userId: item.userId, notification: item.notification });
-  }
-  broadcast({
-    type: "family-account-decision",
-    userId: application.user_id,
-    guardianId: application.guardian_id,
-    status,
-    role: application.role,
-    reviewNote: application.review_note,
-  });
-  if (application.guardian_id) broadcast({ type: "family-link-updated", userId: application.guardian_id });
-  res.json({ application: { id: application.id, status, reviewNote: application.review_note } });
-});
-
 async function downloadEducatorDocument(req, res, next, uploadColumn) {
   if (!["admin", "system"].includes(req.user.role)) return res.status(403).json({ error: "Administrator access required." });
   if (!isUuid(req.params.applicationId)) return res.status(400).json({ error: "Invalid educator application." });
@@ -4672,82 +4463,6 @@ app.get("/api/educator-applications/:applicationId/identity-document", authentic
 });
 app.get("/api/educator-applications/:applicationId/background-check-document", authenticate, (req, res, next) => {
   return downloadEducatorDocument(req, res, next, "background_check_upload_id");
-});
-
-app.patch("/api/educator-applications/:applicationId", authenticate, requireRole("admin", "system"), async (req, res) => {
-  const status = String(req.body.status || "");
-  const reviewNote = String(req.body.reviewNote || "").trim();
-  if (!["approved", "rejected"].includes(status) || reviewNote.length > 1000) {
-    return res.status(400).json({ error: "Choose approve or reject and enter an optional review note up to 1,000 characters." });
-  }
-  const applicationId = String(req.params.applicationId || "");
-  if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid educator application." });
-  const client = await pool.connect();
-  let application;
-  let applicantNotification;
-  try {
-    await client.query("BEGIN");
-    const result = await client.query(
-      `UPDATE educator_applications e SET status=$1,review_note=$2,reviewed_by=$3,reviewed_at=NOW(),updated_at=NOW()
-       FROM users u
-       WHERE e.id=$4 AND e.user_id=u.id AND e.status='pending_review'
-         AND ($5::boolean=true OR e.tenant_id=$6)
-       RETURNING e.id,e.user_id,e.tenant_id,e.status,e.review_note,u.email,u.name,u.role`,
-      [status, reviewNote || null, req.user.id, applicationId, req.user.role === "system", req.user.tenant_id],
-    );
-    if (!result.rowCount) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({ error: "Pending educator application not found." });
-    }
-    application = result.rows[0];
-    await client.query(
-      "UPDATE users SET educator_approval_status=$1 WHERE id=$2",
-      [status, application.user_id],
-    );
-    const notification = await client.query(
-      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
-      [
-        application.user_id,
-        status === "approved" ? "Educator profile approved" : "Educator profile decision",
-        status === "approved"
-          ? "Your educator profile was approved. All teacher/tutor dashboard features are now available."
-          : `Your educator profile was not approved.${reviewNote ? ` Review note: ${reviewNote}` : ""}`,
-      ],
-    );
-    applicantNotification = notification.rows[0];
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-  await audit(req, `educator.application.${status}`, "educator_application", applicationId, { reviewNote });
-  broadcast({ type: "notification", userId: application.user_id, notification: applicantNotification });
-  broadcast({
-    type: "educator-application-decision",
-    userId: application.user_id,
-    status,
-    role: application.role,
-    reviewNote: application.review_note,
-    message: status === "approved"
-      ? "Your profile was approved. All dashboard features are unlocked."
-      : `Your profile was not approved.${reviewNote ? ` ${reviewNote}` : ""}`,
-  });
-  try {
-    if (process.env.SMTP_HOST) {
-      await sendNotificationEmail(
-        application.email,
-        `EduPilot educator application ${status}`,
-        status === "approved"
-          ? "Your educator account has been approved. You can now sign in."
-          : `Your educator application was not approved.${reviewNote ? ` Review note: ${reviewNote}` : ""}`,
-      );
-    }
-  } catch (error) {
-    console.error(`[educator-verification] decision email failed for application ${applicationId}: ${error.message}`);
-  }
-  res.json({ application: { id: application.id, status: application.status, reviewNote: application.review_note } });
 });
 
 app.post("/api/auth/forgot", async (req, res) => {
@@ -10825,7 +10540,7 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
     const notification = await client.query(
       `INSERT INTO notifications(user_id,title,body)
        VALUES ($1,'Student account application started',$2) RETURNING *`,
-      [req.user.id, `${name}'s student login is awaiting email verification, profile completion, and administrator approval.`],
+      [req.user.id, `${name}'s student login is awaiting email verification and profile completion.`],
     );
     await client.query("COMMIT");
     await audit(req, "family.learner.application.create", "family_account_application", applicationId, { relationship });
@@ -10840,7 +10555,6 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
     }
     broadcast({ type: "notification", userId: req.user.id, notification: notification.rows[0] });
     broadcast({ type: "family-link-updated", userId: req.user.id });
-    broadcast({ type: "family-account-application-created", tenantId: req.user.tenant_id });
     let delivery;
     try {
       delivery = await deliverEducatorOtp({ id: applicationId, email }, "email", emailCode, "family");
@@ -10854,7 +10568,7 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
       email,
       role: "student",
       delivery,
-      message: "Student account created and linked. Verify the learner's email, then complete the profile, phone verification, and admin review.",
+      message: "Student account created and linked. Verify the learner's email and complete the profile to activate the account.",
       learner: {
         ...learner.rows[0],
         family_link_id: link.rows[0].id,
@@ -11038,12 +10752,12 @@ app.post("/api/auth/family-applications/:applicationId/profile", authenticate, a
     };
     await client.query(
       `UPDATE family_account_applications
-       SET profile=$1::jsonb,status='pending_review',updated_at=NOW()
+       SET profile=$1::jsonb,status='approved',updated_at=NOW()
        WHERE id=$2`,
       [JSON.stringify(profile), applicationId],
     );
     await client.query(
-      "UPDATE users SET account_approval_status='pending_review' WHERE id=$1",
+      "UPDATE users SET account_approval_status='approved' WHERE id=$1",
       [req.user.id],
     );
     await client.query("COMMIT");
@@ -11055,8 +10769,8 @@ app.post("/api/auth/family-applications/:applicationId/profile", authenticate, a
   }
   await audit(req, "family_account.profile.submit", "family_account_application", applicationId, { role: application.role });
   res.status(201).json({
-    status: "pending_review",
-    message: "Profile saved and submitted for administrator review.",
+    status: "approved",
+    message: "Your profile is complete and your account is active.",
   });
 });
 
@@ -11132,7 +10846,6 @@ app.post("/api/auth/family-applications/:applicationId/verify-phone", authentica
   if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid account application." });
   const client = await pool.connect();
   let application;
-  const staffNotifications = [];
   try {
     await client.query("BEGIN");
     const found = await client.query(
@@ -11179,30 +10892,19 @@ app.post("/api/auth/family-applications/:applicationId/verify-phone", authentica
       [applicationId],
     );
     await client.query(
-      "UPDATE family_account_applications SET status='pending_review',updated_at=NOW() WHERE id=$1",
+      "UPDATE family_account_applications SET status='approved',updated_at=NOW() WHERE id=$1",
       [applicationId],
     );
     await client.query(
-      "UPDATE users SET account_approval_status='pending_review',phone_verified_at=NOW() WHERE id=$1",
+      "UPDATE users SET account_approval_status='approved',phone_verified_at=NOW() WHERE id=$1",
       [req.user.id],
     );
-    const staff = await client.query(
-      "SELECT id FROM users WHERE role='system' OR (tenant_id=$1 AND role='admin')",
-      [application.tenant_id],
-    );
-    for (const member of staff.rows) {
-      const notification = await client.query(
-        "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
-        [member.id, "Family account needs review", `${application.name} submitted a ${application.role} account application · #${applicationId}`],
-      );
-      staffNotifications.push({ userId: member.id, notification: notification.rows[0] });
-    }
     if (application.guardian_id) {
       const notification = await client.query(
         "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
-        [application.guardian_id, "Student account submitted for review", `${application.name}'s profile is awaiting administrator approval.`],
+        [application.guardian_id, "Student account is active", `${application.name}'s profile is complete and their account is active.`],
       );
-      staffNotifications.push({ userId: application.guardian_id, notification: notification.rows[0] });
+      application.guardianNotification = notification.rows[0];
     }
     await client.query("COMMIT");
   } catch (error) {
@@ -11212,14 +10914,12 @@ app.post("/api/auth/family-applications/:applicationId/verify-phone", authentica
     client.release();
   }
   await audit(req, "family_account.phone_verified", "family_account_application", applicationId, { role: application.role });
-  for (const item of staffNotifications) {
-    broadcast({ type: "notification", userId: item.userId, notification: item.notification });
+  if (application.guardian_id && application.guardianNotification) {
+    broadcast({ type: "notification", userId: application.guardian_id, notification: application.guardianNotification });
   }
-  broadcast({ type: "family-account-application-created", tenantId: application.tenant_id });
-  broadcast({ type: "family-account-submitted", userId: req.user.id, status: "pending_review" });
   res.json({
-    status: "pending_review",
-    message: "Phone verified. Your account is waiting for administrator review; account features remain locked until approval.",
+    status: "approved",
+    message: "Phone verified. Your account is active.",
   });
 });
 

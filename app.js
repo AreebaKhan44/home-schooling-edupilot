@@ -334,66 +334,6 @@ function connectRealtime() {
           });
           return;
         }
-        if (message.type === "educator-application-decision"
-            && Number(message.userId) === Number(currentApiUserId())) {
-          const user = currentApiUser();
-          edupilotApi.setSession({
-            ...user,
-            educator_approval_status: message.status,
-            educator_application_status: message.status,
-            educator_review_note: message.reviewNote || null,
-          });
-          showDemoToast(message.message || "Your educator profile status changed.");
-          if (message.status === "approved") {
-            sessionStorage.setItem("edupilotRole", user.role);
-            window.location.hash = "tutor-dashboard";
-          } else {
-            window.location.hash = "educator-pending";
-          }
-          render();
-          return;
-        }
-        if (message.type === "educator-profile-submitted"
-            && Number(message.userId) === Number(currentApiUserId())) {
-          const user = currentApiUser();
-          edupilotApi.setSession({
-            ...user,
-            educator_approval_status: message.status,
-            educator_application_status: message.status,
-          });
-          window.location.hash = "educator-pending";
-          render();
-          return;
-        }
-        if (message.type === "family-account-decision"
-            && Number(message.userId) === Number(currentApiUserId())) {
-          const user = currentApiUser();
-          edupilotApi.setSession({
-            ...user,
-            account_approval_status: message.status,
-            family_application_status: message.status,
-            family_review_note: message.reviewNote || null,
-          });
-          showDemoToast(message.status === "approved"
-            ? "Your account has been approved."
-            : `Your account was not approved.${message.reviewNote ? ` ${message.reviewNote}` : ""}`);
-          window.location.hash = message.status === "approved"
-            ? user.role === "student" ? "dashboard" : "parent-dashboard"
-            : "family-onboarding";
-          render();
-          return;
-        }
-        if (message.type === "family-account-submitted"
-            && Number(message.userId) === Number(currentApiUserId())) {
-          edupilotApi.setSession({
-            ...currentApiUser(),
-            account_approval_status: message.status,
-            family_application_status: message.status,
-          });
-          window.location.hash = "family-onboarding";
-          render();
-          return;
-        }
         if (message.type === "student-rewards-updated"
             && Number(message.userId) === Number(currentApiUserId())
             && currentApiUser()?.role === "student") {
@@ -488,11 +428,6 @@ function connectRealtime() {
             && learningRoute === "family-setup"
             && !familySetupFlowActive) {
           void renderAccountServicePage("family-setup");
-          return;
-        }
-        if (["educator-application-created", "family-account-application-created"].includes(message.type)
-            && learningRoute === "educator-applications") {
-          void renderEducatorApplicationsPage();
           return;
         }
         if (["notification", "invoice-created", "invoice-updated", "refund-updated", "tutor-message", "evidence-updated"].includes(message.type)) {
@@ -3152,7 +3087,6 @@ function renderShell(content, title, subtitle = "Your learning space") {
     ],
     "Academy operations": [
       ["Admin overview", "grid", "academy-overview"], ["Enrollments", "users", "enrollment-admin"],
-      ["Account requests", "users", "educator-applications"],
       ["Course authoring", "book", "academic-studio"], ["Assessment design", "clipboard", "assessment-studio"],
       ["Tutor coverage", "calendar", "tutor-assignments"], ["Gamification", "sparkles", "gamification-admin"],
       ["Learning analytics", "chart", "analytics-overview"],
@@ -3163,7 +3097,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
     ],
     "System operations": [
       ["Admin overview", "grid", "academy-overview"], ["Access control", "lock", "access-admin"],
-      ["Account requests", "users", "educator-applications"],
+      ["Admin access requests", "users", "admin-applications"],
       ["Safety review", "warning", "safety-review"], ["AI monitoring", "chart", "ai-monitoring"],
       ["Platform controls", "settings", "platform-controls"], ["Interoperability", "grid", "interoperability-hub"],
       ["Learning analytics", "chart", "analytics-overview"],
@@ -3262,7 +3196,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
     "development-roadmap", "homeschool-admin", "screen-index",
   ];
   return `
-    <div class="app-shell ${cosmeticClass} ${["family-setup", "account-profile", "family-onboarding", "educator-profile", "educator-pending", "educator-applications"].includes(activeRoute) ? "identity-design-shell" : ""} ${studentDesignRoutes.includes(activeRoute) ? "student-design-shell" : ""} ${portalDesignRoutes.includes(activeRoute) || activeRoute.startsWith("home-") ? "portal-design-shell" : ""}">
+    <div class="app-shell ${cosmeticClass} ${["family-setup", "account-profile", "family-onboarding", "educator-profile", "educator-pending", "admin-applications"].includes(activeRoute) ? "identity-design-shell" : ""} ${studentDesignRoutes.includes(activeRoute) ? "student-design-shell" : ""} ${portalDesignRoutes.includes(activeRoute) || activeRoute.startsWith("home-") ? "portal-design-shell" : ""}">
       <div class="sidebar-backdrop" data-action="close-menu"></div>
       <aside class="sidebar" id="sidebar" aria-label="Main navigation">
         <a class="brand" href="#dashboard" aria-label="EduPilot Academy home">
@@ -3321,9 +3255,9 @@ function renderEducatorVerificationStep(form, applicationId, application) {
       : status === "pending_phone_verification"
         ? "Your educator profile is being completed. Sign in to verify your phone number."
         : status === "pending_review"
-          ? "Your application is awaiting administrator review. Sign in to see its status."
+          ? "Your educator profile is complete. Sign in to continue."
           : status === "approved"
-            ? "Your educator account has been approved. You can now sign in."
+            ? "Your educator account is active. You can now sign in."
             : status === "rejected"
               ? `This educator application was not approved.${application.reviewNote ? ` ${application.reviewNote}` : ""}`
               : `Application status: ${status.replace(/_/g, " ")}.`;
@@ -3440,8 +3374,8 @@ function renderFamilyAccountEmailVerifiedStep(form, result) {
   form.dataset.form = "family-account-email-verified";
   form.innerHTML = `<section class="educator-verification-status"><h2>Email verified</h2>
     <p>${isStudent
-      ? "The learner can now sign in to complete their profile and phone verification. Their account remains locked until an administrator approves it."
-      : "Sign in to complete your parent profile and phone verification. Parent portal features remain locked until an administrator approves the account."}</p>
+      ? "The learner can sign in to complete their profile."
+      : "Sign in to complete your parent profile and activate your account."}</p>
     <a class="button button-primary" href="#${loginRoute}">Continue to sign in</a></section>`;
 }
 
@@ -6942,9 +6876,9 @@ async function renderAccountServicePage(route) {
           </div>
         </article>`;
       }).join("");
-      content = `<div class="sample-banner">${icon("shield")}<span>Student accounts need email verification, profile completion, phone verification, and administrator approval before learning features unlock. Guardian consent is recorded, but legal identity or guardianship is not independently verified.</span></div>
+      content = `<div class="sample-banner">${icon("shield")}<span>Student accounts become active after email verification and profile completion. Guardian consent is recorded, but legal identity or guardianship is not independently verified.</span></div>
         <section class="panel">${cardHeader(`Linked learner accounts · ${learners.length}`)}<div class="spec-record-list">${rows || '<p class="empty-state">No learner accounts are linked to your family yet.</p>'}</div></section>
-        <section class="panel">${cardHeader("Create and link a learner account")}<p class="report-copy">Set the learner's email and initial password. They must verify their email, sign in to complete their profile and phone verification, then wait for administrator approval. Age is calculated from date of birth. School name is not collected.</p>
+        <section class="panel">${cardHeader("Create and link a learner account")}<p class="report-copy">Set the learner's email and initial password. They must verify their email and complete their profile to activate the account. Age is calculated from date of birth. School name is not collected.</p>
         <p class="field-hint">${curricula.length ? "Choose an approved board/class catalog and then select the learner's subjects." : "No board catalog entries are approved yet. Enter the learner's current pathway and subjects; these details will be marked parent-provided and unverified."}</p>
         <form class="mock-form" data-form="family-link"><div class="mock-fields">
           <label class="mock-field"><span>Learner name</span><input name="name" maxlength="100" autocomplete="name" required></label>
@@ -7132,104 +7066,19 @@ async function handleAccountServiceForm(form) {
   return true;
 }
 
-async function renderEducatorApplicationsPage() {
+async function renderAdminApplicationsPage() {
   const app = document.querySelector("#app");
   const routeAtStart = window.location.hash.slice(1);
-  const title = "Account approval requests";
+  const title = "Admin access requests";
   const isSystemAdmin = currentApiUser()?.role === "system";
-  const subtitle = isSystemAdmin ? "SUPER ADMIN REVIEW" : "EDUCATOR, PARENT & STUDENT REVIEW";
+  const subtitle = "SUPER ADMIN REVIEW";
+  if (!isSystemAdmin) {
+    window.location.hash = currentApiUser()?.role === "admin" ? "academy-overview" : "dashboard";
+    return;
+  }
   app.innerHTML = renderShell('<section class="panel"><p role="status">Loading applications…</p></section>', title, subtitle);
   try {
-    const [{ applications }, { applications: familyApplications }, adminData] = await Promise.all([
-      edupilotApi.request("/api/educator-applications"),
-      edupilotApi.request("/api/account-applications"),
-      isSystemAdmin
-        ? edupilotApi.request("/api/admin-applications")
-        : Promise.resolve({ applications: [], tenants: [] }),
-    ]);
-    const familyRows = familyApplications.map((application) => {
-      const profile = application.profile || {};
-      const academicProfile = profile.academicProfile || {};
-      const studentSubjects = Array.isArray(academicProfile.subjects)
-        ? academicProfile.subjects.join(", ")
-        : String(academicProfile.subjects || "Not provided");
-      const certificates = Array.isArray(application.certificates) ? application.certificates : [];
-      const actions = application.status === "pending_review"
-        ? `<form class="mock-form educator-review-form" data-form="account-review" data-application-id="${escapeHtml(application.id)}">
-            <label class="mock-field"><span>Decision</span><select name="status"><option value="approved">Approve account</option><option value="rejected">Reject application</option></select></label>
-            <label class="mock-field"><span>Review note</span><textarea name="reviewNote" rows="2" maxlength="1000" placeholder="Reason or review notes (optional)"></textarea></label>
-            <p class="mock-feedback" role="status"></p><button class="secondary-button" type="submit">Save decision</button>
-          </form>`
-        : `<p class="report-copy">${application.review_note ? escapeHtml(application.review_note) : "No review note."}</p>`;
-      return `<article class="panel educator-application-card">
-        <div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(application.role)} · ${escapeHtml(application.status.replace(/_/g, " "))}</span><h3>${escapeHtml(application.name)}</h3></div><span class="status-chip ${application.status === "approved" ? "status-complete" : application.status === "rejected" ? "status-locked" : "status-progress"}">${escapeHtml(application.status.replace(/_/g, " "))}</span></div>
-        <div class="educator-application-details">
-          <p><strong>Email:</strong> ${escapeHtml(application.email)} · ${application.email_verified_at ? "verified" : "not verified"}</p>
-          <p><strong>Phone:</strong> ${escapeHtml(application.phone_e164 || "Not provided")} · ${application.phone_verified_at ? "verified" : "not verified"}</p>
-          <p><strong>Display name:</strong> ${escapeHtml(profile.displayName || application.name)}</p>
-          <p><strong>City / timezone:</strong> ${escapeHtml(profile.city || "Not provided")} · ${escapeHtml(profile.timezone || "Not provided")}</p>
-          <p><strong>Preferred language:</strong> ${escapeHtml(profile.preferredLanguage || "Not provided")}</p>
-          ${application.role === "student" ? `<p><strong>Date of birth / age:</strong> ${escapeHtml(profile.dateOfBirth || "Not provided")} · ${profile.age == null ? "Age unavailable" : `${escapeHtml(String(profile.age))} years`}</p>
-            <p><strong>Education:</strong> ${escapeHtml(academicProfile.board || "Not provided")} · ${escapeHtml(academicProfile.curriculum || "Not provided")} · Class ${escapeHtml(academicProfile.grade || profile.gradeLevel || "Not provided")}</p>
-            <p><strong>Subjects:</strong> ${escapeHtml(studentSubjects)} · ${academicProfile.source === "approved-catalog" ? "Approved catalog entry" : "Parent-provided, unverified"}</p>
-            ${application.has_profile_photo ? `<a class="secondary-button" href="/api/account-applications/${encodeURIComponent(application.id)}/student-profile-photo">Review student profile photo</a>` : ""}
-            ${certificates.map((certificate) => `<a class="secondary-button" href="/api/student-profile-certificates/${encodeURIComponent(certificate.id)}">Review certificate · ${escapeHtml(certificate.title)}</a>`).join("")}
-            <p><strong>Parent/guardian:</strong> ${escapeHtml(application.guardian_name || "Not provided")} · ${escapeHtml(application.guardian_email || "")}</p>
-            <p><strong>Relationship:</strong> ${escapeHtml(application.relationship || "Not provided")} · Consent recorded ${application.guardian_consent_recorded_at ? "yes" : "no"}</p>` : ""}
-          <p><strong>Applied:</strong> ${new Date(application.created_at).toLocaleString()}</p>
-        </div>${actions}
-      </article>`;
-    }).join("");
-    const rows = applications.map((application) => {
-      const profile = application.professional_profile || {};
-      const sensitive = application.sensitiveDetails || {};
-      const detail = (value) => escapeHtml(value ?? "Not provided");
-      const actions = application.status === "pending_review"
-        ? `<form class="mock-form educator-review-form" data-form="educator-review" data-application-id="${escapeHtml(application.id)}">
-            <label class="mock-field"><span>Decision</span><select name="status"><option value="approved">Approve application</option><option value="rejected">Reject application</option></select></label>
-            <label class="mock-field"><span>Review note</span><textarea name="reviewNote" rows="2" maxlength="1000" placeholder="Reason or review notes (optional)"></textarea></label>
-            <p class="mock-feedback" role="status"></p><button class="secondary-button" type="submit">Save decision</button>
-          </form>`
-        : `<p class="report-copy">${application.review_note ? escapeHtml(application.review_note) : "No review note."}</p>`;
-      return `<article class="panel educator-application-card">
-        <div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(application.role)} · ${escapeHtml(application.status.replace(/_/g, " "))}</span><h3>${escapeHtml(application.name)}</h3></div><span class="status-chip ${application.status === "approved" ? "status-complete" : application.status === "rejected" ? "status-locked" : "status-progress"}">${escapeHtml(application.status.replace(/_/g, " "))}</span></div>
-        <div class="educator-application-details">
-          <p><strong>Email:</strong> ${escapeHtml(application.email)} · ${application.email_verified_at ? "verified" : "not verified"}</p><p><strong>Phone:</strong> ${escapeHtml(application.phone_e164)} · ${application.phone_verified_at ? "verified" : "not verified"}</p>
-          <p><strong>Registration ID:</strong> ${escapeHtml(application.teacher_registration_id)}</p><p><strong>Qualification:</strong> ${escapeHtml(application.qualification)}</p>
-          <p><strong>Institution:</strong> ${escapeHtml(application.institution)}</p><p><strong>Subject:</strong> ${escapeHtml(application.subject_specialization)}</p>
-          <p><strong>Experience:</strong> ${escapeHtml(application.experience_years)} years</p><p><strong>Applied:</strong> ${new Date(application.created_at).toLocaleString()}</p>
-          ${application.educator_id_document_name ? `<a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/educator-id-document">Review educator ID · ${escapeHtml(application.educator_id_document_name)}</a>` : ""}
-          ${application.qualification_document_name ? `<a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/document">Review qualification · ${escapeHtml(application.qualification_document_name)}</a>` : ""}
-          ${application.identity_document_name ? `<a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/identity-document">Review national ID · ${escapeHtml(application.identity_document_name)}</a>` : ""}
-          ${application.profile_photo_name ? `<a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/profile-photo">Review profile image · ${escapeHtml(application.profile_photo_name)}</a>` : ""}
-          ${application.background_check_document_name ? `<a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/background-check-document">Review background check · ${escapeHtml(application.background_check_document_name)}</a>` : ""}
-        </div>
-        <details class="educator-review-details"><summary>Professional profile, identity and payout details</summary>
-          <section><h4>Profile and teaching</h4><div class="educator-application-details">
-            <p><strong>Contact phone:</strong> ${detail(profile.contactPhone)}</p><p><strong>Display name:</strong> ${detail(profile.displayName)}</p><p><strong>Professional title:</strong> ${detail(profile.professionalTitle)}</p>
-            <p><strong>Bio:</strong> ${detail(profile.bio)}</p><p><strong>Location / timezone:</strong> ${detail(profile.city)} · ${detail(profile.timezone)}</p>
-            <p><strong>Previous roles:</strong> ${detail(profile.previousRoles)}</p><p><strong>Previous institutions:</strong> ${detail(profile.previousInstitutions)}</p>
-            <p><strong>Certifications:</strong> ${detail(profile.certifications)}</p><p><strong>Certificate expiry:</strong> ${detail(profile.certificateExpiry)}</p>
-            <p><strong>Grades / levels:</strong> ${detail(profile.gradeLevels)}</p><p><strong>Curriculum experience:</strong> ${detail(profile.curriculumExperience)}</p>
-            <p><strong>Teaching languages:</strong> ${detail(profile.teachingLanguages)}</p><p><strong>Teaching mode:</strong> ${detail(profile.teachingMode)}</p>
-            <p><strong>Availability:</strong> ${detail(profile.availability)}</p><p><strong>Preferred class size:</strong> ${detail(profile.classSizePreference)}</p>
-            <p><strong>Hourly rate:</strong> ${profile.hourlyRate == null ? "Not provided" : `${escapeHtml(profile.hourlyRate)} ${escapeHtml(profile.rateCurrency)}`}</p>
-            <p><strong>Awards / publications:</strong> ${detail(profile.awardsPublications)}</p><p><strong>Portfolio:</strong> ${detail(profile.portfolioUrl)}</p>
-            <p><strong>References:</strong> ${detail(sensitive.references || "Not provided")}</p><p><strong>Reference-sharing consent:</strong> ${profile.referencesConsent ? "Confirmed" : "Not applicable"}</p>
-          </div></section>
-          <section><h4>Identity verification</h4><div class="educator-application-details">
-            <p><strong>National ID / NIC:</strong> ${detail(sensitive.nationalId)}</p>
-          </div></section>
-          <section><h4>Bank / payout details</h4><div class="educator-application-details">
-            <p><strong>Account holder:</strong> ${detail(sensitive.accountHolderName)}</p><p><strong>Bank:</strong> ${detail(sensitive.bankName)}</p>
-            <p><strong>Bank country:</strong> ${detail(sensitive.bankCountry)}</p><p><strong>IBAN / account:</strong> ${detail(sensitive.payoutAccount)}</p>
-            <p><strong>Routing code:</strong> ${detail(sensitive.routingCode || "Not provided")}</p><p><strong>SWIFT / BIC:</strong> ${detail(sensitive.swiftBic || "Not provided")}</p>
-            <p><strong>Payout currency:</strong> ${detail(sensitive.payoutCurrency)}</p><p><strong>Manual payout consent:</strong> ${profile.payoutConsent ? "Confirmed" : "Not confirmed"}</p>
-          </div></section>
-          <p class="demo-disclaimer">Identity, reference and bank details are sensitive. Access and use them only for application review and authorized payment processing.</p>
-        </details>${actions}
-      </article>`;
-    }).join("");
+    const adminData = await edupilotApi.request("/api/admin-applications");
     const adminRows = adminData.applications.map((application) => {
       const actions = application.status === "pending_review"
         ? `<form class="mock-form educator-review-form" data-form="admin-review" data-application-id="${escapeHtml(application.id)}">
@@ -7253,10 +7102,7 @@ async function renderEducatorApplicationsPage() {
       </article>`;
     }).join("");
     if (window.location.hash.slice(1) !== routeAtStart) return;
-    app.innerHTML = renderShell(`<div class="sample-banner">${icon("shield")}<span>Approve only after reviewing the submitted profile, required contact verification, and guardian consent for student accounts. Educator documents and payout information remain available in the educator queue.</span></div>
-      ${isSystemAdmin ? `<section class="panel">${cardHeader(`Admin access requests · ${adminData.applications.length}`)}<p class="report-copy">Only the Super Admin can approve a tenant-admin request. Approval assigns the selected organization; rejected or pending applicants do not receive admin privileges.</p><div class="educator-application-list">${adminRows || '<p class="empty-state">No admin access requests have been submitted.</p>'}</div></section>` : ""}
-      <section class="panel">${cardHeader(`Parent and student applications · ${familyApplications.length}`)}<div class="educator-application-list">${familyRows || '<p class="empty-state">No parent or student account applications have been submitted.</p>'}</div></section>
-      <section class="panel">${cardHeader(`Teacher and tutor applications · ${applications.length}`)}<div class="educator-application-list">${rows || '<p class="empty-state">No educator requests have been submitted.</p>'}</div></section>`, title, subtitle);
+    app.innerHTML = renderShell(`<section class="panel">${cardHeader(`Admin access requests · ${adminData.applications.length}`)}<p class="report-copy">Only the Super Admin can approve a tenant-admin request. Approval assigns the selected organization; rejected or pending applicants do not receive admin privileges.</p><div class="educator-application-list">${adminRows || '<p class="empty-state">No admin access requests have been submitted.</p>'}</div></section>`, title, subtitle);
   } catch (error) {
     if (window.location.hash.slice(1) !== routeAtStart) return;
     app.innerHTML = renderShell(learningServiceError(error.message), title, subtitle);
@@ -7269,7 +7115,7 @@ function renderEducatorOnboardingPage() {
   const applicationId = account?.educator_application_id;
   const content = status === "profile_incomplete"
     ? `<section class="panel educator-onboarding-panel">${cardHeader("Complete your educator profile")}
-        <p>Profile fields and payout details are optional. Submit the information you want administrators to review. Dashboard operations stay locked until an administrator approves your application.</p>
+        <p>Complete your profile to activate your educator account. Profile fields and payout details are optional.</p>
         <form class="mock-form educator-profile-form" data-form="educator-profile" data-application-id="${escapeHtml(applicationId || "")}">
           <fieldset class="educator-profile-section"><legend>Profile and contact</legend><div class="mock-fields">
             <label class="mock-field"><span>Display name</span><input name="displayName" maxlength="100"></label>
@@ -7307,7 +7153,7 @@ function renderEducatorOnboardingPage() {
             <label class="mock-field"><span>National ID / NIC number</span><input name="nationalId" maxlength="32" autocomplete="off"></label>
             <p class="field-hint">Document uploads are not available. Enter relevant qualification and identity details above.</p>
           </div></fieldset>
-          <fieldset class="educator-profile-section"><legend>Bank / payout details</legend><p class="field-hint">Authorized admins can view these details to verify and process educator payments. National ID and payout details are encrypted in storage.</p><div class="mock-fields">
+          <fieldset class="educator-profile-section"><legend>Bank / payout details</legend><p class="field-hint">These optional details are encrypted in storage.</p><div class="mock-fields">
             <label class="mock-field"><span>Account holder name</span><input name="accountHolderName" maxlength="120" autocomplete="name"></label>
             <label class="mock-field"><span>Bank name</span><input name="bankName" maxlength="120"></label>
             <label class="mock-field"><span>Bank country</span><input name="bankCountry" maxlength="80"></label>
@@ -7317,21 +7163,21 @@ function renderEducatorOnboardingPage() {
             <label class="mock-field"><span>Payout currency</span><select name="payoutCurrency"><option value="">Choose currency</option><option>PKR</option><option>USD</option><option>GBP</option><option>EUR</option><option>AED</option><option>CAD</option><option>AUD</option></select></label>
           </div></fieldset>
           <label class="mock-check educator-confirmation"><input type="checkbox" name="payoutConsent" value="true"><span>I authorize EduPilot and its authorized administrators to view and use these details for manual educator payouts.</span></label>
-          <label class="mock-check educator-confirmation"><input type="checkbox" name="detailsConfirmed" value="true"><span>I confirm that the information above is accurate and belongs to me.</span></label>
-          <p class="demo-disclaimer">Bank and identity data are restricted to authorized admins; do not use this local app with real financial details unless the device and database are secured.</p>
-          <p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Submit for administrator review</button>
+          <label class="mock-check educator-confirmation"><input type="checkbox" name="detailsConfirmed" value="true" required><span>I confirm that the information above is accurate and belongs to me.</span></label>
+          <p class="demo-disclaimer">Bank and identity data are stored encrypted; do not use this local app with real financial details unless the device and database are secured.</p>
+          <p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Complete profile</button>
         </form></section>`
     : status === "pending_phone_verification"
       ? `<section class="panel educator-onboarding-panel">${cardHeader("Verify your phone number")}
           <p>Enter the 6-digit code sent to ${escapeHtml(account.phone_e164 || account.masked_phone || "your phone")}. In local development, the code is printed in the server terminal.</p>
           <form class="mock-form" data-form="educator-phone-verify" data-application-id="${escapeHtml(applicationId || "")}">
             <label class="mock-field"><span>Phone verification code</span><input name="phoneCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
-            <p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Verify and submit for review</button>
+            <p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Verify phone</button>
             <button class="secondary-button" type="button" data-action="resend-educator-code" data-channel="phone">Resend phone code</button>
           </form></section>`
       : `<section class="panel educator-onboarding-panel educator-pending-panel">${cardHeader(status === "approved" ? "Profile approved" : status === "rejected" ? "Profile not approved" : "Profile under review")}
           <p role="status">${status === "pending_review"
-            ? "Your profile and documents have been submitted. Wait until an administrator reviews and approves your profile; educator dashboard operations are locked until then."
+            ? "Your educator profile is complete and your account is active."
             : status === "rejected"
               ? "Your educator profile was not approved. Contact your academy administrator for the review outcome."
               : "Educator application status could not be determined. Please contact an administrator."}</p>
@@ -7352,7 +7198,7 @@ function renderFamilyAccountOnboardingPage() {
   const profile = account?.profile || {};
   const content = status === "profile_incomplete"
     ? `<section class="panel educator-onboarding-panel">${cardHeader(isStudent ? "Complete learner profile" : "Complete parent/guardian profile")}
-        <p>Confirm your profile and submit it for administrator review. Account features stay locked until approval.${isStudent ? " A parent or guardian may help complete this form." : ""}</p>
+        <p>Complete your profile to activate your account.${isStudent ? " A parent or guardian may help complete this form." : ""}</p>
         <form class="mock-form" data-form="family-account-profile" data-application-id="${escapeHtml(applicationId || "")}">
           <div class="mock-fields">
             <label class="mock-field"><span>Display name</span><input name="displayName" maxlength="100" value="${escapeHtml(profile.displayName || account.name || "")}" required></label>
@@ -7362,19 +7208,19 @@ function renderFamilyAccountOnboardingPage() {
             ${isStudent ? `<label class="mock-field"><span>Grade / year level</span><input name="gradeLevel" maxlength="40" value="${escapeHtml(profile.gradeLevel || "")}" required></label>` : ""}
             <label class="mock-check"><input type="checkbox" name="profileConfirmed" required><span>I confirm these account profile details are accurate.</span></label>
           </div>
-          <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save and submit for review</button></div>
+          <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Complete profile</button></div>
         </form></section>`
     : status === "pending_phone_verification"
       ? `<section class="panel educator-onboarding-panel">${cardHeader("Verify phone number")}
           <p>Enter the 6-digit code sent to ${escapeHtml(account.family_contact_phone || "your phone")}. In local development, the code appears in the server terminal.</p>
           <form class="mock-form" data-form="family-account-phone-verify" data-application-id="${escapeHtml(applicationId || "")}">
             <label class="mock-field"><span>Phone verification code</span><input name="phoneCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
-            <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Verify and submit for review</button>
+            <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Verify phone</button>
               <button class="secondary-button" type="button" data-action="resend-family-code" data-channel="phone">Resend phone code</button></div>
           </form></section>`
       : `<section class="panel educator-onboarding-panel educator-pending-panel">${cardHeader(status === "rejected" ? "Account not approved" : "Account under review")}
           <p role="status">${status === "pending_review"
-            ? "Your profile and contact checks are complete. Wait until an administrator reviews and approves your account; portal operations remain locked."
+            ? "Your profile is complete and your account is active."
             : status === "rejected"
               ? "Your account application was not approved. Review the note below or contact your administrator."
               : "Account application status could not be determined. Please contact an administrator."}</p>
@@ -8045,9 +7891,7 @@ function render() {
       ? "educator-pending" : "educator-profile";
     if (route !== onboardingRoute) {
       if (route && !["educator-profile", "educator-pending"].includes(route)) {
-        showDemoToast(status === "pending_review"
-          ? "Wait until an administrator reviews and approves your educator profile."
-          : "Complete your educator profile before using dashboard features.");
+        showDemoToast("Complete your educator profile before using dashboard features.");
       }
       window.location.hash = onboardingRoute;
       return;
@@ -8107,8 +7951,8 @@ function render() {
     window.location.hash = "homeschool-admin";
     return;
   }
-  if (route === "educator-applications") {
-    void renderEducatorApplicationsPage();
+  if (route === "admin-applications") {
+    void renderAdminApplicationsPage();
     return;
   }
   const pageTitles = {
@@ -10547,7 +10391,7 @@ document.addEventListener("submit", async (event) => {
     const button = form.querySelector('button[type="submit"]');
     const feedback = form.querySelector(".mock-feedback");
     if (button) button.disabled = true;
-    if (feedback) feedback.textContent = "Saving profile and submitting it for review…";
+    if (feedback) feedback.textContent = "Saving your profile…";
     try {
       const result = await edupilotApi.request(
         `/api/auth/family-applications/${encodeURIComponent(form.dataset.applicationId)}/profile`,
@@ -10563,11 +10407,14 @@ document.addEventListener("submit", async (event) => {
           }),
         },
       );
+      const user = currentApiUser();
       edupilotApi.setSession({
-        ...currentApiUser(),
+        ...user,
         account_approval_status: result.status,
         family_application_status: result.status,
       });
+      showDemoToast(result.message);
+      window.location.hash = user.role === "student" ? "dashboard" : "parent-dashboard";
       render();
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
@@ -10585,11 +10432,14 @@ document.addEventListener("submit", async (event) => {
         `/api/auth/family-applications/${encodeURIComponent(form.dataset.applicationId)}/verify-phone`,
         { method: "POST", body: JSON.stringify({ phoneCode: String(new FormData(form).get("phoneCode") || "").trim() }) },
       );
+      const user = currentApiUser();
       edupilotApi.setSession({
-        ...currentApiUser(),
+        ...user,
         account_approval_status: result.status,
         family_application_status: result.status,
       });
+      showDemoToast(result.message);
+      window.location.hash = user.role === "student" ? "dashboard" : "parent-dashboard";
       render();
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
@@ -10625,7 +10475,7 @@ document.addEventListener("submit", async (event) => {
     const button = form.querySelector('button[type="submit"]');
     const feedback = form.querySelector(".mock-feedback");
     if (button) button.disabled = true;
-    if (feedback) feedback.textContent = "Submitting your profile for administrator review…";
+    if (feedback) feedback.textContent = "Saving your profile…";
     try {
       const result = await edupilotApi.request(
         `/api/auth/educator-applications/${encodeURIComponent(form.dataset.applicationId)}/profile`,
@@ -10637,7 +10487,9 @@ document.addEventListener("submit", async (event) => {
         educator_approval_status: result.status,
         educator_application_status: result.status,
       });
-      if (feedback) feedback.textContent = result.message;
+      sessionStorage.setItem("edupilotRole", user.role);
+      showDemoToast(result.message);
+      window.location.hash = "tutor-dashboard";
       render();
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
@@ -10664,8 +10516,9 @@ document.addEventListener("submit", async (event) => {
         educator_approval_status: result.status,
         educator_application_status: result.status,
       });
-      if (feedback) feedback.textContent = result.message;
-      window.location.hash = "educator-pending";
+      sessionStorage.setItem("edupilotRole", user.role);
+      showDemoToast(result.message);
+      window.location.hash = "tutor-dashboard";
       render();
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
@@ -10673,28 +10526,23 @@ document.addEventListener("submit", async (event) => {
     }
     return;
   }
-  if (["educator-review", "account-review", "admin-review"].includes(form.dataset.form)) {
+  if (form.dataset.form === "admin-review") {
     const values = new FormData(form);
     const feedback = form.querySelector(".mock-feedback");
     const button = form.querySelector('button[type="submit"]');
     if (button) button.disabled = true;
     if (feedback) feedback.textContent = "Saving decision…";
     try {
-      const endpoint = form.dataset.form === "account-review"
-        ? "account-applications"
-        : form.dataset.form === "admin-review" ? "admin-applications" : "educator-applications";
       const reviewBody = {
         status: String(values.get("status") || ""),
         reviewNote: String(values.get("reviewNote") || "").trim(),
       };
-      if (form.dataset.form === "admin-review") {
-        reviewBody.tenantId = String(values.get("tenantId") || "");
-      }
-      await edupilotApi.request(`/api/${endpoint}/${encodeURIComponent(form.dataset.applicationId)}`, {
+      reviewBody.tenantId = String(values.get("tenantId") || "");
+      await edupilotApi.request(`/api/admin-applications/${encodeURIComponent(form.dataset.applicationId)}`, {
         method: "PATCH",
         body: JSON.stringify(reviewBody),
       });
-      await renderEducatorApplicationsPage();
+      await renderAdminApplicationsPage();
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
       if (button) button.disabled = false;
