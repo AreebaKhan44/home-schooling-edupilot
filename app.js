@@ -1409,6 +1409,12 @@ function drawLiveStroke(context, stroke) {
   context.lineWidth = Math.max(1, Math.min(20, Number(stroke.width) || 3));
   context.lineCap = "round";
   context.lineJoin = "round";
+  if (stroke.tool === "text") {
+    context.fillStyle = typeof stroke.color === "string" && /^#[0-9a-f]{6}$/i.test(stroke.color) ? stroke.color : "#1f5f9f";
+    context.font = `${Math.max(12, Math.min(64, Number(stroke.width) * 4))}px sans-serif`;
+    context.fillText(String(stroke.text || ""), Number(stroke.points[0][0]), Number(stroke.points[0][1]));
+    return;
+  }
   context.globalCompositeOperation = stroke.tool === "eraser" ? "destination-out" : "source-over";
   context.beginPath();
   context.moveTo(Number(stroke.points[0][0]), Number(stroke.points[0][1]));
@@ -3491,15 +3497,16 @@ function renderEducatorDemoRequests(connection, educator) {
   if (!requests.length && !educator) return "";
   const rows = requests.map((request) => {
     const preferredAt = new Date(request.preferredAt);
+    const requestDetails = `<div class="educator-class-request-details"><div class="spec-record-copy"><strong>${escapeHtml(request.subject)} · introductory class</strong><small>${escapeHtml(request.status)}${request.scheduledAt ? ` · ${escapeHtml(new Date(request.scheduledAt).toLocaleString())} · ${escapeHtml(request.durationMinutes)} min` : ` · requested ${escapeHtml(Number.isNaN(preferredAt.getTime()) ? request.preferredAt : preferredAt.toLocaleString())}`}${request.note ? ` · ${escapeHtml(request.note)}` : ""}${request.teacherNote ? ` · ${escapeHtml(request.teacherNote)}` : ""}</small></div>${request.liveClassId ? '<a class="secondary-button" href="#live-classes">View scheduled class</a>' : ""}</div>`;
     if (educator && request.status === "pending") {
-      return `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(request.subject)} · introductory class</strong><small>Preferred ${escapeHtml(Number.isNaN(preferredAt.getTime()) ? request.preferredAt : preferredAt.toLocaleString())}${request.note ? ` · ${escapeHtml(request.note)}` : ""}</small></span>
-        <form class="mock-form" data-form="educator-demo-class-response" data-request-id="${escapeHtml(request.id)}"><div class="mock-fields">
+      return `<article class="educator-class-request-card"><header>${requestDetails}<span class="status-chip status-progress">Pending response</span></header>
+        <form class="mock-form educator-class-response-form" data-form="educator-demo-class-response" data-request-id="${escapeHtml(request.id)}"><div class="mock-fields">
           <label class="mock-field"><span>Schedule time (required to accept)</span><input name="scheduledAt" type="datetime-local" value="${escapeHtml(new Date(Date.now() + 86400000).toISOString().slice(0, 16))}"></label>
           <label class="mock-field"><span>Duration</span><select name="durationMinutes"><option>15</option><option selected>30</option><option>45</option><option>60</option></select></label>
           <label class="mock-field"><span>Reply note (optional)</span><input name="teacherNote" maxlength="1000"></label>
         </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit" name="decision" value="accepted">Accept and schedule free class</button><button class="secondary-button" type="submit" name="decision" value="declined">Decline</button></div></form></article>`;
     }
-    return `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(request.subject)} · introductory class</strong><small>${escapeHtml(request.status)}${request.scheduledAt ? ` · ${escapeHtml(new Date(request.scheduledAt).toLocaleString())} · ${escapeHtml(request.durationMinutes)} min` : ` · requested ${escapeHtml(Number.isNaN(preferredAt.getTime()) ? request.preferredAt : preferredAt.toLocaleString())}`}${request.teacherNote ? ` · ${escapeHtml(request.teacherNote)}` : ""}</small></span>${request.liveClassId ? '<a class="secondary-button" href="#live-classes">View scheduled class</a>' : ""}</article>`;
+    return `<article class="educator-class-request-card"><header>${requestDetails}<span class="status-chip ${request.status === "accepted" ? "status-complete" : "status-locked"}">${escapeHtml(request.status)}</span></header></article>`;
   }).join("");
   return `<details class="family-record-edit"><summary>Introductory class requests · ${requests.length}</summary><div class="spec-record-list">${rows || '<p class="empty-state">No introductory class requests.</p>'}</div></details>`;
 }
@@ -3614,7 +3621,7 @@ function renderLiveLearningPage(route) {
       : `<section class="panel classroom-live-panel" id="parent-class-materials" data-class-id="${escapeHtml(selectedClass.id)}">${cardHeader(`${escapeHtml(selectedClass.title)} · shared materials`, '<span class="subtle-label">READ ONLY</span>')}<p class="live-workflow-description">These materials are shared with the class. Your parent account cannot join the meeting or view learner-private notes and sketches.</p><section class="live-tool-panel"><h3>Shared class document</h3><textarea data-live-resource="document" rows="10" readonly aria-label="Read-only shared class document">${escapeHtml(String(liveClassResources.document?.text || ""))}</textarea><div id="live-document-preview" class="live-document-preview" aria-label="Formatted shared document preview"></div></section><section class="live-tool-panel"><h3>Shared digital whiteboard</h3><canvas class="live-drawing-canvas" data-live-canvas="whiteboard" width="1000" height="500" aria-label="Read-only shared classroom whiteboard"></canvas></section><div class="spec-record-actions"><a class="secondary-button" href="#class-details">Class details</a><a class="text-link" href="#recordings">Learner attendance</a></div></section>`
     : !selectedClass
     ? `<section class="panel"><h2>Select a class first</h2><a class="button button-primary" href="#live-classes">Open your classes</a></section>`
-    : `<section class="panel classroom-live-panel" id="live-classroom" data-class-id="${escapeHtml(selectedClass.id)}">${cardHeader(escapeHtml(selectedClass.title), `<span id="live-room-status" class="subtle-label">${joinedLiveClassId === selectedClass.id ? "CONNECTED" : escapeHtml(selectedClass.status.toUpperCase())}</span>`)}<div class="live-video-grid" id="live-video-grid"><video id="live-local-video" autoplay playsinline muted></video><div class="live-local-label">You</div></div><div class="classroom-controls live-media-controls"><button class="secondary-button" type="button" data-action="join-live-class" data-class-id="${escapeHtml(selectedClass.id)}" ${joinedLiveClassId === selectedClass.id ? "hidden" : ""}>Join and enable camera/mic</button><button class="secondary-button" type="button" data-action="toggle-live-camera" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Turn camera off</button><button class="secondary-button" type="button" data-action="toggle-live-microphone" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Mute microphone</button><button class="secondary-button" type="button" data-action="share-live-screen" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Share screen</button>${teacher && selectedClass.is_teacher && selectedClass.status === "live" ? `<button class="secondary-button" type="button" data-action="start-live-recording" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Request recording consent</button><button class="secondary-button" type="button" data-action="stop-live-recording" ${liveRecorder ? "" : "disabled"}>Stop recording</button><button class="secondary-button" type="button" data-action="control-live-room" data-control="${classRecord?.class?.room_locked ? "unlock" : "lock"}">${classRecord?.class?.room_locked ? "Unlock room" : "Lock room"}</button><button class="secondary-button" type="button" data-action="end-live-class" data-class-id="${escapeHtml(selectedClass.id)}">End class</button>` : ""}<button class="button button-primary" type="button" data-action="leave-live-class" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Leave class</button></div><div id="live-participants" class="live-participants" aria-live="polite"></div><nav class="live-tool-tabs" aria-label="Classroom tools"><button type="button" data-live-tool="notes">Notepad</button><button type="button" data-live-tool="document">Wordpad</button><button type="button" data-live-tool="paint">Paint</button><button type="button" data-live-tool="whiteboard">Digital whiteboard</button></nav><section class="live-tool-panel" data-live-panel="notes"><h3>Private class notes</h3><textarea data-live-resource="notes" data-live-scope="private" rows="8" maxlength="30000" placeholder="Only you can see these notes."></textarea><p class="inline-notice" data-live-save-status="notes">Autosaves privately to your account.</p></section><section class="live-tool-panel" data-live-panel="document" hidden><h3>Shared class document</h3><div class="live-document-toolbar"><button type="button" data-live-format="bold"><strong>B</strong></button><button type="button" data-live-format="italic"><em>I</em></button><button type="button" data-live-format="heading">Heading</button><button type="button" data-live-format="bullet">Bullet</button></div><textarea data-live-resource="document" data-live-scope="shared" rows="10" maxlength="30000" placeholder="Write a shared handout or class notes. Use the toolbar to format."></textarea><div id="live-document-preview" class="live-document-preview" aria-label="Formatted document preview"></div><p class="inline-notice" data-live-save-status="document">Shared with everyone in this class.</p></section><section class="live-tool-panel" data-live-panel="paint" hidden><h3>Paint · private sketch</h3><div class="live-canvas-controls"><label>Color <input type="color" data-live-color="paint" value="#1f5f9f"></label><button type="button" data-action="clear-live-canvas" data-canvas="paint">Clear</button></div><canvas class="live-drawing-canvas" data-live-canvas="paint" width="1000" height="500" aria-label="Private paint canvas"></canvas><p class="inline-notice" data-live-save-status="paint">Your sketch is private and autosaved.</p></section><section class="live-tool-panel" data-live-panel="whiteboard" hidden><h3>Shared digital whiteboard</h3><div class="live-canvas-controls"><label>Color <input type="color" data-live-color="whiteboard" value="#1f5f9f"></label><label>Tool <select data-live-whiteboard-tool><option value="pen">Pen</option><option value="rectangle">Rectangle</option><option value="eraser">Eraser</option></select></label><label>Width <input type="range" min="2" max="30" value="4" data-live-whiteboard-width></label><button type="button" data-action="whiteboard-page" data-direction="-1">Previous page</button><strong id="live-whiteboard-page">Page 1</strong><button type="button" data-action="whiteboard-page" data-direction="1">Next page</button><button type="button" data-action="clear-live-canvas" data-canvas="whiteboard">Clear page</button></div><canvas class="live-drawing-canvas" data-live-canvas="whiteboard" width="1000" height="500" aria-label="Shared classroom whiteboard"></canvas><p class="inline-notice" data-live-save-status="whiteboard">Drawings are shared live and saved with this class.</p></section><section class="live-tool-panel" data-live-panel="chat"><h3>Class chat</h3><div id="live-class-chat-messages" class="live-chat-messages" aria-live="polite"></div><form class="mock-form" data-form="live-class-chat" data-class-id="${escapeHtml(selectedClass.id)}"><label class="mock-field"><span>Message</span><input name="message" maxlength="1000" autocomplete="off" required></label><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="secondary-button" type="submit">Send</button></div></form></section><div class="spec-record-actions"><button type="button" class="secondary-button" data-action="toggle-live-hand">${liveRaisedHands.has(Number(account.id)) ? "Lower hand" : "Raise hand"}</button>${["👍", "👏", "❤️", "😂", "🎉"].map((reaction) => `<button type="button" class="secondary-button" data-action="send-live-reaction" data-reaction="${reaction}">${reaction}</button>`).join("")}<button type="button" class="secondary-button" data-live-tool="chat">Open chat</button></div><div id="live-room-signals" class="spec-record-actions" aria-live="polite"></div><div class="spec-record-actions"><a class="secondary-button" href="#class-details">Class details</a><a class="text-link" href="#recordings">Attendance</a></div></section>`;
+    : `<section class="panel classroom-live-panel" id="live-classroom" data-class-id="${escapeHtml(selectedClass.id)}">${cardHeader(escapeHtml(selectedClass.title), `<span id="live-room-status" class="subtle-label">${joinedLiveClassId === selectedClass.id ? "CONNECTED" : escapeHtml(selectedClass.status.toUpperCase())}</span>`)}<div class="live-video-grid" id="live-video-grid"><video id="live-local-video" autoplay playsinline muted></video><div class="live-local-label">You</div></div><div class="classroom-controls live-media-controls"><button class="secondary-button" type="button" data-action="join-live-class" data-class-id="${escapeHtml(selectedClass.id)}" ${joinedLiveClassId === selectedClass.id ? "hidden" : ""}>Join and enable camera/mic</button><button class="secondary-button" type="button" data-action="toggle-live-camera" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Turn camera off</button><button class="secondary-button" type="button" data-action="toggle-live-microphone" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Mute microphone</button><button class="secondary-button" type="button" data-action="share-live-screen" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Share screen</button>${teacher && selectedClass.is_teacher && selectedClass.status === "live" ? `<button class="secondary-button" type="button" data-action="start-live-recording" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Request recording consent</button><button class="secondary-button" type="button" data-action="stop-live-recording" ${liveRecorder ? "" : "disabled"}>Stop recording</button><button class="secondary-button" type="button" data-action="control-live-room" data-control="${classRecord?.class?.room_locked ? "unlock" : "lock"}">${classRecord?.class?.room_locked ? "Unlock room" : "Lock room"}</button><button class="secondary-button" type="button" data-action="end-live-class" data-class-id="${escapeHtml(selectedClass.id)}">End class</button>` : ""}<button class="button button-primary" type="button" data-action="leave-live-class" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Leave class</button></div><div id="live-participants" class="live-participants" aria-live="polite"></div><nav class="live-tool-tabs" aria-label="Classroom tools"><button type="button" data-live-tool="notes">Notepad</button><button type="button" data-live-tool="document">Wordpad</button><button type="button" data-live-tool="paint">Paint</button><button type="button" data-live-tool="whiteboard">Digital whiteboard</button></nav><section class="live-tool-panel" data-live-panel="notes"><h3>Private class notes</h3><textarea data-live-resource="notes" data-live-scope="private" rows="8" maxlength="30000" placeholder="Only you can see these notes."></textarea><p class="inline-notice" data-live-save-status="notes">Autosaves privately to your account.</p></section><section class="live-tool-panel" data-live-panel="document" hidden><h3>Shared class document</h3><div class="live-document-toolbar"><button type="button" data-live-format="bold"><strong>B</strong></button><button type="button" data-live-format="italic"><em>I</em></button><button type="button" data-live-format="heading">Heading</button><button type="button" data-live-format="bullet">Bullet</button></div><textarea data-live-resource="document" data-live-scope="shared" rows="10" maxlength="30000" placeholder="Write a shared handout or class notes. Use the toolbar to format."></textarea><div id="live-document-preview" class="live-document-preview" aria-label="Formatted document preview"></div><p class="inline-notice" data-live-save-status="document">Shared with everyone in this class.</p></section><section class="live-tool-panel" data-live-panel="paint" hidden><h3>Paint · private sketch</h3><div class="live-canvas-controls"><label>Color <input type="color" data-live-color="paint" value="#1f5f9f"></label><button type="button" data-action="clear-live-canvas" data-canvas="paint">Clear</button></div><canvas class="live-drawing-canvas" data-live-canvas="paint" width="1000" height="500" aria-label="Private paint canvas"></canvas><p class="inline-notice" data-live-save-status="paint">Your sketch is private and autosaved.</p></section><section class="live-tool-panel" data-live-panel="whiteboard" hidden><h3>Shared digital whiteboard</h3><div class="live-canvas-controls"><label>Color <input type="color" data-live-color="whiteboard" value="#1f5f9f"></label><label>Tool <select data-live-whiteboard-tool><option value="pen">Pen</option><option value="rectangle">Rectangle</option><option value="eraser">Eraser</option><option value="text">Text</option></select></label><label>Width <input type="range" min="2" max="30" value="4" data-live-whiteboard-width></label><button type="button" data-action="whiteboard-page" data-direction="-1">Previous page</button><strong id="live-whiteboard-page">Page 1</strong><button type="button" data-action="whiteboard-page" data-direction="1">Next page</button><button type="button" data-action="clear-live-canvas" data-canvas="whiteboard">Clear page</button><button type="button" data-action="export-live-whiteboard">Export PNG</button></div><canvas class="live-drawing-canvas" data-live-canvas="whiteboard" width="1000" height="500" aria-label="Shared classroom whiteboard"></canvas><p class="inline-notice" data-live-save-status="whiteboard">Drawings are shared live and saved with this class.</p></section><section class="live-tool-panel" data-live-panel="chat"><h3>Class chat</h3><div id="live-class-chat-messages" class="live-chat-messages" aria-live="polite"></div><form class="mock-form" data-form="live-class-chat" data-class-id="${escapeHtml(selectedClass.id)}"><label class="mock-field"><span>Message</span><input name="message" maxlength="1000" autocomplete="off" required></label><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="secondary-button" type="submit">Send</button></div></form></section><div class="spec-record-actions"><button type="button" class="secondary-button" data-action="toggle-live-hand">${liveRaisedHands.has(Number(account.id)) ? "Lower hand" : "Raise hand"}</button>    ${["👍", "👏", "❤️", "😂", "🎉"].map((reaction) => `<button type="button" class="secondary-button" data-action="send-live-reaction" data-reaction="${reaction}">${reaction}</button>`).join("")}<button type="button" class="secondary-button" data-live-tool="chat">Open chat</button></div><div id="live-room-signals" class="spec-record-actions" aria-live="polite"></div><div class="spec-record-actions"><a class="secondary-button" href="#class-details">Class details</a><a class="text-link" href="#recordings">Attendance</a></div></section>`;
   const liveRoomExtras = classRecord && !teacher
     ? `<section class="panel"><h3>Waiting room</h3><div class="spec-record-list">${participantRows}</div></section>`
     : "";
@@ -3713,13 +3720,15 @@ function renderParentPortalPage(route) {
     const pendingRefund = refundRequests.some((refund) => refund.status === "pending");
     const approvedRefund = refundRequests.some((refund) => refund.status === "approved");
     const refundHistory = refundRequests.map((refund) => `<p class="field-hint">Refund ${escapeHtml(refund.request_ref)} · ${escapeHtml(refund.status === "approved" ? "approved (payment not issued)" : refund.status)}${refund.finance_note ? ` · ${escapeHtml(refund.finance_note)}` : ""}</p>`).join("");
-    return `<article class="spec-record">
-      <span class="spec-record-mark">${icon("file")}</span>
-      <span class="spec-record-copy">
-        <strong>${escapeHtml(invoice.invoice_ref)} · ${escapeHtml(invoice.plan)}</strong>
-        <small>${escapeHtml(formatPublicPlanPrice(invoice.amount_paisa, invoice.currency))} · created ${escapeHtml(new Date(invoice.created_at).toLocaleDateString())}${invoice.payment_reference ? ` · transaction ref ${escapeHtml(invoice.payment_reference)}` : ""}</small>
-      </span>
-      <span class="status-chip ${["paid_manual", "paid_online"].includes(invoice.status) ? "status-complete" : ["pending_manual", "pending_online"].includes(invoice.status) ? "status-progress" : "status-locked"}">${escapeHtml(invoice.status.replaceAll("_", " "))}</span>
+    return `<article class="family-invoice-card">
+      <header class="family-invoice-header">
+        <span class="spec-record-mark">${icon("file")}</span>
+        <span class="spec-record-copy">
+          <strong>${escapeHtml(invoice.invoice_ref)} · ${escapeHtml(invoice.plan)}</strong>
+          <small>${escapeHtml(formatPublicPlanPrice(invoice.amount_paisa, invoice.currency))} · created ${escapeHtml(new Date(invoice.created_at).toLocaleDateString())}${invoice.payment_reference ? ` · transaction ref ${escapeHtml(invoice.payment_reference)}` : ""}</small>
+        </span>
+        <span class="status-chip ${["paid_manual", "paid_online"].includes(invoice.status) ? "status-complete" : ["pending_manual", "pending_online"].includes(invoice.status) ? "status-progress" : "status-locked"}">${escapeHtml(invoice.status.replaceAll("_", " "))}</span>
+      </header>
       ${pendingPlanInvoice ? `<form class="invoice-reference-form" data-form="invoice-payment-reference" data-invoice-id="${escapeHtml(invoice.id)}"><label class="mock-field"><span>JazzCash transaction reference</span><input name="paymentReference" minlength="4" maxlength="120" value="${escapeHtml(invoice.payment_reference || "")}" required></label><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Send reference to Finance</button></div></form>` : ""}
       ${refundHistory}
       ${!currentApiUser()?.is_demo && invoice.plan_code && ["paid_manual", "paid_online"].includes(invoice.status) && !pendingRefund && !approvedRefund ? `<form class="invoice-reference-form" data-form="invoice-refund-request" data-invoice-id="${escapeHtml(invoice.id)}"><label class="mock-field"><span>Reason for refund request</span><textarea name="reason" maxlength="1000" rows="2" required></textarea></label><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">${refundRequests.length ? "Submit another refund request" : "Request refund"}</button></div></form>` : pendingRefund ? '<p class="field-hint">A refund request for this invoice is pending finance review.</p>' : approvedRefund ? '<p class="field-hint">Finance approved this request; payment has not been issued through this app.</p>' : ""}
@@ -7900,7 +7909,7 @@ async function renderAccountServicePage(route) {
         : customAcademicSetupFields;
       const rows = learners.map((learner) => {
         const statusLabels = {
-          approved: "Active",
+          approved: "Approved",
           pending_verification: "Verify email",
           profile_incomplete: "Complete profile",
           pending_phone_verification: "Verify phone",
@@ -7948,26 +7957,42 @@ async function renderAccountServicePage(route) {
             <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save and share curriculum</button></div>
           </form>
         </details>`;
-        return `<article class="spec-record">
-          <span class="spec-record-mark">${icon("users")}</span>
-          <span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${escapeHtml(learner.learner_email)} · ${escapeHtml(learner.relationship)} · Linked ${new Date(learner.created_at).toLocaleString()}</small></span>
-          <span class="status-chip ${status === "approved" && learner.is_active ? "status-complete" : status === "rejected" || !learner.is_active ? "status-locked" : "status-progress"}">${status === "approved" && !learner.is_active ? "Deactivated" : statusLabels[status] || "Setup required"}</span>
-          ${status === "approved" ? `<button class="secondary-button" type="button" data-action="toggle-family-learner-active" data-learner-id="${escapeHtml(learner.learner_id)}" data-next-active="${String(!learner.is_active)}">${learner.is_active ? "Deactivate login" : "Reactivate login"}</button>` : ""}
-          <span class="status-chip ${learner.is_active === false ? "status-locked" : "status-complete"}">${learner.is_active === false ? "Account inactive" : "Account active"}</span>
-          <div class="spec-record-actions">
+        return `<article class="family-learner-card">
+          <header class="family-learner-card-header">
+            <div class="family-learner-identity">
+              <span class="spec-record-mark">${icon("users")}</span>
+              <span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${escapeHtml(learner.learner_email)} · ${escapeHtml(learner.relationship)} · Linked ${new Date(learner.created_at).toLocaleString()}</small></span>
+            </div>
+            <div class="family-learner-status">
+              <span class="status-chip ${status === "approved" ? "status-complete" : status === "rejected" || !learner.is_active ? "status-locked" : "status-progress"}">${statusLabels[status] || "Setup required"}</span>
+              <span class="status-chip ${learner.is_active === false ? "status-locked" : "status-complete"}">${learner.is_active === false ? "Account inactive" : "Account active"}</span>
+            </div>
+          </header>
+          <div class="family-learner-actions">
+            <div class="spec-record-actions">
             ${learner.is_active === false
               ? `<button class="secondary-button" type="button" data-action="set-family-learner-status" data-learner-id="${escapeHtml(learner.learner_id)}" data-active="true">Reactivate account</button>`
               : `<button class="secondary-button" type="button" data-action="set-family-learner-status" data-learner-id="${escapeHtml(learner.learner_id)}" data-active="false">Deactivate account</button>`}
             ${status !== "approved" && learner.application_id ? `<button class="secondary-button" type="button" data-action="cancel-family-learner-application" data-application-id="${escapeHtml(learner.application_id)}">Cancel pending account</button>` : ""}
             <button class="secondary-button" type="button" data-action="unlink-family-learner" data-learner-id="${escapeHtml(learner.learner_id)}">Unlink</button>
           </div>
-          <div class="learner-private-profile">
-            ${learner.has_profile_photo ? `<img src="/api/family/learners/${encodeURIComponent(learner.learner_id)}/profile-photo" alt="${escapeHtml(learner.learner_name)} profile photo">` : ""}
-            <p><strong>Date of birth:</strong> ${escapeHtml(studentProfile?.dateOfBirth || "Not provided")} · <strong>Age:</strong> ${studentProfile?.age == null ? "—" : escapeHtml(String(studentProfile.age))} · <strong>Gender:</strong> ${escapeHtml(studentProfile?.gender || "Not provided")}</p>
-            <p><strong>Education (parent-provided):</strong> ${academicProfile ? `${escapeHtml(academicProfile.board)} · ${escapeHtml(academicProfile.curriculum)} · Class ${escapeHtml(academicProfile.grade)} · ${escapeHtml(academicSubjects)}` : "Not provided"}</p>
-            <p><strong>Certificate files:</strong> ${certificates.map((certificate) => `<a href="${escapeHtml(certificate.downloadUrl)}">${escapeHtml(certificate.title)}</a> · ${escapeHtml(certificate.issuingOrganization || "Issuer not listed")} · ${escapeHtml(certificate.issueDate || "Issue date not listed")}`).join(" · ") || "None"}</p>
+            </div>
           </div>
-          ${curriculumEditor}
+          <div class="family-learner-content">
+            <section class="family-learner-profile">
+              <h3>Learner profile</h3>
+              <div class="learner-private-profile">
+                ${learner.has_profile_photo ? `<img src="/api/family/learners/${encodeURIComponent(learner.learner_id)}/profile-photo" alt="${escapeHtml(learner.learner_name)} profile photo">` : ""}
+                <p><strong>Date of birth:</strong> ${escapeHtml(studentProfile?.dateOfBirth || "Not provided")} · <strong>Age:</strong> ${studentProfile?.age == null ? "—" : escapeHtml(String(studentProfile.age))} · <strong>Gender:</strong> ${escapeHtml(studentProfile?.gender || "Not provided")}</p>
+                <p><strong>Education (parent-provided):</strong> ${academicProfile ? `${escapeHtml(academicProfile.board)} · ${escapeHtml(academicProfile.curriculum)} · Class ${escapeHtml(academicProfile.grade)} · ${escapeHtml(academicSubjects)}` : "Not provided"}</p>
+                <p><strong>Certificate files:</strong> ${certificates.map((certificate) => `<a href="${escapeHtml(certificate.downloadUrl)}">${escapeHtml(certificate.title)}</a> · ${escapeHtml(certificate.issuingOrganization || "Issuer not listed")} · ${escapeHtml(certificate.issueDate || "Issue date not listed")}`).join(" · ") || "None"}</p>
+              </div>
+            </section>
+            <div class="family-learner-management">
+              ${curriculumEditor}
+              <details class="family-record-edit">
+                <summary>Edit learner details and sign-in</summary>
+                <div class="family-learner-editors">
           <form class="mock-form" data-form="family-learner-edit" data-learner-id="${escapeHtml(learner.learner_id)}">
             ${selectedCurriculum ? '<p class="field-hint">Board, curriculum, grade, and subjects are governed by the selected syllabus above. Update those in the curriculum section.</p>' : ""}
             <div class="mock-fields">
@@ -8001,24 +8026,34 @@ async function renderAccountServicePage(route) {
               <label class="mock-field"><span>Subjects (comma-separated)</span><textarea name="subjects" maxlength="1600" rows="2" ${selectedCurriculum ? "readonly" : ""} required>${escapeHtml(academicSubjects === "Not provided" ? "" : academicSubjects)}</textarea></label>
             </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save learner profile</button></div></form>
           </details>
+                </div>
+              </details>
+            </div>
+          </div>
         </article>`;
       }).join("");
-      content = `<div class="sample-banner">${icon("shield")}<span>Student accounts become active after email verification and profile completion. Guardian consent is recorded, but legal identity or guardianship is not independently verified.</span></div>
-        <section class="panel">${cardHeader(`Linked learner accounts · ${learners.length}`)}<div class="spec-record-list">${rows || '<p class="empty-state">No learner accounts are linked to your family yet.</p>'}</div></section>
-        <section class="panel">${cardHeader("Create and link a learner account")}<p class="report-copy">Set the learner's email and initial password. They must verify their email and complete their profile to activate the account. Age is calculated from date of birth. School name is not collected.</p>
+      content = `<div class="family-setup-page">
+        <div class="sample-banner">${icon("shield")}<span>Student accounts become active after email verification and profile completion. Guardian consent is recorded, but legal identity or guardianship is not independently verified.</span></div>
+        <section class="panel">${cardHeader(`Linked learner accounts · ${learners.length}`)}<div class="spec-record-list family-learner-list">${rows || '<p class="empty-state">No learner accounts are linked to your family yet.</p>'}</div></section>
+        <section class="panel family-create-panel">${cardHeader("Create and link a learner account")}<p class="report-copy">Set the learner's email and initial password. They must verify their email and complete their profile to activate the account. Age is calculated from date of birth. School name is not collected.</p>
         <p class="field-hint">${curricula.length ? "Choose an approved board/class catalog and then select the learner's subjects." : "No board catalog entries are approved yet. Enter the learner's current pathway and subjects; these details will be marked parent-provided and unverified."}</p>
-        <form class="mock-form" data-form="family-link"><div class="mock-fields">
+        <form class="mock-form" data-form="family-link"><div class="family-link-grid">
+          <section class="family-link-section"><h3>Account and learner details</h3><div class="mock-fields">
           <label class="mock-field"><span>Learner name</span><input name="name" maxlength="100" autocomplete="name" required></label>
           <label class="mock-field"><span>Learner email / sign-in</span><input name="email" type="email" maxlength="254" autocomplete="email" required></label>
           <label class="mock-field"><span>Initial password</span><span class="password-input-wrap"><input name="password" type="password" data-password-input minlength="8" autocomplete="new-password" required><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label>
           <label class="mock-field"><span>Your relationship</span><select name="relationship" required><option value="">Choose relationship</option><option>Parent</option><option>Legal guardian</option><option>Caregiver</option></select></label>
           <label class="mock-field"><span>Gender</span><select name="gender" required><option value="">Choose</option><option value="female">Female</option><option value="male">Male</option></select></label>
           <label class="mock-field"><span>Date of birth</span><input name="dateOfBirth" type="date" max="${new Date().toISOString().slice(0, 10)}" required><small>Age is calculated automatically and is never manually entered.</small></label>
-          ${academicSetupFields}
+          </div></section>
+          <section class="family-link-section"><h3>Learning pathway</h3><div class="mock-fields">${academicSetupFields}</div></section>
+          <section class="family-link-section family-link-consent"><h3>Privacy and consent</h3><div class="mock-fields">
           <label class="mock-field"><span>Leaderboard display name (required only if sharing)</span><input name="leaderboardDisplayName" maxlength="40" placeholder="A chosen name, not the student's email"></label>
           <label class="mock-check"><input type="checkbox" name="leaderboardOptIn"><span>I consent to show this display name, XP and rank to all signed-in EduPilot users. I can withdraw this consent at any time.</span></label>
           <label class="mock-check"><input type="checkbox" name="guardianConsent" required><span>I confirm I am authorized to create and manage this learner account.</span></label>
-        </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Create learner and link account</button></div></form></section>`;
+          </div></section>
+        </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Create learner and link account</button></div></form></section>
+        </div>`;
     } else if (route === "account-profile") {
       const { user, profile } = await edupilotApi.request("/api/auth/profile");
       const educator = ["teacher", "tutor"].includes(user.primary_role);
@@ -9291,7 +9326,7 @@ async function renderAcademyOperationsPage(route) {
       const form = candidates.courses.length && candidates.learners.length ? academyOpsForm("create-enrollment", "", `
         <label class="mock-field"><span>Published course</span><select name="courseId" required>${academyOptions(candidates.courses, "id", (item) => `${item.title} · ${item.subject} · ${item.grade}`, "Choose course")}</select></label>
         <label class="mock-field"><span>Approved learner</span><select name="learnerId" required>${academyOptions(candidates.learners, "id", (item) => `${item.name} · ${item.email}`, "Choose learner")}</select></label>`, "Activate enrollment") : '<p class="empty-state">A published course and approved learner are required.</p>';
-      const rows = data.enrollments.map((record) => `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(record.learner_name)} · ${escapeHtml(record.course_title)}</strong><small>${escapeHtml(record.learner_email)} · ${escapeHtml(record.subject)} · ${escapeHtml(record.grade)} · updated ${escapeHtml(new Date(record.updated_at).toLocaleString())}</small></span>${academyStatusChip(record.status)}${academyOpsForm("update-enrollment", record.id, `<label class="mock-field"><span>Status</span><select name="status"><option value="active" ${record.status === "active" ? "selected" : ""}>Active</option><option value="withdrawn" ${record.status === "withdrawn" ? "selected" : ""}>Withdrawn</option></select></label>`, "Update")}</article>`).join("");
+      const rows = data.enrollments.map((record) => `<article class="academy-operation-card"><div class="academy-operation-summary"><span class="spec-record-copy"><strong>${escapeHtml(record.learner_name)} · ${escapeHtml(record.course_title)}</strong><small>${escapeHtml(record.learner_email)} · ${escapeHtml(record.subject)} · ${escapeHtml(record.grade)} · updated ${escapeHtml(new Date(record.updated_at).toLocaleString())}</small></span>${academyStatusChip(record.status)}</div>${academyOpsForm("update-enrollment", record.id, `<label class="mock-field"><span>Status</span><select name="status"><option value="active" ${record.status === "active" ? "selected" : ""}>Active</option><option value="withdrawn" ${record.status === "withdrawn" ? "selected" : ""}>Withdrawn</option></select></label>`, "Update")}</article>`).join("");
       content = `<section class="panel"><h2>Enroll an approved learner</h2><p>Enrollment is available only for approved learners and published courses in this tenant.</p>${form}</section><section class="panel"><h2>Current and past enrollments</h2><div class="spec-record-list">${rows || '<p class="empty-state">No enrollments recorded.</p>'}</div></section>`;
     } else if (route === "tutor-assignments") {
       if (!["admin", "system"].includes(role)) {
@@ -9306,7 +9341,7 @@ async function renderAcademyOperationsPage(route) {
         const form = candidates.courses.length && candidates.staff.length ? academyOpsForm("assign-staff", "", `
           <label class="mock-field"><span>Published course</span><select name="courseId" required>${courseOptions}</select></label>
           <label class="mock-field"><span>Educator</span><select name="staffUserId" required>${staffOptions}</select></label>`, "Assign educator") : '<p class="empty-state">A published course and approved educator are required.</p>';
-        const rows = assignments.assignments.map((record) => `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(record.staff_name)} · ${escapeHtml(record.course_title)}</strong><small>${escapeHtml(record.staff_role)} · ${escapeHtml(record.subject)} · ${escapeHtml(record.grade)} · assigned ${escapeHtml(new Date(record.assigned_at).toLocaleDateString())}</small></span><form class="mock-form" data-form="academy-ops" data-op="remove-staff" data-course-id="${escapeHtml(record.course_id)}" data-staff-id="${escapeHtml(record.staff_user_id)}"><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Remove assignment</button></div></form></article>`).join("");
+        const rows = assignments.assignments.map((record) => `<article class="academy-operation-card"><div class="academy-operation-summary"><span class="spec-record-copy"><strong>${escapeHtml(record.staff_name)} · ${escapeHtml(record.course_title)}</strong><small>${escapeHtml(record.staff_role)} · ${escapeHtml(record.subject)} · ${escapeHtml(record.grade)} · assigned ${escapeHtml(new Date(record.assigned_at).toLocaleDateString())}</small></span></div><form class="mock-form" data-form="academy-ops" data-op="remove-staff" data-course-id="${escapeHtml(record.course_id)}" data-staff-id="${escapeHtml(record.staff_user_id)}"><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Remove assignment</button></div></form></article>`).join("");
         content = `<section class="panel"><h2>Assign educator to a course</h2><p>Assigned teachers and tutors receive course roster and review access.</p>${form}</section><section class="panel"><h2>Current staffing assignments</h2><div class="spec-record-list">${rows || '<p class="empty-state">No course staffing assignments recorded.</p>'}</div></section>`;
       }
     }
@@ -10903,24 +10938,6 @@ document.addEventListener("click", async (event) => {
       }
       return;
     }
-    if (action === "toggle-family-learner-active") {
-      const learnerId = String(actionButton.dataset.learnerId || "");
-      const isActive = actionButton.dataset.nextActive === "true";
-      if (!learnerId || !window.confirm(`${isActive ? "Reactivate" : "Deactivate"} this learner's sign-in account?`)) return;
-      actionButton.disabled = true;
-      try {
-        const { message } = await edupilotApi.request(
-          `/api/family/learners/${encodeURIComponent(learnerId)}/status`,
-          { method: "PATCH", body: JSON.stringify({ isActive }) },
-        );
-        showDemoToast(message);
-        render();
-      } catch (error) {
-        showDemoToast(`Learner account status could not be changed: ${error.message}`);
-        actionButton.disabled = false;
-      }
-      return;
-    }
   }
   if (action === "set-family-learner-status") {
     const learnerId = String(actionButton.dataset.learnerId || "");
@@ -10933,7 +10950,7 @@ document.addEventListener("click", async (event) => {
     try {
       await edupilotApi.request(`/api/family/learners/${encodeURIComponent(learnerId)}/status`, {
         method: "PATCH",
-        body: JSON.stringify({ active }),
+        body: JSON.stringify({ isActive: active }),
       });
       render();
       showDemoToast(active ? "Learner account reactivated." : "Learner account deactivated.");
@@ -11546,6 +11563,25 @@ document.addEventListener("click", async (event) => {
   }
   if (action === "clear-live-canvas") {
     clearLiveCanvas(actionButton.dataset.canvas);
+    return;
+  }
+  if (action === "export-live-whiteboard") {
+    const canvas = document.querySelector('[data-live-canvas="whiteboard"]');
+    if (!canvas) return;
+    const exportCanvas = document.createElement("canvas");
+    exportCanvas.width = canvas.width;
+    exportCanvas.height = canvas.height;
+    const context = exportCanvas.getContext("2d");
+    if (!context) return;
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
+    drawSavedLiveStrokes("whiteboard");
+    context.drawImage(canvas, 0, 0);
+    const link = document.createElement("a");
+    link.download = `edupilot-whiteboard-page-${liveWhiteboardPage}.png`;
+    link.href = exportCanvas.toDataURL("image/png");
+    link.click();
+    showDemoToast("Whiteboard page exported as PNG.");
     return;
   }
   if (actionButton?.dataset.parentAction === "unlink-learner") {
@@ -14392,6 +14428,31 @@ document.addEventListener("pointerdown", (event) => {
     Math.max(0, Math.min(canvas.width, (event.clientX - bounds.left) * canvas.width / bounds.width)),
     Math.max(0, Math.min(canvas.height, (event.clientY - bounds.top) * canvas.height / bounds.height)),
   ];
+  const tool = kind === "whiteboard" ? document.querySelector("[data-live-whiteboard-tool]")?.value || "pen" : "pen";
+  if (tool === "text") {
+    const text = window.prompt("Enter text for the whiteboard:");
+    if (!text || text.trim().length > 200) {
+      if (text && text.trim().length > 200) showDemoToast("Whiteboard text is limited to 200 characters.");
+      return;
+    }
+    const textStroke = {
+      color: document.querySelector(`[data-live-color="${kind}"]`)?.value || "#1f5f9f",
+      width: document.querySelector(`[data-live-whiteboard-width]`)?.value || 4,
+      tool: "text",
+      text: text.trim(),
+      page: liveWhiteboardPage,
+      points: [point],
+    };
+    const current = liveClassResources[kind];
+    const strokes = Array.isArray(current?.strokes) ? current.strokes.slice(-999) : [];
+    strokes.push(textStroke);
+    liveClassResources[kind] = { strokes };
+    drawSavedLiveStrokes(kind);
+    if (realtimeSocket?.readyState === WebSocket.OPEN) {
+      realtimeSocket.send(JSON.stringify({ type: "live-class-operation", classId: joinedLiveClassId, kind, payload: { stroke: textStroke } }));
+    }
+    return;
+  }
   activeLiveStroke = {
     canvas,
     kind,
@@ -14399,7 +14460,7 @@ document.addEventListener("pointerdown", (event) => {
     stroke: {
       color: document.querySelector(`[data-live-color="${kind}"]`)?.value || "#1f5f9f",
       width: document.querySelector(`[data-live-whiteboard-width]`)?.value || 4,
-      tool: kind === "whiteboard" ? document.querySelector("[data-live-whiteboard-tool]")?.value || "pen" : "pen",
+      tool,
       page: kind === "whiteboard" ? liveWhiteboardPage : 1,
       points: [point],
     },

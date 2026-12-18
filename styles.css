@@ -9411,3 +9411,397 @@ body.demo-reduced-motion *::after {
     grid-column: 1 / -1;
   }
 }
+
+.family-setup-page {
+  display: grid;
+  gap: 18px;
+}
+
+.family-setup-page > .sample-banner {
+  margin: 0;
+}
+
+.family-learner-list {
+  gap: 14px;
+}
+
+.family-learner-card {
+  display: grid;
+  min-width: 0;
+  gap: 18px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+.family-learner-card-header,
+.family-learner-identity {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 14px;
+}
+
+.family-learner-card-header {
+  justify-content: space-between;
+}
+
+.family-learner-identity {
+  flex: 1;
+}
+
+.family-learner-card .spec-record-mark {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: #eff5ff;
+  color: var(--blue);
+}
+
+.family-learner-card .spec-record-mark .icon {
+  width: 20px;
+  height: 20px;
+}
+
+.family-learner-card .spec-record-copy strong {
+  color: var(--navy);
+  font-size: 16px;
+}
+
+.family-learner-card .spec-record-copy small {
+  font-size: 12px;
+}
+
+.family-learner-status {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.family-learner-status .status-chip {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 11px;
+}
+
+.family-learner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.family-learner-actions > .secondary-button,
+.family-learner-actions .spec-record-actions .secondary-button {
+  min-height: 40px;
+  font-size: 12px;
+}
+
+.family-learner-actions .spec-record-actions {
+  padding: 0;
+  border: 0;
+}
+
+.family-learner-content {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  align-items: start;
+  gap: 18px;
+}
+
+.family-learner-profile,
+.family-learner-management > .family-record-edit {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: #fbfcfe;
+}
+
+.family-learner-profile h3,
+.family-link-section h3 {
+  margin: 0 0 12px;
+  color: var(--navy);
+  font-family: "Manrope", sans-serif;
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.family-learner-profile .learner-private-profile {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.family-learner-profile .learner-private-profile p:first-of-type {
+  margin-top: 0;
+}
+
+.family-learner-profile .learner-private-profile strong {
+  color: var(--ink);
+}
+
+.family-learner-management,
+.family-learner-editors {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+
+.family-learner-management > .family-record-edit {
+  margin: 0;
+}
+
+.family-learner-management > .family-record-edit > summary {
+  color: var(--navy);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.family-learner-editors {
+  margin-top: 16px;
+}
+
+.family-learner-editors > .mock-form + .mock-form,
+.family-learner-editors > details {
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.family-learner-editors > details > summary {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.family-learner-editors .mock-form-footer {
+  flex-wrap: wrap;
+}
+
+.family-create-panel > .report-copy {
+  max-width: 780px;
+}
+
+.family-create-panel > .field-hint {
+  margin: 12px 0 18px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.family-link-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.family-link-section {
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: #fbfcfe;
+}
+
+.family-link-section .mock-fields {
+  gap: 14px;
+}
+
+.family-link-consent {
+  grid-column: 1 / -1;
+}
+
+.family-link-consent .mock-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.family-create-panel > .mock-form > .mock-form-footer {
+  justify-content: flex-end;
+}
+
+@media (max-width: 900px) {
+  .family-learner-content {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 760px) {
+  .family-learner-card {
+    padding: 16px;
+  }
+
+  .family-learner-card-header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .family-learner-status {
+    justify-content: flex-start;
+    padding-left: 56px;
+  }
+
+  .family-learner-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .family-learner-actions > .secondary-button,
+  .family-learner-actions .spec-record-actions .secondary-button {
+    width: 100%;
+  }
+
+  .family-learner-actions .spec-record-actions {
+    justify-content: flex-start;
+  }
+
+  .family-link-grid,
+  .family-link-consent .mock-fields {
+    grid-template-columns: 1fr;
+  }
+
+  .family-link-consent {
+    grid-column: auto;
+  }
+}
+
+.educator-class-request-card,
+.family-invoice-card,
+.academy-operation-card {
+  display: grid;
+  min-width: 0;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+
+.educator-class-request-card > header,
+.family-invoice-header,
+.academy-operation-summary {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.educator-class-request-details {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.educator-class-request-details .spec-record-copy strong,
+.academy-operation-summary .spec-record-copy strong,
+.family-invoice-header .spec-record-copy strong {
+  color: var(--navy);
+  font-size: 14px;
+}
+
+.educator-class-request-details .spec-record-copy small,
+.academy-operation-summary .spec-record-copy small,
+.family-invoice-header .spec-record-copy small {
+  font-size: 12px;
+}
+
+.educator-class-response-form .mock-fields {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.educator-class-response-form .mock-form-footer,
+.family-invoice-card .mock-form-footer,
+.academy-operation-card .mock-form-footer {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.family-invoice-header {
+  align-items: center;
+}
+
+.family-invoice-header .spec-record-mark {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 auto;
+}
+
+.family-invoice-header .spec-record-copy {
+  flex: 1;
+}
+
+.family-invoice-header > .status-chip,
+.educator-class-request-card > header > .status-chip,
+.academy-operation-summary > .status-chip {
+  flex: 0 0 auto;
+  padding: 5px 10px;
+  font-size: 11px;
+}
+
+.family-invoice-card .invoice-reference-form {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+}
+
+.family-invoice-card .field-hint {
+  margin: 0;
+  font-size: 12px;
+}
+
+.academy-operation-card > .mock-form {
+  margin: 0;
+}
+
+.academy-operation-card .mock-fields {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.academy-operation-card .mock-form-footer {
+  margin-top: 10px;
+}
+
+.learning-review-list > .academy-operation-card,
+.spec-record-list > .academy-operation-card,
+.spec-record-list > .family-invoice-card,
+.spec-record-list > .educator-class-request-card {
+  align-self: start;
+}
+
+@media (max-width: 900px) {
+  .educator-class-response-form .mock-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .educator-class-request-card > header,
+  .educator-class-request-details,
+  .family-invoice-header,
+  .academy-operation-summary {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .educator-class-response-form .mock-fields {
+    grid-template-columns: 1fr;
+  }
+
+  .family-invoice-header > .status-chip,
+  .educator-class-request-card > header > .status-chip,
+  .academy-operation-summary > .status-chip {
+    align-self: flex-start;
+  }
+}

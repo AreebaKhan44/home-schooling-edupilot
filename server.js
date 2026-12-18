@@ -8119,24 +8119,24 @@ app.post("/api/live/classes/:classId/status", authenticate, requireRole("teacher
     for (const [socket, session] of clients) {
       if (session.liveRooms?.has(liveClass.id)) await leaveLiveClassSocket(socket, liveClass.id);
     }
-    if (nextStatus === "cancelled") {
-      const participants = await pool.query(
-        `SELECT participant.user_id,link.guardian_id
-         FROM live_class_participants participant
-         LEFT JOIN family_links link ON link.learner_id=participant.user_id
-           AND link.tenant_id=$2 AND link.revoked_at IS NULL
-         WHERE participant.class_id=$1`,
-        [liveClass.id, req.user.tenant_id],
-      );
-      const recipients = new Set(participants.rows.flatMap((row) =>
-        [Number(row.user_id), row.guardian_id == null ? null : Number(row.guardian_id)]).filter(Boolean));
-      for (const recipientId of recipients) {
-        await pool.query("INSERT INTO notifications(user_id,title,body) VALUES ($1,'Live class cancelled',$2)", [
-          recipientId, `${liveClass.title} has been cancelled.`,
-        ]);
-        broadcast({ type: "notification", userId: recipientId });
-        broadcast({ type: "live-class-list-updated", userId: recipientId });
-      }
+  }
+  if (nextStatus === "cancelled") {
+    const participants = await pool.query(
+      `SELECT participant.user_id,link.guardian_id
+       FROM live_class_participants participant
+       LEFT JOIN family_links link ON link.learner_id=participant.user_id
+         AND link.tenant_id=$2 AND link.revoked_at IS NULL
+       WHERE participant.class_id=$1`,
+      [liveClass.id, req.user.tenant_id],
+    );
+    const recipients = new Set(participants.rows.flatMap((row) =>
+      [Number(row.user_id), row.guardian_id == null ? null : Number(row.guardian_id)]).filter(Boolean));
+    for (const recipientId of recipients) {
+      await pool.query("INSERT INTO notifications(user_id,title,body) VALUES ($1,'Live class cancelled',$2)", [
+        recipientId, `${liveClass.title} has been cancelled.`,
+      ]);
+      broadcast({ type: "notification", userId: recipientId });
+      broadcast({ type: "live-class-list-updated", userId: recipientId });
     }
   }
   broadcast({ type: "live-class-list-updated", tenantId: req.user.tenant_id });
