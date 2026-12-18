@@ -198,9 +198,21 @@ let joinedLiveClassId = "";
 let liveJoinConfirmed = false;
 let liveAttendanceCache = [];
 let liveKitRoom = null;
+let liveClassDetailCache = null;
 let liveResourcesLoadedForClass = "";
 let liveHeartbeatTimer = null;
 let liveRecordingsCache = [];
+let liveRecorder = null;
+let liveRecordingChunks = [];
+let liveRecordingCanvasTimer = null;
+let liveRecordingAudioContext = null;
+let liveRecordingRequestId = "";
+let liveAdmissionResolver = null;
+let liveAdmissionTimeout = null;
+let liveRaisedHands = new Map();
+let liveRoomReactions = [];
+let liveWhiteboardPage = 1;
+let liveDevicePreviewStream = null;
 let liveClassResources = { notes: "", document: "", paint: { strokes: [] }, whiteboard: { strokes: [] } };
 let liveResourceSaveTimers = new Map();
 let liveClassParticipants = new Map();
@@ -208,6 +220,7 @@ let liveClassParticipants = new Map();
 let realtimeSocket = null;
 let realtimeSocketAuthenticated = false;
 let realtimeReconnectTimer = null;
+let realtimeNeedsRefresh = false;
 let schoolworkReportRows = [];
 let homeSchoolAdminState = {
   activeTab: "calendar",
@@ -241,6 +254,12 @@ function connectRealtime() {
           if (realtimeSocket === socket) {
             realtimeSocketAuthenticated = true;
             if (joinedLiveClassId) socket.send(JSON.stringify({ type: "live-class-join", classId: joinedLiveClassId }));
+            if (realtimeNeedsRefresh) {
+              realtimeNeedsRefresh = false;
+              if (learningRoute === "marking-queue") render();
+              if (learningRoute === "rubric-workspace") void renderAcademyOperationsPage(learningRoute);
+              if (learningRoute === "educator-studio") void renderAcademyOperationsPage(learningRoute);
+            }
           }
           return;
         }
@@ -261,11 +280,24 @@ function connectRealtime() {
           });
           return;
         }
+        if (message.type === "educator-connections-updated"
+            && Number(message.userId) === Number(currentApiUserId())) {
+          void refreshLiveClasses().then(() => {
+            const route = window.location.hash.slice(1);
+            if (route === "live-classes") render();
+            if (["teacher", "tutor"].includes(currentApiUser()?.role) && route === "tutor-dashboard") render();
+          }).catch((error) => {
+            console.error("Unable to refresh educator connections.", error);
+            showDemoToast(`Connection refresh failed: ${error.message}`);
+          });
+          return;
+        }
         if (message.type === "schoolwork-updated") {
+          if (Number(message.tenantId) !== Number(currentApiUser()?.tenant_id)) return;
           const route = window.location.hash.slice(1);
           if (["assignments-hub", "exams-reports"].includes(route)) void renderSchoolworkPage(route);
           if (route === "family-insights" && currentApiUser()?.role === "parent") void renderFamilyInsightsService();
-          if (["rubric-workspace", "tutor-dashboard", "academy-overview"].includes(route)) void renderAcademyOperationsPage(route);
+          if (["rubric-workspace", "tutor-dashboard", "educator-studio", "academy-overview"].includes(route)) void renderAcademyOperationsPage(route);
           return;
         }
         if (message.type === "family-planner-updated"
@@ -277,6 +309,41 @@ function connectRealtime() {
         if (message.type === "academy-operations-updated") {
           const route = window.location.hash.slice(1);
           if (academyOperationalRoutes.has(route)) void renderAcademyOperationsPage(route);
+          return;
+        }
+        if (["finance-reconciliation-updated", "refund-updated", "invoice-updated"].includes(message.type)
+            && Number(message.tenantId ?? message.invoice?.tenant_id) === Number(currentApiUser()?.tenant_id)
+            && ["finance-reconciliation", "refund-admin"].includes(learningRoute)
+            && ["finance", "admin", "system"].includes(currentApiUser()?.role)) {
+          void renderAdminOperationsPage(learningRoute);
+          return;
+        }
+        if (message.type === "refund-updated"
+            && Number(message.userId) === Number(currentApiUserId())
+            && currentApiUser()?.role === "parent"
+            && ["invoices", "parent-dashboard", "plan-subscription"].includes(learningRoute)) {
+          parentBillingState.loadedAt = 0;
+          void loadParentBillingData(learningRoute, true);
+          return;
+        }
+        if (message.type === "access-updated"
+            && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)
+            && currentApiUser()?.role === "system"
+            && learningRoute === "access-admin") {
+          void renderAdminOperationsPage(learningRoute);
+          return;
+        }
+        if (message.type === "safety-case-updated"
+            && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)
+            && currentApiUser()?.role === "system"
+            && learningRoute === "safety-review") {
+          void renderAdminOperationsPage(learningRoute);
+          return;
+        }
+        if (message.type === "safety-case-reporter-updated"
+            && Number(message.userId) === Number(currentApiUserId())
+            && learningRoute === "safety-review") {
+          void renderAdminOperationsPage(learningRoute);
           return;
         }
         if (message.type === "home-family-record-updated"
@@ -292,10 +359,39 @@ function connectRealtime() {
           void renderLearningExperienceService();
           return;
         }
+        if (message.type === "advanced-feature-updated"
+            && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)
+            && (
+              (message.userId != null && Number(message.userId) === Number(currentApiUserId()))
+              || [
+                "adaptive-profile", "ai-assistant-lab", "tutor-agent-hub",
+                "competition-center", "experiential-studio", "learning-systems",
+              ].includes(learningRoute)
+            )
+            && message.route === learningRoute) {
+          void hydrateAdvancedFeatureRecords(learningRoute).then(() => {
+            render();
+            showDemoToast("Workspace updated live.");
+          });
+          return;
+        }
         if (message.type === "learning-tenant-attempt-updated"
             && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)) {
           if (learningRoute === "assessment-intelligence") void renderAssessmentIntelligenceService();
           if (learningRoute === "family-insights" && currentApiUser()?.role === "parent") void renderFamilyInsightsService();
+          if (["parent-dashboard", "home-parent-dashboard"].includes(learningRoute)
+              && currentApiUser()?.role === "parent") {
+            void renderParentDashboardPage(learningRoute);
+          }
+          return;
+        }
+        if (message.type === "learning-tenant-progress-updated"
+            && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)
+            && currentApiUser()?.role === "parent") {
+          if (["parent-dashboard", "home-parent-dashboard"].includes(learningRoute)) {
+            void renderParentDashboardPage(learningRoute);
+          }
+          if (learningRoute === "family-insights") void renderFamilyInsightsService();
           return;
         }
         if (["learning-attempt-updated", "learning-result-review-updated", "learning-review-queue-updated"].includes(message.type)
@@ -305,11 +401,12 @@ function connectRealtime() {
           void renderAssessmentIntelligenceService();
           return;
         }
-        if (message.type === "learning-review-queue-updated"
+        if (["learning-review-queue-updated", "learning-result-review-updated"].includes(message.type)
             && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)
-            && learningRoute === "family-insights"
-            && currentApiUser()?.role === "parent") {
-          void renderFamilyInsightsService();
+            && currentApiUser()?.role === "parent"
+            && ["parent-dashboard", "home-parent-dashboard", "family-insights"].includes(learningRoute)) {
+          if (learningRoute === "family-insights") void renderFamilyInsightsService();
+          else void renderParentDashboardPage(learningRoute);
           return;
         }
         if (message.type.startsWith("live-class-")) {
@@ -386,14 +483,14 @@ function connectRealtime() {
           return;
         }
         if (message.type === "learning-study-plan-updated"
-            && Number(message.userId) === Number(currentApiUserId())
-            && learningRoute === "study-plan") {
-          render();
+            && Number(message.userId) === Number(currentApiUserId())) {
+          if (learningRoute === "study-plan") void renderFamilyStudyPlanService();
+          if (currentApiUser()?.role === "parent" && learningRoute === "family-setup") void renderAccountServicePage("family-setup");
           return;
         }
         if (message.type === "learning-course-updated"
             && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)
-            && ["courses", "course-detail", "assessments"].includes(learningRoute)) {
+            && ["courses", "course-detail", "assessments", "educator-studio"].includes(learningRoute)) {
           render();
           return;
         }
@@ -404,6 +501,7 @@ function connectRealtime() {
           return;
         }
         if (message.type === "learning-review-queue-updated"
+            && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)
             && ["marking-queue", "rubric-workspace", "tutor-dashboard"].includes(learningRoute)) {
           if (learningRoute === "marking-queue") render();
           else void renderAcademyOperationsPage(learningRoute);
@@ -437,6 +535,9 @@ function connectRealtime() {
     });
     socket.addEventListener("close", () => {
       if (realtimeSocket === socket) {
+        if (realtimeSocketAuthenticated && localStorage.getItem("edupilotApiUser")) {
+          realtimeNeedsRefresh = true;
+        }
         realtimeSocket = null;
         realtimeSocketAuthenticated = false;
         if (localStorage.getItem("edupilotApiUser") && !realtimeReconnectTimer) {
@@ -546,6 +647,7 @@ window.addEventListener("storage", (event) => {
   try {
     const user = JSON.parse(event.newValue);
     liveClassesCache = [];
+    liveClassDetailCache = null;
     liveAttendanceCache = [];
     liveRecordingsCache = [];
     activeLiveClassId = "";
@@ -980,7 +1082,6 @@ const academyDemoActionStatuses = {
   "ai-assistant-lab": "Assistant preview saved · not sent",
   "learning-experience-hub": "Learning preference saved · demo",
   "family-planner": "Family plan saved · demo",
-  "educator-studio": "Teaching material saved · demo",
   "gamification-admin": "Reward settings saved · demo",
   "analytics-overview": "Report configuration saved · demo",
   "platform-controls": "Platform settings saved · demo",
@@ -1146,17 +1247,28 @@ async function refreshLiveClasses() {
     liveClassesCache = [];
     liveClassLoadError = error.message;
   }
+  if (activeLiveClassId && ["live-classes", "class-details", "classroom", "recordings"].includes(window.location.hash.slice(1))) {
+    try {
+      liveClassDetailCache = await edupilotApi.request(`/api/live/classes/${encodeURIComponent(activeLiveClassId)}`);
+    } catch (error) {
+      console.error("Unable to load class details.", error);
+      liveClassDetailCache = null;
+    }
+  } else {
+    liveClassDetailCache = null;
+  }
   if (["teacher", "tutor"].includes(role)) {
-    const [roster, batches] = await Promise.all([
+    const [roster, batches, connections] = await Promise.all([
       edupilotApi.request("/api/educator-roster"),
       edupilotApi.request("/api/educator-batches"),
+      edupilotApi.request("/api/educator-connections"),
     ]);
     liveEducatorRosterCache = roster.students;
     liveConnectionRequestsCache = roster.requests;
     liveBatchesCache = batches.batches;
+    liveUserConnectionsCache = connections.connections;
     liveEducatorsCache = [];
     liveFamilyLearnersCache = [];
-    liveUserConnectionsCache = [];
   } else if (["student", "parent"].includes(role)) {
     const [directory, connections] = await Promise.all([
       edupilotApi.request("/api/educator-directory"),
@@ -1184,6 +1296,15 @@ async function refreshLiveClasses() {
   }
 }
 
+async function refreshLiveClassDetail(classId = activeLiveClassId) {
+  if (!classId) {
+    liveClassDetailCache = null;
+    return null;
+  }
+  liveClassDetailCache = await edupilotApi.request(`/api/live/classes/${encodeURIComponent(classId)}`);
+  return liveClassDetailCache;
+}
+
 async function refreshLiveAttendance() {
   if (!activeLiveClassId) {
     liveAttendanceCache = [];
@@ -1207,6 +1328,10 @@ function setActiveLiveClass(classId) {
     liveResourcesLoadedForClass = "";
     liveAttendanceCache = [];
     liveRecordingsCache = [];
+    liveClassDetailCache = null;
+    liveWhiteboardPage = 1;
+    liveRaisedHands.clear();
+    liveRoomReactions = [];
   }
   activeLiveClassId = classId;
   sessionStorage.setItem("edupilotActiveLiveClassId", classId);
@@ -1284,10 +1409,18 @@ function drawLiveStroke(context, stroke) {
   context.lineWidth = Math.max(1, Math.min(20, Number(stroke.width) || 3));
   context.lineCap = "round";
   context.lineJoin = "round";
+  context.globalCompositeOperation = stroke.tool === "eraser" ? "destination-out" : "source-over";
   context.beginPath();
   context.moveTo(Number(stroke.points[0][0]), Number(stroke.points[0][1]));
-  for (const point of stroke.points.slice(1)) context.lineTo(Number(point[0]), Number(point[1]));
-  context.stroke();
+  if (stroke.tool === "rectangle" && stroke.points.length > 1) {
+    const [startX, startY] = stroke.points[0];
+    const [endX, endY] = stroke.points[stroke.points.length - 1];
+    context.strokeRect(startX, startY, endX - startX, endY - startY);
+  } else {
+    for (const point of stroke.points.slice(1)) context.lineTo(Number(point[0]), Number(point[1]));
+    context.stroke();
+  }
+  context.globalCompositeOperation = "source-over";
 }
 
 function drawSavedLiveStrokes(kind) {
@@ -1296,7 +1429,8 @@ function drawSavedLiveStrokes(kind) {
   if (!canvas || !context) return;
   context.clearRect(0, 0, canvas.width, canvas.height);
   const strokes = liveClassResources[kind]?.strokes;
-  if (Array.isArray(strokes)) strokes.slice(-1000).forEach((stroke) => drawLiveStroke(context, stroke));
+  if (Array.isArray(strokes)) strokes.filter((stroke) => kind !== "whiteboard" || Number(stroke.page || 1) === liveWhiteboardPage)
+    .slice(-1000).forEach((stroke) => drawLiveStroke(context, stroke));
 }
 
 function updateLiveDocumentPreview() {
@@ -1326,6 +1460,11 @@ function applyLiveClassOperation(message) {
     if (!Array.isArray(strokes)) return;
     if (message.payload?.action === "clear") {
       liveClassResources[message.kind] = { strokes: [] };
+      drawSavedLiveStrokes(message.kind);
+    } else if (message.payload?.action === "clear-page" && Number.isInteger(message.payload.page)) {
+      liveClassResources[message.kind] = {
+        strokes: strokes.filter((stroke) => Number(stroke.page || 1) !== message.payload.page),
+      };
       drawSavedLiveStrokes(message.kind);
     } else if (message.payload?.stroke && strokes.length < 1000) {
       strokes.push(message.payload.stroke);
@@ -1398,6 +1537,10 @@ function bindLiveKitRoomEvents(room) {
   room
     .on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
       attachLiveKitTrack(track, participant, false, publication.source);
+      if (publication.source === Track.Source.ScreenShare) {
+        const label = document.querySelector("#live-screen-share-status");
+        if (label) label.textContent = `${participant.name || "A participant"} is sharing their screen.`;
+      }
     })
     .on(RoomEvent.TrackUnsubscribed, (track, publication, participant) => {
       for (const element of track.detach()) {
@@ -1415,6 +1558,11 @@ function bindLiveKitRoomEvents(room) {
     .on(RoomEvent.LocalTrackPublished, (publication, participant) => {
       if (publication.source === Track.Source.Camera && publication.track) {
         attachLiveKitTrack(publication.track, participant, true, publication.source);
+      } else if (publication.source === Track.Source.ScreenShare) {
+        const label = document.querySelector("#live-screen-share-status");
+        if (label) label.textContent = "You are sharing your screen. Select Stop sharing to end it.";
+        const shareButton = document.querySelector('[data-action="share-live-screen"]');
+        if (shareButton) shareButton.textContent = "Stop sharing";
       }
     })
     .on(RoomEvent.LocalTrackUnpublished, (publication) => {
@@ -1424,12 +1572,25 @@ function bindLiveKitRoomEvents(room) {
       } else if (publication.source === Track.Source.ScreenShare) {
         const shareButton = document.querySelector('[data-action="share-live-screen"]');
         if (shareButton) shareButton.textContent = "Share screen";
+        const label = document.querySelector("#live-screen-share-status");
+        if (label) label.textContent = "";
       }
     })
     .on(RoomEvent.Disconnected, () => {
       if (joinedLiveClassId && liveKitRoom === room) {
+        const status = document.querySelector("#live-room-status");
+        if (status) status.textContent = "RECONNECTING…";
         showDemoToast("Disconnected from the live media server.");
       }
+    })
+    .on(RoomEvent.Reconnected, () => {
+      const status = document.querySelector("#live-room-status");
+      if (status) status.textContent = "CONNECTED";
+      showDemoToast("Reconnected to the live classroom.");
+    })
+    .on(RoomEvent.Reconnecting, () => {
+      const status = document.querySelector("#live-room-status");
+      if (status) status.textContent = "RECONNECTING…";
     });
 }
 
@@ -1440,9 +1601,115 @@ function removeLivePeer(peerId) {
 }
 
 async function handleLiveRealtimeMessage(message) {
+  if (message.type === "live-class-recording-consent"
+      && Number(message.userId) === Number(currentApiUserId())) {
+    const accept = window.confirm(`${message.message || "The teacher requests permission to record this class."}\n\nDo you consent to recording? Your choice will be saved.`);
+    try {
+      await edupilotApi.request(`/api/live/classes/${encodeURIComponent(message.classId)}/recordings/${encodeURIComponent(message.recordingId)}/consent`, {
+        method: "POST",
+        body: JSON.stringify({ consent: accept }),
+      });
+      showDemoToast(accept ? "Recording consent saved." : "Recording declined. The recording will not start.");
+    } catch (error) {
+      console.error("Unable to save recording consent.", error);
+      showDemoToast(`Recording consent could not be saved: ${error.message}`);
+    }
+    return;
+  }
+  if (message.type === "live-class-recording-start"
+      && Number(message.userId) === Number(currentApiUserId())
+      && message.recordingId === liveRecordingRequestId) {
+    try {
+      await startLiveClassRecording(message.recordingId);
+    } catch (error) {
+      console.error("Unable to start classroom recording.", error);
+      showDemoToast(`Recording could not start: ${error.message}`);
+    }
+    return;
+  }
+  if (message.type === "live-class-recording-state" && message.classId === activeLiveClassId) {
+    const status = document.querySelector("#live-recording-status");
+    if (status) status.textContent = message.status === "recording"
+      ? "RECORDING · CONSENTED"
+      : message.status === "awaiting_consent"
+        ? "WAITING FOR CONSENT"
+        : message.status === "denied" ? "RECORDING DECLINED" : "";
+    if (message.status === "denied" && liveRecorder) stopLiveClassRecording();
+    if (message.status === "denied") liveRecordingRequestId = "";
+    return;
+  }
+  if (message.type === "live-class-recording-finished" && message.classId === activeLiveClassId) {
+    if (liveRecorder) stopLiveClassRecording();
+    await refreshLiveRecordings().catch((error) => console.error("Unable to refresh recordings.", error));
+    if (window.location.hash.slice(1) === "recordings") render();
+    return;
+  }
+  if (message.type === "live-class-waiting-room-updated") {
+    if (Number(message.userId) === Number(currentApiUserId())) {
+      void refreshLiveClasses().then(() => {
+        if (["class-details", "classroom"].includes(window.location.hash.slice(1))) render();
+      });
+    }
+    return;
+  }
+  if (["live-class-admitted", "live-class-denied", "live-class-removed"].includes(message.type)
+      && Number(message.userId) === Number(currentApiUserId())) {
+    if (message.type === "live-class-admitted") {
+      liveAdmissionResolver?.resolve("admitted");
+    } else {
+      liveAdmissionResolver?.reject(new Error(message.message || "The teacher did not admit you."));
+    }
+    if (message.type === "live-class-removed" && message.classId === joinedLiveClassId) {
+      showDemoToast(message.message || "The teacher removed you from class.");
+      await leaveLiveClassRoom();
+    }
+    return;
+  }
+  if (message.type === "live-class-waiting") {
+    if (message.classId === joinedLiveClassId) {
+      const status = document.querySelector("#live-room-status");
+      if (status) status.textContent = "WAITING FOR TEACHER";
+    }
+    return;
+  }
+  if (message.type === "live-class-waiting-room-updated" && message.classId === activeLiveClassId) {
+    void refreshLiveClasses().then(() => render());
+    return;
+  }
   if (message.type === "live-class-error") {
     if (!message.classId || message.classId === joinedLiveClassId) showDemoToast(message.message || "Live class connection failed.");
+    if (message.classId === joinedLiveClassId) liveAdmissionResolver?.reject(new Error(message.message || "Classroom connection failed."));
     if (message.classId === joinedLiveClassId && joinedLiveClassId && !liveJoinConfirmed) await leaveLiveClassRoom();
+    return;
+  }
+  if (message.type === "live-class-chat" && message.classId === activeLiveClassId) {
+    if (liveClassDetailCache && !liveClassDetailCache.messages.some((item) => item.id === message.entry.id)) {
+      liveClassDetailCache.messages.push(message.entry);
+      liveClassDetailCache.messages = liveClassDetailCache.messages.slice(-100);
+    }
+    renderLiveClassMessages();
+    return;
+  }
+  if (message.type === "live-class-hand" && message.classId === activeLiveClassId) {
+    if (message.raised) liveRaisedHands.set(Number(message.userId), message.name);
+    else liveRaisedHands.delete(Number(message.userId));
+    renderLiveRoomSignals();
+    return;
+  }
+  if (message.type === "live-class-reaction" && message.classId === activeLiveClassId) {
+    liveRoomReactions.push({ name: message.name, reaction: message.reaction, at: Date.now() });
+    liveRoomReactions = liveRoomReactions.slice(-6);
+    renderLiveRoomSignals();
+    return;
+  }
+  if (message.type === "live-class-room-control" && message.classId === activeLiveClassId) {
+    if (liveClassDetailCache?.class && ["lock", "unlock"].includes(message.action)) {
+      liveClassDetailCache.class.room_locked = message.action === "lock";
+    }
+    if (liveClassDetailCache?.class && ["whiteboard-lock", "whiteboard-unlock"].includes(message.action)) {
+      liveClassDetailCache.class.whiteboard_locked = message.action === "whiteboard-lock";
+    }
+    void refreshLiveClasses().then(() => render());
     return;
   }
   if (message.type === "live-class-operation") {
@@ -1453,11 +1720,171 @@ async function handleLiveRealtimeMessage(message) {
   if (message.type === "live-class-joined") {
     liveJoinConfirmed = true;
     document.querySelector("#live-room-status")?.replaceChildren(document.createTextNode("CONNECTED"));
+    liveAdmissionResolver?.resolve("joined");
   } else if (message.type === "live-class-status" && message.status === "ended") {
     showDemoToast("The teacher ended this live class.");
     await leaveLiveClassRoom();
     await refreshLiveClasses();
   }
+}
+
+function moveWhiteboardPage(direction) {
+  liveWhiteboardPage = Math.max(1, Math.min(100, liveWhiteboardPage + direction));
+  const label = document.querySelector("#live-whiteboard-page");
+  if (label) label.textContent = `Page ${liveWhiteboardPage}`;
+  drawSavedLiveStrokes("whiteboard");
+}
+
+async function stopLiveDevicePreview() {
+  liveDevicePreviewStream?.getTracks().forEach((track) => track.stop());
+  liveDevicePreviewStream = null;
+  const video = document.querySelector("#live-device-preview-video");
+  if (video) video.srcObject = null;
+}
+
+async function startLiveDevicePreview() {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error("This browser does not support camera and microphone previews.");
+  await stopLiveDevicePreview();
+  const cameraId = document.querySelector("#live-camera-device")?.value;
+  const microphoneId = document.querySelector("#live-microphone-device")?.value;
+  const status = document.querySelector("#live-device-preview-status");
+  if (status) status.textContent = "Requesting camera and microphone permission…";
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: cameraId ? { deviceId: { exact: cameraId } } : true,
+    audio: microphoneId ? { deviceId: { exact: microphoneId } } : true,
+  });
+  liveDevicePreviewStream = stream;
+  const video = document.querySelector("#live-device-preview-video");
+  if (video) video.srcObject = stream;
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const populate = (id, kind, label) => {
+    const select = document.querySelector(id);
+    if (!select) return;
+    const selected = select.value;
+    const options = devices.filter((device) => device.kind === kind);
+    select.innerHTML = `<option value="">Default ${label}</option>${options.map((device, index) => `<option value="${escapeHtml(device.deviceId)}">${escapeHtml(device.label || `${label} ${index + 1}`)}</option>`).join("")}`;
+    if (options.some((device) => device.deviceId === selected)) select.value = selected;
+  };
+  populateLiveDeviceChoices(devices, populate);
+  const started = performance.now();
+  await edupilotApi.request("/api/health");
+  const latency = Math.round(performance.now() - started);
+  if (status) status.textContent = `Camera and microphone are active. App round trip: ${latency} ms. Browser media permission was granted.`;
+}
+
+function liveKitMediaStreamTracks(kind) {
+  const tracks = [];
+  if (!liveKitRoom) return tracks;
+  const participants = [liveKitRoom.localParticipant, ...liveKitRoom.remoteParticipants.values()];
+  for (const participant of participants) {
+    for (const publication of participant.trackPublications.values()) {
+      if (kind === "audio" && publication.kind === window.LivekitClient.Track.Kind.Audio
+          && publication.track?.mediaStreamTrack) tracks.push(publication.track.mediaStreamTrack);
+    }
+  }
+  return tracks;
+}
+
+function populateLiveDeviceChoices(devices, populate = null) {
+  const fill = populate || ((id, kind, label) => {
+    const select = document.querySelector(id);
+    if (!select) return;
+    const selected = select.value;
+    const options = devices.filter((device) => device.kind === kind);
+    select.innerHTML = `<option value="">Default ${label}</option>${options.map((device, index) => `<option value="${escapeHtml(device.deviceId)}">${escapeHtml(device.label || `${label} ${index + 1}`)}</option>`).join("")}`;
+    if (options.some((device) => device.deviceId === selected)) select.value = selected;
+  });
+  fill("#live-camera-device", "videoinput", "camera");
+  fill("#live-microphone-device", "audioinput", "microphone");
+  fill("#live-speaker-device", "audiooutput", "speaker");
+}
+
+async function startLiveClassRecording(recordingId) {
+  if (!liveKitRoom || !joinedLiveClassId || !window.MediaRecorder) {
+    throw new Error("Join the live class in a browser with MediaRecorder before recording.");
+  }
+  if (liveRecorder) throw new Error("A recording is already in progress.");
+  const canvas = document.createElement("canvas");
+  canvas.width = 1280;
+  canvas.height = 720;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Unable to create the private recording canvas.");
+  const videoStream = canvas.captureStream(15);
+  liveRecordingAudioContext = new AudioContext();
+  const destination = liveRecordingAudioContext.createMediaStreamDestination();
+  for (const track of liveKitMediaStreamTracks("audio")) {
+    const source = liveRecordingAudioContext.createMediaStreamSource(new MediaStream([track]));
+    source.connect(destination);
+  }
+  const stream = new MediaStream([
+    ...videoStream.getVideoTracks(),
+    ...destination.stream.getAudioTracks(),
+  ]);
+  const draw = () => {
+    context.fillStyle = "#101827";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    const videos = [...document.querySelectorAll("#live-video-grid video")].filter((video) => video.readyState >= 2);
+    const columns = Math.max(1, Math.ceil(Math.sqrt(videos.length)));
+    const rows = Math.max(1, Math.ceil(videos.length / columns));
+    videos.forEach((video, index) => {
+      const width = canvas.width / columns;
+      const height = canvas.height / rows;
+      const x = (index % columns) * width;
+      const y = Math.floor(index / columns) * height;
+      try { context.drawImage(video, x, y, width, height); } catch (error) {
+        console.error("Unable to draw a participant into the recording.", error);
+      }
+    });
+  };
+  liveRecordingCanvasTimer = window.setInterval(draw, 1000 / 15);
+  draw();
+  const mimeType = ["video/webm;codecs=vp8,opus", "video/webm;codecs=vp8", "video/webm"]
+    .find((type) => MediaRecorder.isTypeSupported(type));
+  if (!mimeType) {
+    window.clearInterval(liveRecordingCanvasTimer);
+    videoStream.getTracks().forEach((track) => track.stop());
+    await liveRecordingAudioContext.close();
+    liveRecordingAudioContext = null;
+    throw new Error("This browser does not support a compatible WebM recording format.");
+  }
+  const recorder = new MediaRecorder(stream, { mimeType });
+  liveRecordingChunks = [];
+  liveRecorder = recorder;
+  recorder.addEventListener("dataavailable", (event) => {
+    if (event.data.size) liveRecordingChunks.push(event.data);
+  });
+  recorder.addEventListener("stop", async () => {
+    window.clearInterval(liveRecordingCanvasTimer);
+    liveRecordingCanvasTimer = null;
+    const recording = new Blob(liveRecordingChunks, { type: "video/webm" });
+    liveRecordingChunks = [];
+    liveRecorder = null;
+    stream.getTracks().forEach((track) => track.stop());
+    await liveRecordingAudioContext?.close();
+    liveRecordingAudioContext = null;
+    try {
+      await edupilotApi.request(`/api/live/classes/${encodeURIComponent(activeLiveClassId)}/recordings/${encodeURIComponent(recordingId)}/upload`, {
+        method: "POST",
+        headers: { "Content-Type": "video/webm" },
+        body: recording,
+      });
+      await refreshLiveRecordings();
+      showDemoToast("Class recording saved privately. It will be deleted after 30 days.");
+    } catch (error) {
+      console.error("Unable to save classroom recording.", error);
+      showDemoToast(`Recording could not be saved: ${error.message}`);
+    } finally {
+      if (["classroom", "recordings"].includes(window.location.hash.slice(1))) render();
+    }
+  }, { once: true });
+  recorder.start(1000);
+  showDemoToast("Recording consent is complete. Recording indicator is active.");
+}
+
+function stopLiveClassRecording() {
+  if (liveRecorder?.state === "recording") liveRecorder.stop();
+  window.clearInterval(liveRecordingCanvasTimer);
+  liveRecordingCanvasTimer = null;
 }
 
 function waitForLiveSocket(timeoutMs = 8000) {
@@ -1496,17 +1923,51 @@ async function joinLiveClassRoom(classId) {
   if (room.class.status !== "live") throw new Error("The teacher has not started this class yet.");
   setActiveLiveClass(classId);
   await loadLiveClassResources(classId);
-  const liveKitAccess = await edupilotApi.request(`/api/live/classes/${encodeURIComponent(classId)}/token`);
   const socket = await waitForLiveSocket();
+  joinedLiveClassId = classId;
+  liveJoinConfirmed = false;
+  const statusElement = document.querySelector("#live-room-status");
+  if (statusElement) statusElement.textContent = "REQUESTING ADMISSION";
+  await new Promise((resolve, reject) => {
+    liveAdmissionResolver = { resolve, reject };
+    liveAdmissionTimeout = window.setTimeout(() => {
+      liveAdmissionResolver = null;
+      reject(new Error("Timed out waiting for the teacher to admit you."));
+    }, 120000);
+    socket.send(JSON.stringify({ type: "live-class-join", classId }));
+  }).then(async (result) => {
+    if (result === "admitted") {
+      socket.send(JSON.stringify({ type: "live-class-join", classId }));
+      await new Promise((resolve, reject) => {
+        liveAdmissionResolver = { resolve, reject };
+        liveAdmissionTimeout = window.setTimeout(() => {
+          liveAdmissionResolver = null;
+          reject(new Error("The classroom did not confirm admission."));
+        }, 15000);
+      });
+    }
+  }).finally(() => {
+    window.clearTimeout(liveAdmissionTimeout);
+    liveAdmissionResolver = null;
+  }).catch((error) => {
+    if (realtimeSocket?.readyState === WebSocket.OPEN) {
+      realtimeSocket.send(JSON.stringify({ type: "live-class-leave", classId }));
+    }
+    joinedLiveClassId = "";
+    liveJoinConfirmed = false;
+    throw error;
+  });
+  const liveKitAccess = await edupilotApi.request(`/api/live/classes/${encodeURIComponent(classId)}/token`);
   const liveRoom = new window.LivekitClient.Room({ adaptiveStream: true, dynacast: true });
   liveKitRoom = liveRoom;
   bindLiveKitRoomEvents(liveRoom);
   try {
     await liveRoom.connect(liveKitAccess.url, liveKitAccess.token);
+    populateLiveDeviceChoices(await navigator.mediaDevices.enumerateDevices());
     try {
       await Promise.all([
-        liveRoom.localParticipant.setMicrophoneEnabled(true),
-        liveRoom.localParticipant.setCameraEnabled(true),
+          liveRoom.localParticipant.setMicrophoneEnabled(true, { deviceId: document.querySelector("#live-microphone-device")?.value || undefined }),
+          liveRoom.localParticipant.setCameraEnabled(true, { deviceId: document.querySelector("#live-camera-device")?.value || undefined }),
       ]);
     } catch (error) {
       console.error("Camera/microphone permission was not granted.", error);
@@ -1520,14 +1981,16 @@ async function joinLiveClassRoom(classId) {
         throw new Error("Camera or microphone permission was not granted.");
       }
     }
+    const speakerId = document.querySelector("#live-speaker-device")?.value;
+    if (speakerId && typeof liveRoom.switchActiveDevice === "function") {
+      await liveRoom.switchActiveDevice("audiooutput", speakerId);
+    }
   } catch (error) {
     await liveRoom.disconnect();
     liveKitRoom = null;
     throw error;
   }
   try {
-    joinedLiveClassId = classId;
-    liveJoinConfirmed = false;
     liveClassParticipants.clear();
     renderLiveParticipantList();
     socket.send(JSON.stringify({ type: "live-class-join", classId }));
@@ -1553,7 +2016,11 @@ async function joinLiveClassRoom(classId) {
 async function leaveLiveClassRoom() {
   const classId = joinedLiveClassId;
   if (!classId) return;
+  if (liveRecorder?.state === "recording") stopLiveClassRecording();
   window.clearInterval(liveHeartbeatTimer);
+  window.clearTimeout(liveAdmissionTimeout);
+  liveAdmissionResolver?.reject(new Error("You left the class."));
+  liveAdmissionResolver = null;
   if (realtimeSocket?.readyState === WebSocket.OPEN) {
     realtimeSocket.send(JSON.stringify({ type: "live-class-leave", classId }));
   }
@@ -1581,11 +2048,18 @@ function clearLiveCanvas(kind) {
     showDemoToast("Join this live class before clearing its shared whiteboard.");
     return;
   }
-  if (kind === "whiteboard" && !window.confirm("Clear the shared whiteboard for everyone in this class?")) return;
-  liveClassResources[kind] = { strokes: [] };
+  if (kind === "whiteboard" && !window.confirm(`Clear page ${liveWhiteboardPage} for everyone in this class?`)) return;
+  if (kind === "whiteboard") {
+    const strokes = Array.isArray(liveClassResources[kind]?.strokes)
+      ? liveClassResources[kind].strokes.filter((stroke) => Number(stroke.page || 1) !== liveWhiteboardPage)
+      : [];
+    liveClassResources[kind] = { strokes };
+  } else {
+    liveClassResources[kind] = { strokes: [] };
+  }
   drawSavedLiveStrokes(kind);
   if (kind === "whiteboard" && joinedLiveClassId && realtimeSocket?.readyState === WebSocket.OPEN) {
-    realtimeSocket.send(JSON.stringify({ type: "live-class-operation", classId: joinedLiveClassId, kind, payload: { action: "clear" } }));
+    realtimeSocket.send(JSON.stringify({ type: "live-class-operation", classId: joinedLiveClassId, kind, payload: { action: "clear-page", page: liveWhiteboardPage } }));
     return;
   }
   void saveLiveClassResource(kind, "private", liveClassResources[kind])
@@ -1719,6 +2193,64 @@ function readAdvancedFeatureState() {
 
 function writeAdvancedFeatureState(state) {
   writePersistentSessionState("edupilotAdvancedFeatures", JSON.stringify(state));
+}
+
+async function persistAdvancedFeatureRecord(route, summary, payload) {
+  if (!currentApiUser()) return;
+  try {
+    await edupilotApi.request("/api/operations/records", {
+      method: "POST",
+      body: JSON.stringify({ route, summary, payload }),
+    });
+  } catch (error) {
+    console.error(`Unable to persist ${route} operation.`, error);
+    showDemoToast(`Live save failed: ${error.message}`);
+  }
+}
+
+async function hydrateAdvancedFeatureRecords(route) {
+  if (!currentApiUser()) return false;
+  if (!["competition-center", "experiential-studio", "learning-systems"].includes(route)) return false;
+  try {
+    const data = await edupilotApi.request(`/api/operations/records?route=${encodeURIComponent(route)}`);
+    const state = readAdvancedFeatureState();
+    let changed = false;
+
+    for (const record of data.records || []) {
+      const payload = record.payload;
+      if (!payload || typeof payload !== "object") continue;
+      if (route === "competition-center" && payload.kind === "competition-entry"
+        && !state.competitions.some((item) => item.id === payload.id)) {
+        state.competitions.unshift(payload);
+        changed = true;
+      }
+      if (route === "experiential-studio" && payload.kind === "experiential-project"
+        && !state.projects.some((item) => item.id === payload.id)) {
+        state.projects.unshift(payload);
+        changed = true;
+      }
+      if (route === "experiential-studio" && payload.kind === "experiential-project-feedback") {
+        const project = state.projects.find((item) => item.id === payload.projectId);
+        if (project && (project.feedback !== payload.feedback || project.reviewer !== payload.reviewer || project.status !== payload.status)) {
+          project.feedback = payload.feedback;
+          project.reviewer = payload.reviewer;
+          project.status = payload.status;
+          changed = true;
+        }
+      }
+      if (route === "learning-systems" && payload.kind === "digital-twin-scenario"
+        && !state.digitalTwinRuns.some((item) => item.id === payload.id)) {
+        state.digitalTwinRuns.unshift(payload);
+        changed = true;
+      }
+    }
+    if (changed) writeAdvancedFeatureState(state);
+    return changed;
+  } catch (error) {
+    console.error(`Unable to load ${route} live records.`, error);
+    showDemoToast(`Live records unavailable: ${error.message}`);
+    return false;
+  }
 }
 
 function readLearningDemoState() {
@@ -2209,7 +2741,7 @@ function renderPlatformArchitecturePage() {
     ["Backup format", "PostgreSQL custom dump encrypted using AES-256-GCM"],
     ["Deployment", "No Docker or Compose configuration is included in this repository"],
   ];
-  return `<div class="sample-banner">${icon("shield")}<span>This architecture preview describes application components, not a provisioned deployment. Configure production TLS, secrets, access controls, monitoring, database services, and backups separately.</span></div><section class="panel">${cardHeader("Application components", '<span class="subtle-label">DEPLOYMENT INDEPENDENT</span>')}<div class="spec-record-list">${domains.map(([title, detail, status]) => renderHomeOperationsRecord(title, detail, status)).join("")}</div></section><section class="panel">${cardHeader("Operational requirements")}<div class="spec-record-list">${stack.map(([title, detail]) => renderHomeOperationsRecord(title, detail, "Must be provisioned")).join("")}</div></section><div class="adaptive-profile-grid"><section class="panel">${cardHeader("Operational controls and limits")}<div class="spec-record-list">${renderHomeOperationsRecord("User file submissions", "New file submissions are disabled; previously stored files remain available through existing access checks.", "Disabled")}${renderHomeOperationsRecord("Database backups", "Both configured PostgreSQL databases are encrypted, retained for 30 days, and verified before CLI restore.", "Local operator only")}${renderHomeOperationsRecord("Authorization", "Application APIs enforce roles and account/tenant filters; PostgreSQL row-level security and independent tenant-isolation certification are not configured.", "Application enforced")}</div></section><section class="panel">${cardHeader("Deployment responsibilities")}<div class="spec-record-list">${renderHomeOperationsRecord("Public hosting and TLS", "Configure a public domain, certificate issuance, edge proxy, and secret manager separately.", "Not provisioned")}${renderHomeOperationsRecord("Monitoring and alerting", "External telemetry, incident response, and managed-service SLAs are not included.", "Not provisioned")}</div></section></div>`;
+  return `<div class="sample-banner">${icon("shield")}<span>This architecture preview describes application components, not a provisioned deployment. Configure production TLS, secrets, access controls, monitoring, database services, and backups separately.</span></div><section class="panel">${cardHeader("Application components", '<span class="subtle-label">DEPLOYMENT INDEPENDENT</span>')}<div class="spec-record-list">${domains.map(([title, detail, status]) => renderHomeOperationsRecord(title, detail, status)).join("")}</div></section><section class="panel">${cardHeader("Operational requirements")}<div class="spec-record-list">${stack.map(([title, detail]) => renderHomeOperationsRecord(title, detail, "Must be provisioned")).join("")}</div></section><div class="adaptive-profile-grid"><section class="panel">${cardHeader("Operational controls and limits")}<div class="spec-record-list">${renderHomeOperationsRecord("User file submissions", "New file submissions are disabled; previously stored files remain available through existing access checks.", "Disabled")}${renderHomeOperationsRecord("Database backups", "Both configured PostgreSQL databases are encrypted, retained for 30 days, and verified before CLI restore.", "Local operator only")}${renderHomeOperationsRecord("Authorization", "Application APIs enforce roles and account/tenant filters; PostgreSQL row-level security and independent tenant-isolation certification are not configured.", "Application enforced")}</div></section><section class="panel">${cardHeader("Deployment responsibilities")}<div class="spec-record-list">${renderHomeOperationsRecord("Public hosting and TLS", "Configure a public domain, certificate issuance, edge proxy, and secret manager separately.", "Not provisioned")}${renderHomeOperationsRecord("Monitoring and alerting", "External telemetry, incident response, and managed-service SLAs are not included.", "Not provisioned")}</div></section></div><section class="panel">${cardHeader("Architecture export")}<p class="report-copy">Download the documented local components and deployment responsibilities as JSON for review.</p><button class="secondary-button" type="button" data-action="export-platform-architecture">Download architecture snapshot</button></section>`;
 }
 
 function renderDevelopmentRoadmapPage() {
@@ -2227,7 +2759,7 @@ function renderDevelopmentRoadmapPage() {
     ["11", "Interoperability and learning passport", "Draft only", "No certified exchange schema or partner integration"],
     ["12", "Multi-tenant SaaS administration", "Local app boundary only", "No commercial onboarding, managed hosting, or independent tenant certification"],
   ];
-  return `<div class="sample-banner">${icon("shield")}<span>Delivery status reflects what is implemented in this local repository. It is not a funded or scheduled commercial roadmap. Predictions and automated decisions require validation and adult oversight.</span></div><section class="panel">${cardHeader("Product phases and actual status", '<span class="subtle-label">12 PHASES · LOCAL LIMITATIONS SHOWN</span>')}<div class="spec-record-list">${phases.map(([phase, title, status, detail]) => renderHomeOperationsRecord(`Phase ${phase} · ${title}`, detail, status)).join("")}</div></section><section class="panel">${cardHeader("Foundation services")}<div class="adaptive-profile-grid"><div>${renderHomeOperationsRecord("Learning Intelligence Engine", "No validated mastery or prerequisite inference is deployed.", "Planned")}</div><div>${renderHomeOperationsRecord("Adaptive Decision Engine", "Recommendations require adult review; autonomous learner decisions are not deployed.", "Limited local preview")}</div><div>${renderHomeOperationsRecord("Achievement and Motivation Engine", "Account-backed rewards exist, but have no cash value and do not certify achievement.", "Limited local feature")}</div></div></section>`;
+  return `<div class="sample-banner">${icon("shield")}<span>Delivery status reflects what is implemented in this local repository. It is not a funded or scheduled commercial roadmap. Predictions and automated decisions require validation and adult oversight.</span></div><section class="panel">${cardHeader("Product phases and actual status", '<span class="subtle-label">12 PHASES · LOCAL LIMITATIONS SHOWN</span>')}<div class="spec-record-list">${phases.map(([phase, title, status, detail]) => renderHomeOperationsRecord(`Phase ${phase} · ${title}`, detail, status)).join("")}</div></section><section class="panel">${cardHeader("Foundation services")}<div class="adaptive-profile-grid"><div>${renderHomeOperationsRecord("Learning Intelligence Engine", "No validated mastery or prerequisite inference is deployed.", "Planned")}</div><div>${renderHomeOperationsRecord("Adaptive Decision Engine", "Recommendations require adult review; autonomous learner decisions are not deployed.", "Limited local preview")}</div><div>${renderHomeOperationsRecord("Achievement and Motivation Engine", "Account-backed rewards exist, but have no cash value and do not certify achievement.", "Limited local feature")}</div></div></section><section class="panel">${cardHeader("Roadmap export")}<p class="report-copy">Export the implemented, partial, and planned 12-phase status snapshot.</p><button class="secondary-button" type="button" data-action="export-development-roadmap">Download roadmap snapshot</button></section>`;
 }
 
 function renderAIAssistantLabPage() {
@@ -2594,6 +3126,11 @@ function renderDemoFamilyLearningInsights() {
 
 function renderFamilyLearningInsights(data = {}) {
   const learners = data.learners || [];
+  const formatActivityDate = (value) => {
+    if (!value) return "No learning activity recorded";
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? "Time not recorded" : date.toLocaleString();
+  };
   const totals = learners.reduce((sum, learner) => ({
     overdueGoals: sum.overdueGoals + learner.overdueGoals,
     activeGoals: sum.activeGoals + learner.activeGoals,
@@ -2610,6 +3147,8 @@ function renderFamilyLearningInsights(data = {}) {
       <article class="spec-stat-card"><strong>${learner.pendingAssessments}</strong><small>Assessment attempts awaiting review</small></article>
     </div>
     <div class="spec-record-list">
+      ${renderHomeOperationsRecord("Course learning", `${learner.completedLessons}/${learner.availableLessons} published lessons completed across ${learner.enrolledCourses} active course(s)`, "Recorded activity")}
+      ${renderHomeOperationsRecord("Last learning activity", formatActivityDate(learner.lastLearningActivity), "Course record")}
       ${renderHomeOperationsRecord("Academic plans", `${learner.academicPlans} submitted or reviewed plan record(s)`, "Saved family records")}
       ${renderHomeOperationsRecord("Learning resources", `${learner.learningResources} submitted or reviewed resource record(s)`, "Saved family records")}
       ${renderHomeOperationsRecord("Assessment attempts", `${learner.reviewedAssessments} teacher-reviewed · ${learner.pendingAssessments} awaiting review`, "Course records")}
@@ -2679,11 +3218,15 @@ function renderLearningSystemsHub() {
   const advanced = readAdvancedFeatureState();
   const evidence = learning.learningEvidence;
   const average = evidence.length ? Math.round(evidence.reduce((sum, item) => sum + Number(item.score || 0), 0) / evidence.length) : 0;
-  const twinRuns = advanced.digitalTwinRuns.map((item) => renderHomeOperationsRecord(
-    `${item.weeks}-week schedule scenario`,
-    `${item.minutes} minutes/week · arithmetic-only illustration: ${item.baseline}% baseline shown alongside ${item.scenario}% scenario value`,
-    "Projection scenario · not forecast",
-  )).join("");
+  const twinRuns = advanced.digitalTwinRuns.map((item) => {
+    const totalMinutes = Number(item.minutes) * Number(item.weeks);
+    const scoreChange = Number(item.scenario) - Number(item.baseline);
+    return renderHomeOperationsRecord(
+      `${item.weeks}-week schedule scenario`,
+      `${item.minutes} minutes/week · ${totalMinutes.toLocaleString()} planned minutes · ${item.baseline}% baseline → ${item.scenario}% entered scenario (${scoreChange >= 0 ? "+" : ""}${scoreChange} points)`,
+      "Arithmetic comparison · not forecast",
+    );
+  }).join("");
   const passportItems = [
     ...evidence.map((item) => `${item.subject} · ${item.topic} · ${item.score}% sample · NOT VERIFIED`),
     ...advanced.projects.map((item) => `${item.title} · project draft · NOT VERIFIED`),
@@ -2765,7 +3308,13 @@ async function renderParentDashboardPage(route) {
       const status = learner.account_approval_status || "approved";
       const statusLabel = status === "approved" ? "Active" : status.replaceAll("_", " ");
       const learnerInsight = learnerInsights.find((item) => String(item.learnerId) === String(learner.learner_id));
-      return `<article class="spec-record"><span class="spec-record-mark">${icon("users")}</span><span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${escapeHtml(learner.relationship)} · ${learnerInsight?.assignedSchoolwork ?? 0} assigned item(s) · ${learnerInsight?.pendingAssessments ?? 0} assessment review(s) pending</small></span><span class="status-chip ${status === "approved" ? "status-complete" : "status-progress"}">${escapeHtml(statusLabel)}</span></article>`;
+      const lessonTracking = learnerInsight
+        ? `${learnerInsight.completedLessons}/${learnerInsight.availableLessons} lessons complete · ${learnerInsight.enrolledCourses} courses`
+        : "Learning activity unavailable";
+      const lastActivity = learnerInsight?.lastLearningActivity
+        ? ` · Last activity ${formatDate(learnerInsight.lastLearningActivity)}`
+        : "";
+      return `<article class="spec-record"><span class="spec-record-mark">${icon("users")}</span><span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${escapeHtml(learner.relationship)} · ${lessonTracking} · ${learnerInsight?.pendingAssessments ?? 0} assessment review(s) pending${lastActivity}</small></span><span class="status-chip ${status === "approved" ? "status-complete" : "status-progress"}">${escapeHtml(statusLabel)}</span></article>`;
     }).join("");
     const sessionRows = sessions.map((item) => `<article class="spec-record"><span class="spec-record-mark">${icon("calendar")}</span><span class="spec-record-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.detail)}</small></span><span class="status-chip ${item.status === "Live now" ? "status-complete" : "status-progress"}">${escapeHtml(item.status)}</span></article>`).join("");
     const routineRows = routines.slice(0, 5).map((item) => `<article class="spec-record"><span class="spec-record-mark">${icon("clock")}</span><span class="spec-record-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.learnerName || "Family routine")} · ${escapeHtml((item.weekdays ?? []).join(", ") || "Days not set")} · ${escapeHtml(item.timeOfDay || "Time not set")}</small></span><span class="status-chip status-progress">Active routine</span></article>`).join("");
@@ -2882,6 +3431,25 @@ function renderLiveStudentOptions(students, inputName, selectedIds = []) {
   }).join("");
 }
 
+function renderLiveClassMessages() {
+  const list = document.querySelector("#live-class-chat-messages");
+  if (!list) return;
+  const messages = liveClassDetailCache?.messages || [];
+  list.innerHTML = messages.map((entry) => `<article class="live-chat-message"><strong>${escapeHtml(entry.user_name || "Participant")}</strong><p>${escapeHtml(entry.message)}</p><small>${escapeHtml(new Date(entry.created_at).toLocaleTimeString())}</small></article>`).join("")
+    || '<p class="empty-state">No class messages yet.</p>';
+  list.scrollTop = list.scrollHeight;
+}
+
+function renderLiveRoomSignals() {
+  const signals = document.querySelector("#live-room-signals");
+  if (!signals) return;
+  const hands = [...liveRaisedHands.entries()].map(([id, name]) =>
+    `<span class="status-chip status-progress" data-hand-user="${id}">${escapeHtml(name)} raised hand</span>`).join("");
+  const reactions = liveRoomReactions.map((entry) =>
+    `<span class="live-reaction" title="${escapeHtml(entry.name)}">${escapeHtml(entry.reaction)} ${escapeHtml(entry.name)}</span>`).join("");
+  signals.innerHTML = `${hands}${reactions}`;
+}
+
 function renderEducatorBatchForm(batch = null) {
   const members = Array.isArray(batch?.students) ? batch.students.map((student) => Number(student.id)) : [];
   return `<form class="mock-form educator-batch-form" data-form="educator-batch-save" data-batch-id="${escapeHtml(batch?.id || "")}"><label class="mock-field"><span>Batch name</span><input name="name" maxlength="80" value="${escapeHtml(batch?.name || "")}" placeholder="For example: Class 5 · Morning" required></label><label class="mock-field"><span>Search connected learners</span><input type="search" data-live-student-search placeholder="Search by learner name"></label><div class="live-student-picker">${renderLiveStudentOptions(liveEducatorRosterCache, "learnerIds", members)}</div><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="secondary-button" type="submit">${batch ? "Save batch changes" : "Create batch"}</button></div></form>`;
@@ -2889,7 +3457,7 @@ function renderEducatorBatchForm(batch = null) {
 
 function renderEducatorConnectionPanel() {
   const requests = liveConnectionRequestsCache.length
-    ? liveConnectionRequestsCache.map((request) => `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(request.learner_name)}</strong><small>Request from ${escapeHtml(request.requested_by_name)} · ${escapeHtml(request.requested_by_role)}</small></span><div class="spec-record-actions"><button class="secondary-button" type="button" data-action="review-educator-connection" data-connection-id="${escapeHtml(request.id)}" data-connection-status="accepted">Accept</button><button class="secondary-button" type="button" data-action="review-educator-connection" data-connection-id="${escapeHtml(request.id)}" data-connection-status="declined">Decline</button></div></article>`).join("")
+    ? liveConnectionRequestsCache.map((request) => `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(request.learner_name)}</strong><small>Request from ${escapeHtml(request.requested_by_name)} · ${escapeHtml(request.requested_by_role)}${request.request_message ? ` · ${escapeHtml(request.request_message)}` : ""}</small></span><div class="spec-record-actions"><button class="secondary-button" type="button" data-action="review-educator-connection" data-connection-id="${escapeHtml(request.id)}" data-connection-status="accepted">Accept</button><button class="secondary-button" type="button" data-action="review-educator-connection" data-connection-id="${escapeHtml(request.id)}" data-connection-status="declined">Decline</button></div></article>`).join("")
     : '<p class="empty-state">No pending learner connection requests.</p>';
   const batches = liveBatchesCache.length
     ? liveBatchesCache.map((batch) => {
@@ -2897,25 +3465,86 @@ function renderEducatorConnectionPanel() {
       return `<details class="educator-batch-card"><summary>${escapeHtml(batch.name)} · ${students.length} learners</summary>${renderEducatorBatchForm(batch)}</details>`;
     }).join("")
     : '<p class="empty-state">No batches created yet.</p>';
-  return `<section class="panel">${cardHeader("Learner connection requests")}<div class="spec-record-list">${requests}</div></section><section class="panel">${cardHeader("Manage learner batches")}<p class="live-workflow-description">Create or update batches with up to 100 learners. Only students whose connection you accepted can be added.</p>${renderEducatorBatchForm()}<div class="spec-record-list">${batches}</div></section>`;
+  const connectedLearners = liveUserConnectionsCache.filter((connection) => connection.status === "accepted").map((connection) => {
+    const academic = connection.learner_profile?.academicProfile || {};
+    const subjects = Array.isArray(academic.subjects) ? academic.subjects.join(", ") : String(academic.subjects || "Not provided");
+    const guardians = Array.isArray(connection.learner_profile?.guardians) ? connection.learner_profile.guardians : [];
+    return `<article class="educator-batch-card"><h3>${escapeHtml(connection.learner_name)}</h3>
+      <p><strong>Parent/guardian:</strong> ${guardians.map((guardian) => `${escapeHtml(guardian.name)} · ${escapeHtml(guardian.relationship)}`).join(", ") || "No linked guardian"}</p>
+      <p><strong>Board / curriculum:</strong> ${escapeHtml(academic.board || "Not selected")} · ${escapeHtml(academic.curriculum || "Not selected")} · Grade ${escapeHtml(academic.grade || "—")}</p>
+      <p><strong>Subjects:</strong> ${escapeHtml(subjects)}</p>
+      ${renderEducatorConnectionThread(connection, true)}
+      ${renderEducatorDemoRequests(connection, true)}
+    </article>`;
+  }).join("") || '<p class="empty-state">Accept a learner connection to view their shared academic profile and communicate with the family.</p>';
+  return `<section class="panel">${cardHeader("Learner connection requests")}<p class="field-hint">Only the learner name and the connection note are shown before acceptance. Accepted connections share the learner's academic profile (not DOB or contact details) and linked guardian names.</p><div class="spec-record-list">${requests}</div></section><section class="panel">${cardHeader("Connected learner and family workspace")}<div class="spec-record-list">${connectedLearners}</div></section><section class="panel">${cardHeader("Manage learner batches")}<p class="live-workflow-description">Create or update batches with up to 100 learners. Only students whose connection you accepted can be added.</p>${renderEducatorBatchForm()}<div class="spec-record-list">${batches}</div></section>`;
+}
+
+function renderEducatorConnectionThread(connection, educator) {
+  const messages = Array.isArray(connection.messages) ? connection.messages : [];
+  const rows = messages.map((message) => `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(message.senderName || "Connection member")}</strong><small>${escapeHtml(message.message)} · ${escapeHtml(new Date(message.createdAt).toLocaleString())}</small></span></article>`).join("");
+  return `<details class="family-record-edit"><summary>Connection messages · ${messages.length}</summary><div class="spec-record-list">${rows || '<p class="empty-state">No messages yet.</p>'}</div><form class="mock-form" data-form="educator-connection-message" data-connection-id="${escapeHtml(connection.id)}"><label class="mock-field"><span>Message to ${educator ? "the learner and linked family" : "the educator"}</span><textarea name="message" maxlength="4000" rows="2" required></textarea></label><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Send message</button></div></form></details>`;
+}
+
+function renderEducatorDemoRequests(connection, educator) {
+  const requests = Array.isArray(connection.demo_classes) ? connection.demo_classes : [];
+  if (!requests.length && !educator) return "";
+  const rows = requests.map((request) => {
+    const preferredAt = new Date(request.preferredAt);
+    if (educator && request.status === "pending") {
+      return `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(request.subject)} · introductory class</strong><small>Preferred ${escapeHtml(Number.isNaN(preferredAt.getTime()) ? request.preferredAt : preferredAt.toLocaleString())}${request.note ? ` · ${escapeHtml(request.note)}` : ""}</small></span>
+        <form class="mock-form" data-form="educator-demo-class-response" data-request-id="${escapeHtml(request.id)}"><div class="mock-fields">
+          <label class="mock-field"><span>Schedule time (required to accept)</span><input name="scheduledAt" type="datetime-local" value="${escapeHtml(new Date(Date.now() + 86400000).toISOString().slice(0, 16))}"></label>
+          <label class="mock-field"><span>Duration</span><select name="durationMinutes"><option>15</option><option selected>30</option><option>45</option><option>60</option></select></label>
+          <label class="mock-field"><span>Reply note (optional)</span><input name="teacherNote" maxlength="1000"></label>
+        </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit" name="decision" value="accepted">Accept and schedule free class</button><button class="secondary-button" type="submit" name="decision" value="declined">Decline</button></div></form></article>`;
+    }
+    return `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(request.subject)} · introductory class</strong><small>${escapeHtml(request.status)}${request.scheduledAt ? ` · ${escapeHtml(new Date(request.scheduledAt).toLocaleString())} · ${escapeHtml(request.durationMinutes)} min` : ` · requested ${escapeHtml(Number.isNaN(preferredAt.getTime()) ? request.preferredAt : preferredAt.toLocaleString())}`}${request.teacherNote ? ` · ${escapeHtml(request.teacherNote)}` : ""}</small></span>${request.liveClassId ? '<a class="secondary-button" href="#live-classes">View scheduled class</a>' : ""}</article>`;
+  }).join("");
+  return `<details class="family-record-edit"><summary>Introductory class requests · ${requests.length}</summary><div class="spec-record-list">${rows || '<p class="empty-state">No introductory class requests.</p>'}</div></details>`;
 }
 
 function renderFamilyEducatorConnectionPanel(role) {
-  const teacherOptions = liveEducatorsCache.map((educator) => {
-    const roleLabel = educator.role === "teacher" || educator.secondary_role === "teacher" ? "Teacher" : "Tutor";
-    return `<option value="${Number(educator.id)}">${escapeHtml(educator.name)} · ${roleLabel}</option>`;
-  }).join("");
-  const learnerOptions = role === "parent"
-    ? liveFamilyLearnersCache.map((learner) => `<option value="${Number(learner.id)}">${escapeHtml(learner.name)}</option>`).join("")
-    : `<option value="${Number(currentApiUser()?.id)}">${escapeHtml(currentApiUser()?.name || "My account")}</option>`;
   const connectionRows = liveUserConnectionsCache.length
-    ? liveUserConnectionsCache.map((connection) => `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(connection.learner_name)} · ${escapeHtml(connection.teacher_name)}</strong><small>Connection request ${escapeHtml(connection.status)}</small></span><span class="status-chip ${connection.status === "accepted" ? "status-complete" : connection.status === "pending" ? "status-progress" : "status-locked"}">${escapeHtml(connection.status)}</span></article>`).join("")
+    ? liveUserConnectionsCache.map((connection) => `<article class="educator-batch-card"><strong>${escapeHtml(connection.learner_name)} · ${escapeHtml(connection.teacher_name)}</strong><p>Connection ${escapeHtml(connection.status)}${connection.request_message ? ` · ${escapeHtml(connection.request_message)}` : ""}</p><span class="status-chip ${connection.status === "accepted" ? "status-complete" : connection.status === "pending" ? "status-progress" : "status-locked"}">${escapeHtml(connection.status)}</span>${connection.status === "accepted" ? `${connection.educator_profile ? `<div class="learner-private-profile"><p><strong>Educator profile:</strong> ${escapeHtml(connection.educator_profile.profile?.professionalTitle || connection.educator_profile.role)} · ${escapeHtml(connection.educator_profile.profile?.subject || "Subject not listed")}</p><p>${escapeHtml(connection.educator_profile.profile?.bio || "")}</p></div>` : ""}${renderEducatorConnectionThread(connection, false)}${renderEducatorDemoRequests(connection, false)}` : ""}</article>`).join("")
     : '<p class="empty-state">No educator connections requested yet.</p>';
-  const canRequest = teacherOptions && learnerOptions;
-  const form = canRequest
-    ? `<form class="mock-form" data-form="educator-connection-request">${role === "parent" ? `<label class="mock-field"><span>Learner</span><select name="learnerId" required>${learnerOptions}</select></label>` : `<input type="hidden" name="learnerId" value="${Number(currentApiUser()?.id)}">`}<label class="mock-field"><span>Teacher or tutor</span><select name="teacherId" required><option value="">Choose educator</option>${teacherOptions}</select></label><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="secondary-button" type="submit">Request connection</button></div></form>`
-    : '<p class="empty-state">No approved educators are available in your workspace yet.</p>';
-  return `<section class="panel">${cardHeader("Connect with a teacher or tutor")}<p class="live-workflow-description">Send a request for the student or a linked parent. The educator must accept before the learner appears in their roster or batches.</p>${form}<div class="spec-record-list">${connectionRows}</div></section>`;
+  const educators = liveEducatorsCache.map((educator) => {
+    const roleLabel = educator.role === "teacher" || educator.secondary_role === "teacher" ? "Teacher" : "Tutor";
+    const profile = educator.profile || {};
+    const courses = Array.isArray(educator.courses) ? educator.courses : [];
+    const links = liveUserConnectionsCache.filter((item) => Number(item.teacher_id) === Number(educator.id));
+    const courseRows = courses.map((course) => `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(course.title)}</strong><small>${escapeHtml(course.subject)} · Grade ${escapeHtml(course.grade)} · ${escapeHtml(course.curriculum)}${course.description ? ` · ${escapeHtml(course.description)}` : ""}</small></span></article>`).join("");
+    const demoSubjects = [...new Set(courses.map((course) => course.subject).filter(Boolean))];
+    const learners = role === "parent"
+      ? liveFamilyLearnersCache
+      : [{ id: currentApiUser()?.id, name: currentApiUser()?.name || "My account" }];
+    const learnerWorkspaces = learners.map((learner) => {
+      const connection = links.find((item) => Number(item.learner_id) === Number(learner.id));
+      if (connection?.status === "accepted") {
+        const demoForm = `<form class="mock-form" data-form="educator-demo-class-request" data-connection-id="${escapeHtml(connection.id)}"><div class="mock-fields"><label class="mock-field"><span>Subject</span><input name="subject" maxlength="80" list="educator-subjects-${Number(educator.id)}-${Number(learner.id)}" value="${escapeHtml(demoSubjects[0] || "")}" required></label><datalist id="educator-subjects-${Number(educator.id)}-${Number(learner.id)}">${demoSubjects.map((subject) => `<option value="${escapeHtml(subject)}"></option>`).join("")}</datalist><label class="mock-field"><span>Preferred date and time</span><input name="preferredAt" type="datetime-local" required></label><label class="mock-field"><span>Note (optional)</span><textarea name="note" maxlength="1000" rows="2"></textarea></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Request a no-charge introductory class</button></div></form>`;
+        return `<section class="learner-connection-workspace"><h4>${escapeHtml(learner.name)} · Connected</h4>${renderEducatorConnectionThread(connection, false)}${demoForm}${renderEducatorDemoRequests(connection, false)}</section>`;
+      }
+      if (connection?.status === "pending") {
+        return `<section class="learner-connection-workspace"><h4>${escapeHtml(learner.name)}</h4><span class="status-chip status-progress">Connection pending</span></section>`;
+      }
+      return `<section class="learner-connection-workspace"><h4>${escapeHtml(learner.name)}</h4><form class="mock-form" data-form="educator-connection-request"><input type="hidden" name="teacherId" value="${Number(educator.id)}"><input type="hidden" name="learnerId" value="${Number(learner.id)}"><label class="mock-field"><span>Introductory message (optional)</span><textarea name="message" maxlength="1000" rows="2" placeholder="Tell the educator what support you are looking for."></textarea></label><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Request connection</button></div></form></section>`;
+    }).join("") || '<p class="empty-state">Add an approved learner account before requesting a connection.</p>';
+    return `<article class="educator-batch-card"><h3>${escapeHtml(educator.name)} · ${roleLabel}</h3>
+      <p><strong>${escapeHtml(profile.professionalTitle || roleLabel)}</strong>${profile.city ? ` · ${escapeHtml(profile.city)}` : ""}${profile.timezone ? ` · ${escapeHtml(profile.timezone)}` : ""}</p>
+      <p>${escapeHtml(profile.bio || "Approved educator profile. Contact them to discuss learning support.")}</p>
+      <p><strong>Subjects:</strong> ${escapeHtml(profile.subject || [...new Set(courses.map((course) => course.subject))].join(", ") || "Not listed")} · <strong>Qualification:</strong> ${escapeHtml(profile.qualification || "Not listed")}${profile.experienceYears != null ? ` · ${escapeHtml(profile.experienceYears)} years experience` : ""}</p>
+      <details class="family-record-edit"><summary>View published courses · ${courses.length}</summary><div class="spec-record-list">${courseRows || '<p class="empty-state">No published courses are currently listed for this educator.</p>'}</div></details>
+      ${learnerWorkspaces}
+    </article>`;
+  }).join("") || '<p class="empty-state">No approved educators are available in this workspace yet.</p>';
+  return `<section class="panel">${cardHeader("Find a teacher or tutor")}<p class="live-workflow-description">Review verified educator profiles and published course summaries, then request a connection. Child academic details and direct communication become available only after the educator accepts. Do not send sensitive personal information in messages.</p><div class="spec-record-list">${educators}</div></section><section class="panel">${cardHeader("Your family educator connections")}<div class="spec-record-list">${connectionRows}</div></section>`;
+}
+
+function renderLiveClassCard(item) {
+  const start = new Date(item.scheduled_at);
+  const tone = item.status === "live" ? "status-complete"
+    : ["cancelled", "ended"].includes(item.status) ? "status-locked" : "status-progress";
+  return `<article class="live-class-card"><div><span class="status-chip ${tone}">${escapeHtml(item.status.toUpperCase())}</span><h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.subject)} · ${escapeHtml(item.teacher_name || "Your class teacher")}${item.batch_name ? ` · ${escapeHtml(item.batch_name)}` : ""}</p><small>${escapeHtml(Number.isNaN(start.getTime()) ? item.scheduled_at : start.toLocaleString())} · ${Number(item.duration_minutes)} minutes${Number(item.recurrence_count) > 1 ? ` · ${Number(item.recurrence_index)}/${Number(item.recurrence_count)} recurring` : ""}</small>${item.description ? `<p>${escapeHtml(item.description)}</p>` : ""}</div><button class="secondary-button" type="button" data-action="select-live-class" data-class-id="${escapeHtml(item.id)}">Open class ${icon("arrow")}</button></article>`;
 }
 
 function renderLiveLearningPage(route) {
@@ -2926,28 +3555,89 @@ function renderLiveLearningPage(route) {
   const selectedClass = liveClassesCache.find((item) => item.id === activeLiveClassId);
   const teacher = ["teacher", "tutor"].includes(role);
   const classRows = liveClassesCache.length
-    ? liveClassesCache.map((item) => {
-      const start = new Date(item.scheduled_at);
-      return `<article class="live-class-card"><div><span class="status-chip ${item.status === "live" ? "status-complete" : "status-progress"}">${escapeHtml(item.status.toUpperCase())}</span><h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.subject)} · ${escapeHtml(item.teacher_name || "Your class teacher")}${item.batch_name ? ` · ${escapeHtml(item.batch_name)}` : ""}</p><small>${escapeHtml(Number.isNaN(start.getTime()) ? item.scheduled_at : start.toLocaleString())} · ${Number(item.duration_minutes)} minutes</small></div><button class="secondary-button" type="button" data-action="select-live-class" data-class-id="${escapeHtml(item.id)}">Open class ${icon("arrow")}</button></article>`;
-    }).join("")
+    ? liveClassesCache.map(renderLiveClassCard).join("")
     : '<p class="empty-state">No live classes have been scheduled for this account yet.</p>';
+  const now = Date.now();
+  const upcomingClasses = liveClassesCache.filter((item) => item.status === "scheduled" && new Date(item.scheduled_at).getTime() >= now);
+  const inProgressClasses = liveClassesCache.filter((item) => item.status === "live");
+  const pastClasses = liveClassesCache.filter((item) => item.status === "ended" || item.status === "cancelled"
+    || (item.status === "scheduled" && new Date(item.scheduled_at).getTime() < now));
+  const classGroups = `<section class="panel">${cardHeader("Upcoming classes")}<div class="live-class-list">${upcomingClasses.length ? upcomingClasses.map(renderLiveClassCard).join("") : '<p class="empty-state">No upcoming classes.</p>'}</div></section><section class="panel">${cardHeader("Live now")}<div class="live-class-list">${inProgressClasses.length ? inProgressClasses.map(renderLiveClassCard).join("") : '<p class="empty-state">No classes are live right now.</p>'}</div></section><section class="panel">${cardHeader("Past and cancelled")}<div class="live-class-list">${pastClasses.length ? pastClasses.map(renderLiveClassCard).join("") : '<p class="empty-state">No past classes.</p>'}</div></section>`;
   const batchOptions = liveBatchesCache.map((batch) => `<option value="${escapeHtml(batch.id)}">${escapeHtml(batch.name)} · ${Array.isArray(batch.students) ? batch.students.length : 0} learners</option>`).join("");
-  const createClassForm = teacher ? `<section class="panel">${cardHeader("Schedule a live class")}<form class="mock-form" data-form="live-class-create"><div class="mock-fields"><label class="mock-field"><span>Class title</span><input name="title" maxlength="120" required></label><label class="mock-field"><span>Subject</span><input name="subject" maxlength="80" required></label><label class="mock-field"><span>Start date and time</span><input name="scheduledAt" type="datetime-local" required></label><label class="mock-field"><span>Duration (minutes)</span><input name="durationMinutes" type="number" min="15" max="180" value="45" required></label><label class="mock-field"><span>Batch</span><select name="batchId" data-live-batch-select><option value="">Choose individual learners</option>${batchOptions}</select></label><label class="mock-field"><span>Search connected learners</span><input type="search" data-live-student-search placeholder="Search by learner name"></label></div><p class="live-workflow-description">Select up to 99 learners; the teacher is the 100th room participant.</p><div class="live-student-picker">${renderLiveStudentOptions(liveEducatorRosterCache, "studentIds")}</div><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="button button-primary" type="submit">Schedule class</button></div></form></section>` : "";
+  const createClassForm = teacher ? `<section class="panel">${cardHeader("Schedule a live class")}<form class="mock-form" data-form="live-class-create"><div class="mock-fields"><label class="mock-field"><span>Class title</span><input name="title" maxlength="120" required></label><label class="mock-field"><span>Subject</span><input name="subject" maxlength="80" required></label><label class="mock-field"><span>Start date and time</span><input name="scheduledAt" type="datetime-local" required></label><label class="mock-field"><span>Duration (minutes)</span><input name="durationMinutes" type="number" min="15" max="180" value="45" required></label><label class="mock-field"><span>Repeat</span><select name="recurrenceFrequency"><option value="none">Does not repeat</option><option value="weekly">Weekly</option><option value="biweekly">Every two weeks</option></select></label><label class="mock-field"><span>Number of sessions (max 12)</span><input name="recurrenceCount" type="number" min="1" max="12" value="1"></label><label class="mock-field"><span>Batch</span><select name="batchId" data-live-batch-select><option value="">Choose individual learners</option>${batchOptions}</select></label><label class="mock-field"><span>Search connected learners</span><input type="search" data-live-student-search placeholder="Search by learner name"></label></div><label class="mock-field"><span>Description</span><textarea name="description" rows="2" maxlength="3000"></textarea></label><label class="mock-field"><span>Agenda / preparation notes</span><textarea name="agenda" rows="3" maxlength="5000"></textarea></label><fieldset class="live-material-links"><legend>Pre-class materials (HTTPS links only)</legend><div class="mock-fields"><label class="mock-field"><span>Material title</span><input name="attachmentTitle" maxlength="120" placeholder="Optional"></label><label class="mock-field"><span>Material URL</span><input name="attachmentUrl" type="url" pattern="https://.*" maxlength="2000" placeholder="https://..."></label></div></fieldset><p class="live-workflow-description">Select up to 99 learners; the teacher is the 100th room participant. Recurring sessions are created separately so each can be managed independently.</p><div class="live-student-picker">${renderLiveStudentOptions(liveEducatorRosterCache, "studentIds")}</div><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="button button-primary" type="submit">Schedule class</button></div></form></section>` : "";
+  const classRecord = liveClassDetailCache?.class?.id === activeLiveClassId ? liveClassDetailCache : null;
+  const invitedLearnerIds = (classRecord?.participants || [])
+    .filter((participant) => Number(participant.id) !== Number(account.id))
+    .map((participant) => Number(participant.id));
+  const attachmentsMarkup = Array.isArray(classRecord?.class?.attachments)
+    ? classRecord.class.attachments.map((item) => `<li><a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title)}</a></li>`).join("")
+    : "";
+  const participantRows = (classRecord?.participants || []).map((participant) => {
+    const waiting = participant.room_status === "waiting";
+    const status = participant.room_status === "teacher" ? "Teacher"
+      : waiting ? "Waiting for admission"
+        : participant.room_status === "admitted" ? participant.online ? "In class" : "Admitted"
+          : participant.room_status || (participant.left_at ? "Left" : "Invited");
+    const controls = teacher && selectedClass?.is_teacher && participant.room_status !== "teacher"
+      ? waiting
+        ? `<button class="secondary-button" type="button" data-action="admit-live-participant" data-user-id="${Number(participant.id)}" data-decision="admitted">Admit</button><button class="secondary-button" type="button" data-action="admit-live-participant" data-user-id="${Number(participant.id)}" data-decision="denied">Decline</button>`
+        : participant.online
+          ? `<button class="secondary-button" type="button" data-action="control-live-participant" data-user-id="${Number(participant.id)}" data-control="mute">Mute</button><button class="secondary-button" type="button" data-action="control-live-participant" data-user-id="${Number(participant.id)}" data-control="remove">Remove</button>`
+          : ""
+      : "";
+    return `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(participant.name)}</strong><small>${escapeHtml(status)}${participant.joined_at ? ` · Joined ${escapeHtml(new Date(participant.joined_at).toLocaleString())}` : ""}${participant.left_at ? ` · Left ${escapeHtml(new Date(participant.left_at).toLocaleString())}` : ""}${participant.seconds_attended ? ` · ${Math.floor(Number(participant.seconds_attended) / 60)} min attended` : ""}</small></span><div class="spec-record-actions">${controls}</div></article>`;
+  }).join("");
+  const roomControls = teacher && selectedClass?.is_teacher && selectedClass.status === "live"
+    ? `<div class="spec-record-actions"><button class="secondary-button" type="button" data-action="control-live-room" data-control="${classRecord?.class?.room_locked ? "unlock" : "lock"}">${classRecord?.class?.room_locked ? "Unlock room" : "Lock room"}</button><button class="secondary-button" type="button" data-action="control-live-room" data-control="${classRecord?.class?.whiteboard_locked ? "whiteboard-unlock" : "whiteboard-lock"}">${classRecord?.class?.whiteboard_locked ? "Unlock whiteboard" : "Lock whiteboard"}</button></div>`
+    : "";
+  const followupRows = (classRecord?.followups || []).map((item) => `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.description || "Follow-up resource")}${item.due_at ? ` · Due ${escapeHtml(new Date(item.due_at).toLocaleString())}` : ""}${item.resource_url ? ` · <a href="${escapeHtml(item.resource_url)}" target="_blank" rel="noopener noreferrer">Open resource</a>` : ""}</small></span>${teacher && selectedClass?.is_teacher ? `<button class="secondary-button" type="button" data-action="delete-live-followup" data-followup-id="${escapeHtml(item.id)}">Delete</button>` : ""}</article>`).join("");
+  const followupsPanel = teacher && selectedClass?.is_teacher
+    ? `<section class="panel"><h3>Post-class follow-up</h3><form class="mock-form" data-form="live-class-followup" data-class-id="${escapeHtml(selectedClass.id)}"><div class="mock-fields"><label class="mock-field"><span>Title</span><input name="title" maxlength="120" required></label><label class="mock-field"><span>Due date (optional)</span><input name="dueAt" type="datetime-local"></label><label class="mock-field"><span>HTTPS material link (optional)</span><input name="resourceUrl" type="url" pattern="https://.*" maxlength="2000"></label></div><label class="mock-field"><span>Description / assignment</span><textarea name="description" rows="2" maxlength="2000"></textarea></label><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="secondary-button" type="submit">Share follow-up with class</button></div></form><div class="spec-record-list">${followupRows || '<p class="empty-state">No follow-ups have been shared.</p>'}</div></section>`
+    : followupRows ? `<section class="panel"><h3>Class follow-up</h3><div class="spec-record-list">${followupRows}</div></section>` : "";
+  const participantsPanel = selectedClass
+    ? `<section class="panel">${cardHeader("Class roster and attendance")}${roomControls}<div class="spec-record-list">${participantRows || '<p class="empty-state">No learners are invited.</p>'}</div></section>`
+    : "";
+  const management = teacher && selectedClass?.is_teacher && selectedClass.status === "scheduled"
+    ? `<section class="panel"><details class="family-record-edit"><summary>Edit schedule, learners, agenda and materials</summary><form class="mock-form" data-form="live-class-edit" data-class-id="${escapeHtml(selectedClass.id)}"><div class="mock-fields"><label class="mock-field"><span>Title</span><input name="title" maxlength="120" value="${escapeHtml(selectedClass.title)}" required></label><label class="mock-field"><span>Subject</span><input name="subject" maxlength="80" value="${escapeHtml(selectedClass.subject)}" required></label><label class="mock-field"><span>Date and time</span><input name="scheduledAt" type="datetime-local" value="${escapeHtml(new Date(selectedClass.scheduled_at).toISOString().slice(0, 16))}" required></label><label class="mock-field"><span>Duration</span><input name="durationMinutes" type="number" min="15" max="180" value="${Number(selectedClass.duration_minutes)}" required></label></div><label class="mock-field"><span>Description</span><textarea name="description" maxlength="3000">${escapeHtml(selectedClass.description || "")}</textarea></label><label class="mock-field"><span>Agenda</span><textarea name="agenda" maxlength="5000">${escapeHtml(selectedClass.agenda || "")}</textarea></label><fieldset><legend>Pre-class materials</legend><label class="mock-field"><span>Material title</span><input name="attachmentTitle" maxlength="120" value="${escapeHtml(classRecord?.class?.attachments?.[0]?.title || "")}"></label><label class="mock-field"><span>HTTPS URL</span><input name="attachmentUrl" type="url" pattern="https://.*" maxlength="2000" value="${escapeHtml(classRecord?.class?.attachments?.[0]?.url || "")}"></label></fieldset><label class="mock-field"><span>Connected learners</span><input type="search" data-live-student-search placeholder="Search learner"></label><div class="live-student-picker">${renderLiveStudentOptions(liveEducatorRosterCache, "studentIds", invitedLearnerIds)}</div><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="secondary-button" type="submit">Save changes and notify family</button><button class="secondary-button" type="button" data-action="cancel-live-class" data-class-id="${escapeHtml(selectedClass.id)}">Cancel class</button></div></form></details></section>`
+    : "";
   const connectionWorkflow = teacher
     ? renderEducatorConnectionPanel()
     : ["student", "parent"].includes(role) ? renderFamilyEducatorConnectionPanel(role) : "";
   const classError = liveClassLoadError ? `<p class="form-feedback" role="alert">Live class schedule unavailable: ${escapeHtml(liveClassLoadError)}</p>` : "";
-  const calendar = `<div class="sample-banner">${icon("video")}<span>${role === "parent" ? "View linked learners' class schedules, attendance, shared materials, and available recordings. Parents cannot join live rooms or view private learner resources." : "Existing lecture recordings remain available; creating new recordings is disabled. Rooms can host up to 100 participants when self-hosted LiveKit is configured."}</span></div>${classError}${connectionWorkflow}${createClassForm}<section class="panel">${cardHeader(role === "parent" ? "Linked learner classes" : "Your live classes")}<div class="live-class-list">${classRows}</div></section>`;
+  const calendar = `<div class="sample-banner">${icon("video")}<span>${role === "parent" ? "View linked learners' class schedules, attendance, shared materials, and consent requests. Parents cannot join live rooms or view private learner resources." : "Classrooms include admission controls, chat, whiteboard, follow-ups, and consent-gated local recording. LiveKit and TLS/media ports must be configured by the operator."}</span></div>${classError}${connectionWorkflow}${createClassForm}${classGroups}`;
   const details = !selectedClass
     ? `<section class="panel">${cardHeader("Choose a class")}<div class="live-class-list">${classRows}</div></section>`
-    : `<section class="panel live-workflow-panel">${cardHeader(escapeHtml(selectedClass.title), `<span class="subtle-label">${escapeHtml(selectedClass.status.toUpperCase())}</span>`)}<p class="live-workflow-description">${escapeHtml(selectedClass.subject)} · ${escapeHtml(selectedClass.teacher_name || "Your class teacher")} · ${new Date(selectedClass.scheduled_at).toLocaleString()}</p><div class="spec-record-actions">${teacher && selectedClass.is_teacher && selectedClass.status === "scheduled" ? `<button class="button button-primary" type="button" data-action="start-live-class" data-class-id="${escapeHtml(selectedClass.id)}">Start class</button>` : ""}${selectedClass.status === "live" && role !== "parent" ? `<button class="button button-primary" type="button" data-action="join-live-class" data-class-id="${escapeHtml(selectedClass.id)}">Join live classroom</button>` : selectedClass.status === "scheduled" ? '<span class="status-chip status-progress">Waiting for the teacher to start</span>' : selectedClass.status === "ended" ? '<span class="status-chip status-locked">This class has ended</span>' : ""}<a class="secondary-button" href="#recordings">View attendance &amp; recordings</a>${role === "parent" ? '<a class="secondary-button" href="#classroom">View shared materials</a>' : ""}</div></section>`;
+    : `<section class="panel live-workflow-panel">${cardHeader(escapeHtml(selectedClass.title), `<span class="subtle-label">${escapeHtml(selectedClass.status.toUpperCase())}</span>`)}<p class="live-workflow-description">${escapeHtml(selectedClass.subject)} · ${escapeHtml(selectedClass.teacher_name || "Your class teacher")} · ${new Date(selectedClass.scheduled_at).toLocaleString()} · ${Number(selectedClass.duration_minutes)} minutes</p>${selectedClass.description ? `<p>${escapeHtml(selectedClass.description)}</p>` : ""}${selectedClass.agenda ? `<details><summary>Class agenda and preparation</summary><p>${escapeHtml(selectedClass.agenda)}</p></details>` : ""}${attachmentsMarkup ? `<h4>Class materials</h4><ul>${attachmentsMarkup}</ul>` : ""}<div class="spec-record-actions">${teacher && selectedClass.is_teacher && selectedClass.status === "scheduled" ? `<button class="button button-primary" type="button" data-action="preview-live-devices" data-class-id="${escapeHtml(selectedClass.id)}">Device &amp; connection check</button><button class="button button-primary" type="button" data-action="start-live-class" data-class-id="${escapeHtml(selectedClass.id)}">Start class</button><button class="secondary-button" type="button" data-action="cancel-live-class" data-class-id="${escapeHtml(selectedClass.id)}">Cancel class</button>` : ""}${selectedClass.status === "live" && role !== "parent" ? `<button class="button button-primary" type="button" data-action="join-live-class" data-class-id="${escapeHtml(selectedClass.id)}">Join live classroom</button>` : selectedClass.status === "scheduled" ? '<span class="status-chip status-progress">Waiting for the teacher to start</span>' : selectedClass.status === "ended" ? '<span class="status-chip status-locked">This class has ended</span>' : selectedClass.status === "cancelled" ? '<span class="status-chip status-locked">This class was cancelled</span>' : ""}<a class="secondary-button" href="#recordings">View attendance &amp; recordings</a>${role === "parent" ? '<a class="secondary-button" href="#classroom">View shared materials</a>' : ""}</div></section>${management}${participantsPanel}${followupsPanel}${teacher && selectedClass.is_teacher && selectedClass.status === "scheduled" ? `<section class="panel" id="live-device-preview">${cardHeader("Device and connection check")}<div class="mock-fields"><label class="mock-field"><span>Camera</span><select id="live-camera-device"><option value="">Default camera</option></select></select></label><label class="mock-field"><span>Microphone</span><select id="live-microphone-device"><option value="">Default microphone</option></select></label><label class="mock-field"><span>Speaker</span><select id="live-speaker-device"><option value="">Default speaker</option></select></label></div><video id="live-device-preview-video" autoplay muted playsinline></video><p id="live-device-preview-status" role="status">Camera, microphone, and network checks require your browser's explicit permission.</p><button class="secondary-button" type="button" data-action="stop-live-device-preview">Stop preview</button></section>` : ""}`;
   let classroom = role === "parent"
     ? !selectedClass
       ? `<section class="panel"><h2>Select a class first</h2><a class="button button-primary" href="#live-classes">Open linked learner classes</a></section>`
       : `<section class="panel classroom-live-panel" id="parent-class-materials" data-class-id="${escapeHtml(selectedClass.id)}">${cardHeader(`${escapeHtml(selectedClass.title)} · shared materials`, '<span class="subtle-label">READ ONLY</span>')}<p class="live-workflow-description">These materials are shared with the class. Your parent account cannot join the meeting or view learner-private notes and sketches.</p><section class="live-tool-panel"><h3>Shared class document</h3><textarea data-live-resource="document" rows="10" readonly aria-label="Read-only shared class document">${escapeHtml(String(liveClassResources.document?.text || ""))}</textarea><div id="live-document-preview" class="live-document-preview" aria-label="Formatted shared document preview"></div></section><section class="live-tool-panel"><h3>Shared digital whiteboard</h3><canvas class="live-drawing-canvas" data-live-canvas="whiteboard" width="1000" height="500" aria-label="Read-only shared classroom whiteboard"></canvas></section><div class="spec-record-actions"><a class="secondary-button" href="#class-details">Class details</a><a class="text-link" href="#recordings">Learner attendance</a></div></section>`
     : !selectedClass
     ? `<section class="panel"><h2>Select a class first</h2><a class="button button-primary" href="#live-classes">Open your classes</a></section>`
-    : `<section class="panel classroom-live-panel" id="live-classroom" data-class-id="${escapeHtml(selectedClass.id)}">${cardHeader(escapeHtml(selectedClass.title), `<span id="live-room-status" class="subtle-label">${joinedLiveClassId === selectedClass.id ? "CONNECTED" : escapeHtml(selectedClass.status.toUpperCase())}</span>`)}<div class="live-video-grid" id="live-video-grid"><video id="live-local-video" autoplay playsinline muted></video><div class="live-local-label">You</div></div><div class="classroom-controls live-media-controls"><button class="secondary-button" type="button" data-action="join-live-class" data-class-id="${escapeHtml(selectedClass.id)}" ${joinedLiveClassId === selectedClass.id ? "hidden" : ""}>Join and enable camera/mic</button><button class="secondary-button" type="button" data-action="toggle-live-camera" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Turn camera off</button><button class="secondary-button" type="button" data-action="toggle-live-microphone" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Mute microphone</button><button class="secondary-button" type="button" data-action="share-live-screen" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Share screen</button>${teacher && selectedClass.is_teacher && selectedClass.status === "live" ? `<button class="secondary-button" type="button" data-action="end-live-class" data-class-id="${escapeHtml(selectedClass.id)}">End class</button>` : ""}<button class="button button-primary" type="button" data-action="leave-live-class" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Leave class</button></div><div id="live-participants" class="live-participants" aria-live="polite"></div><nav class="live-tool-tabs" aria-label="Classroom tools"><button type="button" data-live-tool="notes">Notepad</button><button type="button" data-live-tool="document">Wordpad</button><button type="button" data-live-tool="paint">Paint</button><button type="button" data-live-tool="whiteboard">Digital whiteboard</button></nav><section class="live-tool-panel" data-live-panel="notes"><h3>Private class notes</h3><textarea data-live-resource="notes" data-live-scope="private" rows="8" maxlength="30000" placeholder="Only you can see these notes."></textarea><p class="inline-notice" data-live-save-status="notes">Autosaves privately to your account.</p></section><section class="live-tool-panel" data-live-panel="document" hidden><h3>Shared class document</h3><div class="live-document-toolbar"><button type="button" data-live-format="bold"><strong>B</strong></button><button type="button" data-live-format="italic"><em>I</em></button><button type="button" data-live-format="heading">Heading</button><button type="button" data-live-format="bullet">Bullet</button></div><textarea data-live-resource="document" data-live-scope="shared" rows="10" maxlength="30000" placeholder="Write a shared handout or class notes. Use the toolbar to format."></textarea><div id="live-document-preview" class="live-document-preview" aria-label="Formatted document preview"></div><p class="inline-notice" data-live-save-status="document">Shared with everyone in this class.</p></section><section class="live-tool-panel" data-live-panel="paint" hidden><h3>Paint · private sketch</h3><div class="live-canvas-controls"><label>Color <input type="color" data-live-color="paint" value="#1f5f9f"></label><button type="button" data-action="clear-live-canvas" data-canvas="paint">Clear</button></div><canvas class="live-drawing-canvas" data-live-canvas="paint" width="1000" height="500" aria-label="Private paint canvas"></canvas><p class="inline-notice" data-live-save-status="paint">Your sketch is private and autosaved.</p></section><section class="live-tool-panel" data-live-panel="whiteboard" hidden><h3>Shared digital whiteboard</h3><div class="live-canvas-controls"><label>Color <input type="color" data-live-color="whiteboard" value="#1f5f9f"></label><button type="button" data-action="clear-live-canvas" data-canvas="whiteboard">Clear shared board</button></div><canvas class="live-drawing-canvas" data-live-canvas="whiteboard" width="1000" height="500" aria-label="Shared classroom whiteboard"></canvas><p class="inline-notice" data-live-save-status="whiteboard">Drawings are shared live and saved with this class.</p></section><div class="spec-record-actions"><a class="secondary-button" href="#class-details">Class details</a><a class="text-link" href="#recordings">Attendance</a></div></section>`;
+    : `<section class="panel classroom-live-panel" id="live-classroom" data-class-id="${escapeHtml(selectedClass.id)}">${cardHeader(escapeHtml(selectedClass.title), `<span id="live-room-status" class="subtle-label">${joinedLiveClassId === selectedClass.id ? "CONNECTED" : escapeHtml(selectedClass.status.toUpperCase())}</span>`)}<div class="live-video-grid" id="live-video-grid"><video id="live-local-video" autoplay playsinline muted></video><div class="live-local-label">You</div></div><div class="classroom-controls live-media-controls"><button class="secondary-button" type="button" data-action="join-live-class" data-class-id="${escapeHtml(selectedClass.id)}" ${joinedLiveClassId === selectedClass.id ? "hidden" : ""}>Join and enable camera/mic</button><button class="secondary-button" type="button" data-action="toggle-live-camera" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Turn camera off</button><button class="secondary-button" type="button" data-action="toggle-live-microphone" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Mute microphone</button><button class="secondary-button" type="button" data-action="share-live-screen" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Share screen</button>${teacher && selectedClass.is_teacher && selectedClass.status === "live" ? `<button class="secondary-button" type="button" data-action="start-live-recording" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Request recording consent</button><button class="secondary-button" type="button" data-action="stop-live-recording" ${liveRecorder ? "" : "disabled"}>Stop recording</button><button class="secondary-button" type="button" data-action="control-live-room" data-control="${classRecord?.class?.room_locked ? "unlock" : "lock"}">${classRecord?.class?.room_locked ? "Unlock room" : "Lock room"}</button><button class="secondary-button" type="button" data-action="end-live-class" data-class-id="${escapeHtml(selectedClass.id)}">End class</button>` : ""}<button class="button button-primary" type="button" data-action="leave-live-class" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Leave class</button></div><div id="live-participants" class="live-participants" aria-live="polite"></div><nav class="live-tool-tabs" aria-label="Classroom tools"><button type="button" data-live-tool="notes">Notepad</button><button type="button" data-live-tool="document">Wordpad</button><button type="button" data-live-tool="paint">Paint</button><button type="button" data-live-tool="whiteboard">Digital whiteboard</button></nav><section class="live-tool-panel" data-live-panel="notes"><h3>Private class notes</h3><textarea data-live-resource="notes" data-live-scope="private" rows="8" maxlength="30000" placeholder="Only you can see these notes."></textarea><p class="inline-notice" data-live-save-status="notes">Autosaves privately to your account.</p></section><section class="live-tool-panel" data-live-panel="document" hidden><h3>Shared class document</h3><div class="live-document-toolbar"><button type="button" data-live-format="bold"><strong>B</strong></button><button type="button" data-live-format="italic"><em>I</em></button><button type="button" data-live-format="heading">Heading</button><button type="button" data-live-format="bullet">Bullet</button></div><textarea data-live-resource="document" data-live-scope="shared" rows="10" maxlength="30000" placeholder="Write a shared handout or class notes. Use the toolbar to format."></textarea><div id="live-document-preview" class="live-document-preview" aria-label="Formatted document preview"></div><p class="inline-notice" data-live-save-status="document">Shared with everyone in this class.</p></section><section class="live-tool-panel" data-live-panel="paint" hidden><h3>Paint · private sketch</h3><div class="live-canvas-controls"><label>Color <input type="color" data-live-color="paint" value="#1f5f9f"></label><button type="button" data-action="clear-live-canvas" data-canvas="paint">Clear</button></div><canvas class="live-drawing-canvas" data-live-canvas="paint" width="1000" height="500" aria-label="Private paint canvas"></canvas><p class="inline-notice" data-live-save-status="paint">Your sketch is private and autosaved.</p></section><section class="live-tool-panel" data-live-panel="whiteboard" hidden><h3>Shared digital whiteboard</h3><div class="live-canvas-controls"><label>Color <input type="color" data-live-color="whiteboard" value="#1f5f9f"></label><label>Tool <select data-live-whiteboard-tool><option value="pen">Pen</option><option value="rectangle">Rectangle</option><option value="eraser">Eraser</option></select></label><label>Width <input type="range" min="2" max="30" value="4" data-live-whiteboard-width></label><button type="button" data-action="whiteboard-page" data-direction="-1">Previous page</button><strong id="live-whiteboard-page">Page 1</strong><button type="button" data-action="whiteboard-page" data-direction="1">Next page</button><button type="button" data-action="clear-live-canvas" data-canvas="whiteboard">Clear page</button></div><canvas class="live-drawing-canvas" data-live-canvas="whiteboard" width="1000" height="500" aria-label="Shared classroom whiteboard"></canvas><p class="inline-notice" data-live-save-status="whiteboard">Drawings are shared live and saved with this class.</p></section><section class="live-tool-panel" data-live-panel="chat"><h3>Class chat</h3><div id="live-class-chat-messages" class="live-chat-messages" aria-live="polite"></div><form class="mock-form" data-form="live-class-chat" data-class-id="${escapeHtml(selectedClass.id)}"><label class="mock-field"><span>Message</span><input name="message" maxlength="1000" autocomplete="off" required></label><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="secondary-button" type="submit">Send</button></div></form></section><div class="spec-record-actions"><button type="button" class="secondary-button" data-action="toggle-live-hand">${liveRaisedHands.has(Number(account.id)) ? "Lower hand" : "Raise hand"}</button>${["👍", "👏", "❤️", "😂", "🎉"].map((reaction) => `<button type="button" class="secondary-button" data-action="send-live-reaction" data-reaction="${reaction}">${reaction}</button>`).join("")}<button type="button" class="secondary-button" data-live-tool="chat">Open chat</button></div><div id="live-room-signals" class="spec-record-actions" aria-live="polite"></div><div class="spec-record-actions"><a class="secondary-button" href="#class-details">Class details</a><a class="text-link" href="#recordings">Attendance</a></div></section>`;
+  const liveRoomExtras = classRecord && !teacher
+    ? `<section class="panel"><h3>Waiting room</h3><div class="spec-record-list">${participantRows}</div></section>`
+    : "";
+  if (role !== "parent" && selectedClass) {
+    classroom = classroom.replace(
+      '<div class="classroom-controls live-media-controls">',
+      `<div class="live-device-selection"><label>Camera <select id="live-camera-device"><option value="">Default camera</option></select></label><label>Microphone <select id="live-microphone-device"><option value="">Default microphone</option></select></label><label>Speaker <select id="live-speaker-device"><option value="">Default speaker</option></select></label></div><div class="classroom-controls live-media-controls">`,
+    );
+    classroom = classroom.replace(
+      '<div id="live-participants" class="live-participants" aria-live="polite"></div>',
+      '<div id="live-participants" class="live-participants" aria-live="polite"></div><p id="live-screen-share-status" class="live-screen-share-status" aria-live="polite"></p><p id="live-recording-status" class="live-recording-status" aria-live="assertive"></p>',
+    );
+    classroom = classroom.replace(
+      '<a class="text-link" href="#recordings">Attendance</a></div></section>',
+      `<a class="text-link" href="#recordings">Attendance</a></div></section>${liveRoomExtras}`,
+    );
+    if (classroom.includes('data-live-panel="whiteboard"')) {
+      classroom = classroom.replace(
+        '<section class="live-tool-panel" data-live-panel="whiteboard">',
+        `<section class="live-tool-panel" data-live-panel="whiteboard">${teacher && selectedClass.is_teacher ? `<form class="mock-form" data-form="live-whiteboard-permissions" data-class-id="${escapeHtml(selectedClass.id)}"><fieldset><legend>Who may edit?</legend>${renderLiveStudentOptions(liveEducatorRosterCache, "userIds", classRecord?.class?.whiteboard_editors || [])}</fieldset><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="secondary-button" type="submit">Save editor permissions</button></div></form>` : ""}`,
+      );
+    }
+  }
   const recordingRows = liveRecordingsCache.length
     ? liveRecordingsCache.map((recording) => {
       const fileUrl = `/api/live/classes/${encodeURIComponent(activeLiveClassId)}/recordings/${encodeURIComponent(recording.id)}/file`;
@@ -3019,6 +3709,10 @@ function renderParentPortalPage(route) {
   const checkout = `<div class="sample-banner">${icon("shield")}<span>JazzCash sandbox checkout is used for local testing. Verified payments are saved in your subscription and invoice history; feature access does not require a plan.</span></div>${billingError}<section class="panel">${cardHeader("Choose a plan")}<div class="public-plan-grid">${planOfferContent}</div><p class="report-copy">${escapeHtml(billing.paymentInstructions || "JazzCash sandbox settings must be configured locally before checkout.")}</p></section><div class="result-actions"><a class="secondary-button" href="#plan-subscription">Back to plans ${icon("arrow")}</a><a class="text-link" href="#invoices">View invoice history ${icon("arrow")}</a></div>`;
   const invoiceRows = billing.invoices.map((invoice) => {
     const pendingPlanInvoice = invoice.status === "pending_manual" && invoice.plan_code;
+    const refundRequests = billing.refundRequests.filter((refund) => Number(refund.invoice_id) === Number(invoice.id));
+    const pendingRefund = refundRequests.some((refund) => refund.status === "pending");
+    const approvedRefund = refundRequests.some((refund) => refund.status === "approved");
+    const refundHistory = refundRequests.map((refund) => `<p class="field-hint">Refund ${escapeHtml(refund.request_ref)} · ${escapeHtml(refund.status === "approved" ? "approved (payment not issued)" : refund.status)}${refund.finance_note ? ` · ${escapeHtml(refund.finance_note)}` : ""}</p>`).join("");
     return `<article class="spec-record">
       <span class="spec-record-mark">${icon("file")}</span>
       <span class="spec-record-copy">
@@ -3027,6 +3721,8 @@ function renderParentPortalPage(route) {
       </span>
       <span class="status-chip ${["paid_manual", "paid_online"].includes(invoice.status) ? "status-complete" : ["pending_manual", "pending_online"].includes(invoice.status) ? "status-progress" : "status-locked"}">${escapeHtml(invoice.status.replaceAll("_", " "))}</span>
       ${pendingPlanInvoice ? `<form class="invoice-reference-form" data-form="invoice-payment-reference" data-invoice-id="${escapeHtml(invoice.id)}"><label class="mock-field"><span>JazzCash transaction reference</span><input name="paymentReference" minlength="4" maxlength="120" value="${escapeHtml(invoice.payment_reference || "")}" required></label><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Send reference to Finance</button></div></form>` : ""}
+      ${refundHistory}
+      ${!currentApiUser()?.is_demo && invoice.plan_code && ["paid_manual", "paid_online"].includes(invoice.status) && !pendingRefund && !approvedRefund ? `<form class="invoice-reference-form" data-form="invoice-refund-request" data-invoice-id="${escapeHtml(invoice.id)}"><label class="mock-field"><span>Reason for refund request</span><textarea name="reason" maxlength="1000" rows="2" required></textarea></label><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">${refundRequests.length ? "Submit another refund request" : "Request refund"}</button></div></form>` : pendingRefund ? '<p class="field-hint">A refund request for this invoice is pending finance review.</p>' : approvedRefund ? '<p class="field-hint">Finance approved this request; payment has not been issued through this app.</p>' : ""}
     </article>`;
   }).join("");
   const invoices = `<div class="sample-banner">${icon("shield")}<span>Online payments remain pending until JazzCash's signed response is verified by the server. Manual invoices from before this update still require Finance review.</span></div>${billingError}<section class="panel">${cardHeader("Invoice history", '<span class="subtle-label">ACCOUNT-BACKED PAYMENTS</span>')}<div class="spec-record-list">${invoiceRows || '<p class="empty-state">No plan invoices yet.</p>'}</div><p class="report-copy">${escapeHtml(billing.paymentInstructions || "JazzCash sandbox settings must be configured locally before checkout.")}</p></section><div class="spec-record-actions"><a class="button button-primary" href="#plan-subscription">Review plans ${icon("arrow")}</a></div>`;
@@ -3566,6 +4262,24 @@ function renderFamilyAccountEmailVerificationStep(form, application) {
     <div class="educator-otp-resend"><button class="secondary-button" type="button" data-action="resend-family-code" data-channel="email">Resend email code</button></div>`;
 }
 
+function renderStudentEmailVerificationPage() {
+  const applicationId = new URLSearchParams(window.location.hash.split("?")[1] || "")
+    .get("applicationId") || "";
+  return `<section class="auth-layout">
+    <div class="auth-brand-panel"><a class="brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><div class="auth-quote"><span class="quote-mark">${icon("book")}</span><h2>One more step<br>to your learning space.</h2><p>Verify the email for your student account before finishing your learner profile.</p></div><div class="auth-panel-footer">Student account verification · Email OTP</div></div>
+    <div class="auth-form-panel"><div class="auth-form-wrap"><a class="back-link" href="#student-login">← Student sign in</a><p class="eyebrow">STUDENT ACCOUNT</p><h1>Verify your email</h1><p class="auth-subtitle">Enter the application reference from your account invitation and the 6-digit code sent to your email.</p>
+      <form class="auth-form" data-form="student-email-verify" data-application-id="${escapeHtml(applicationId)}">
+        <label>Application reference<input name="applicationId" value="${escapeHtml(applicationId)}" autocomplete="off" required></label>
+        <label>Email verification code<input name="emailCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
+        <p class="form-feedback" role="status" aria-live="polite"></p>
+        <button class="button button-primary button-full" type="submit">Verify email ${icon("arrow")}</button>
+        <button class="secondary-button" type="button" data-action="resend-student-verification">Resend email code</button>
+      </form>
+      <p class="auth-legal">After verification, sign in with your student email and password to complete your profile. Phone verification is not required.</p>
+    </div></div>
+  </section>`;
+}
+
 function renderAdminApplicationVerificationStep(form, application) {
   form.dataset.applicationId = application.applicationId;
   if (application.status !== "pending_verification") {
@@ -3715,7 +4429,8 @@ function renderAuth(route) {
         </div></div>
       </section>`,
     "home-login": loginForm("parent", "Parent sign in", "Manage Academy learning and your Home School family from one portal.", "Parent email address", "email", "you@example.com", "parent-forgot"),
-    "student-login": loginForm("student", "Student sign in", "Continue to your personal learning space.", "Student email address", "email", "student@example.com", "student-forgot", '<p class="auth-switch">Need learner access? Ask your parent or guardian to set it up.</p>'),
+    "student-login": loginForm("student", "Student sign in", "Continue to your personal learning space.", "Student email address", "email", "student@example.com", "student-forgot", '<p class="auth-switch">Need learner access? Ask your parent, guardian, or school administrator to set it up. <a href="#student-verify">Verify a new student account</a></p>'),
+    "student-verify": renderStudentEmailVerificationPage(),
     "parent-login": loginForm("parent", "Parent sign in", "Manage Academy learning and your Home School family from one portal.", "Parent email address", "email", "you@example.com", "parent-forgot", '<p class="auth-switch">One parent portal for Academy and Home School family features. <a href="#signup">Create a parent account</a></p>'),
     "educator-login": loginForm("educator", "Educator sign in", "Sign in once to your Teacher or Tutor workspace. Available tools depend on your approved account access.", "Educator email address", "email", "you@example.com", "educator-forgot"),
     "admin-login": loginForm("admin", "Admin sign in", "Open the academy admin overview and its connected operations workspaces.", "Admin email address", "email", "admin@example.com", "admin-forgot", '<a class="button button-primary" href="#admin-signup">Join as admin</a>'),
@@ -3782,6 +4497,7 @@ let parentBillingState = {
   paymentInstructions: "",
   onlineCheckoutEnabled: false,
   invoices: [],
+  refundRequests: [],
   subscriptions: [],
   loadedAt: 0,
   loading: false,
@@ -4053,15 +4769,19 @@ async function loadParentBillingData(route, force = false) {
   parentBillingState.loading = true;
   parentBillingState.error = "";
   try {
-    const [siteContent, invoices, subscriptions] = await Promise.all([
+    const [siteContent, invoices, subscriptions, refunds] = await Promise.all([
       edupilotApi.request("/api/public/site-content"),
       edupilotApi.request("/api/invoices"),
       edupilotApi.request("/api/plan-subscriptions"),
+      currentApiUser()?.role === "parent" && !currentApiUser()?.is_demo
+        ? edupilotApi.request("/api/refunds")
+        : Promise.resolve({ refunds: [] }),
     ]);
     parentBillingState.offers = Array.isArray(siteContent.planOffers) ? siteContent.planOffers : [];
     parentBillingState.paymentInstructions = typeof siteContent.paymentInstructions === "string" ? siteContent.paymentInstructions : "";
     parentBillingState.onlineCheckoutEnabled = siteContent.onlineCheckoutEnabled === true;
     parentBillingState.invoices = Array.isArray(invoices.invoices) ? invoices.invoices : [];
+    parentBillingState.refundRequests = Array.isArray(refunds.refunds) ? refunds.refunds : [];
     parentBillingState.subscriptions = Array.isArray(subscriptions.subscriptions) ? subscriptions.subscriptions : [];
     parentBillingState.loadedAt = Date.now();
   } catch (error) {
@@ -5176,13 +5896,8 @@ const specPageData = {
     links: [["Home learning calendar", "home-calendar"], ["Family report", "home-reports"], ["Child access", "family-setup"]],
   },
   "educator-studio": {
-    description: "Give teachers and tutors a single mock workspace to prepare course material, assignments, feedback, and learner check-ins.",
-    notice: "Materials, assignments, grading, and messages stay in local demo state; no learners are contacted and no grades are published.",
-    stats: [["4", "Assigned demo learners"], ["2", "Draft materials"], ["3", "Items awaiting review"]],
-    section: "Prepare a lesson or assignment",
-    fields: [["Class or learner group", "select", "Grade 9 · Algebra group|Grade 9 · Science group"], ["Material type", "select", "Lesson note|Worksheet|Reading|Practice quiz|Project brief"], ["Title", "text", "e.g. Solving two-step equations"], ["Learning objective", "textarea", "Describe what learners should be able to do"], ["Assignment due date", "date", ""], ["Feedback note", "textarea", "Write an example of constructive feedback"], ["Share with family", "checkbox", "Include a parent-facing summary in the demo"]],
-    items: [["Ayaan Siddiqui", "Grade 9 · sample learner · assigned roster only.", "Assigned", "tutor-roster"], ["Equations clinic", "Friday · 4:30 PM · sample schedule.", "Scheduled", "tutor-scheduling"], ["Written response", "Needs rubric review · no grade published.", "Pending", "marking-queue"]],
-    action: "Save teaching material draft",
+    description: "Manage assigned learners, publish assignments, review submissions, and send in-app updates to linked guardians.",
+    notice: "Live learner and assignment records are loaded from assigned courses. Course material drafts require authorized publication before learners can access them.",
     links: [["Assigned learners", "tutor-roster"], ["Class schedule", "tutor-scheduling"], ["Assessment design", "assessment-studio"], ["Marking queue", "marking-queue"]],
   },
   "gamification-admin": {
@@ -5240,7 +5955,7 @@ function renderScreenIndex() {
     { label: "Architecture & roadmap", status: "Planning UI", tone: "partial", summary: "Target service boundaries, a proposed stack, security gates, three foundation engines, and all 12 development phases are documented; nothing is deployed." },
     { label: "Public site", status: "Functional browser demo", tone: "complete", summary: "Public copy and feature cards can be edited locally; fictional contact inquiries appear in an admin inbox for review." },
   ];
-  return `<div class="screen-index-intro panel"><span class="tag tag-blue">EDUPILOT LOCAL APP</span><h2>${screenCatalog.length} app screens · demo navigation</h2><p>Browse the mapped Academy specification screens and additional feature-preview screens. Public website pages are available from the splash screen. Some areas remain demos; live classes, account verification, learning records, and notifications use local server services.</p><div class="screen-index-count"><strong>${screenCatalog.length}</strong><span>app screens mapped</span></div></div>
+  return `<div class="screen-index-intro panel"><span class="tag tag-blue">EDUPILOT LOCAL APP</span><h2>${screenCatalog.length} app screens · demo navigation</h2><p>Browse the mapped Academy specification screens and additional feature-preview screens. Public website pages are available from the splash screen. Some areas remain demos; live classes, account verification, learning records, and notifications use local server services.</p><div class="screen-index-count"><strong>${screenCatalog.length}</strong><span>app screens mapped</span></div><button class="secondary-button" type="button" data-action="export-screen-directory">Download screen directory JSON</button></div>
     <section class="panel feature-status-panel">
       <div class="section-heading"><h2>Feature status overview</h2><span class="subtle-label">FUNCTIONAL BROWSER DEMOS · NO PRODUCTION SERVICES</span></div>
       <div class="feature-status-grid">
@@ -7199,17 +7914,93 @@ async function renderAccountServicePage(route) {
           ? academicProfile.subjects.join(", ")
           : String(academicProfile?.subjects || "Not provided");
         const certificates = Array.isArray(learner.certificates) ? learner.certificates : [];
+        const selectedCurriculum = learner.selected_curriculum;
+        const selectedCurriculumSubjects = Array.isArray(selectedCurriculum?.subjects)
+          ? selectedCurriculum.subjects
+          : [];
+        const selectedCatalogId = String(selectedCurriculum?.catalogEntryId || "");
+        const curriculumEditor = `<details class="family-record-edit">
+          <summary>Board, syllabus PDF, and study access</summary>
+          <p class="field-hint">The selected board, grade, and subjects are shared with this learner and any educator with an accepted connection. Replacing or archiving a selection preserves older study-plan references.</p>
+          ${selectedCurriculum ? `<p><strong>Current selection:</strong> ${escapeHtml(selectedCurriculum.board)} · ${escapeHtml(selectedCurriculum.curriculum)} · Grade ${escapeHtml(selectedCurriculum.grade)} · ${escapeHtml(selectedCurriculum.subjects.join(", "))}${selectedCurriculum.syllabusName ? ` · <a href="/api/family/curriculum-selections/${encodeURIComponent(selectedCurriculum.id)}/syllabus">${escapeHtml(selectedCurriculum.syllabusName)}</a>` : ""}</p>
+            <button class="secondary-button" type="button" data-action="open-family-study-plan" data-learner-id="${escapeHtml(learner.learner_id)}">Open learner study plan</button>
+            <button class="secondary-button" type="button" data-action="archive-family-curriculum" data-selection-id="${escapeHtml(selectedCurriculum.id)}">Archive current selection</button>` : '<p class="empty-state">No board or syllabus is selected yet.</p>'}
+          <form class="mock-form" data-form="family-curriculum-selection" data-learner-id="${escapeHtml(learner.learner_id)}">
+            <div class="mock-fields">
+              <label class="mock-field"><span>Search approved boards / curricula</span><input type="search" data-action="filter-family-curricula" placeholder="Type a board, curriculum, grade, or year"></label>
+              <label class="mock-field"><span>Board / curriculum / grade</span><select name="catalogEntryId" data-action="choose-family-curriculum"><option value="">Custom / parent-provided syllabus</option>${curricula.map((entry) => `<option value="${escapeHtml(entry.id)}" ${selectedCatalogId === String(entry.id) ? "selected" : ""}>${escapeHtml(entry.board)} · ${escapeHtml(entry.curriculum)} · Grade ${escapeHtml(entry.grade)} · ${escapeHtml(entry.academic_year)}</option>`).join("")}</select></label>
+              ${curricula.map((entry) => {
+                const subjects = Array.isArray(entry.subjects)
+                  ? entry.subjects.map((subject) => typeof subject === "string" ? subject : subject?.subject || subject?.name).filter(Boolean)
+                  : [];
+                const active = selectedCatalogId === String(entry.id);
+                return `<fieldset class="catalog-subject-group" data-family-curriculum-subjects="${escapeHtml(entry.id)}" ${active ? "" : "hidden disabled"}><legend>Subjects · ${escapeHtml(entry.grade)}</legend>${subjects.map((subject) => `<label class="mock-check"><input type="checkbox" name="selectedSubjects" value="${escapeHtml(subject)}" ${active && selectedCurriculumSubjects.includes(subject) ? "checked" : ""}><span>${escapeHtml(subject)}</span></label>`).join("")}</fieldset>`;
+              }).join("")}
+              <fieldset data-family-custom-curriculum ${selectedCatalogId ? "hidden disabled" : ""}><legend>Custom curriculum for this grade</legend>
+                <label class="mock-field"><span>Board / pathway</span><input name="board" maxlength="120" value="${escapeHtml(selectedCurriculum?.board || academicProfile?.board || "")}" placeholder="e.g. BSEK / Karachi Board"></label>
+                <label class="mock-field"><span>Curriculum / stream</span><input name="curriculum" maxlength="120" value="${escapeHtml(selectedCurriculum?.curriculum || academicProfile?.curriculum || "")}" placeholder="e.g. Sindh Curriculum"></label>
+                <label class="mock-field"><span>Grade / class</span><input name="grade" maxlength="60" value="${escapeHtml(selectedCurriculum?.grade || academicProfile?.grade || "")}" required></label>
+                <label class="mock-field"><span>Academic year</span><input name="academicYear" maxlength="20" value="${escapeHtml(selectedCurriculum?.academicYear || academicProfile?.academicYear || "")}" placeholder="e.g. 2026-27"></label>
+                <label class="mock-field"><span>Subjects (comma-separated)</span><textarea name="subjects" maxlength="4000" rows="3" placeholder="Mathematics, English, Science">${escapeHtml(selectedCurriculum?.subjects?.join(", ") || academicSubjects.replace("Not provided", ""))}</textarea></label>
+              </fieldset>
+              <label class="mock-field"><span>Syllabus PDF (optional)</span><input name="syllabusPdf" type="file" accept="application/pdf,.pdf"><small>PDF documents are streamed to private storage without an application-level per-file size cap. Hosting, proxy, and available-disk limits still apply. Files are not virus-scanned.</small></label>
+            </div>
+            <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save and share curriculum</button></div>
+          </form>
+        </details>`;
         return `<article class="spec-record">
           <span class="spec-record-mark">${icon("users")}</span>
           <span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${escapeHtml(learner.learner_email)} · ${escapeHtml(learner.relationship)} · Linked ${new Date(learner.created_at).toLocaleString()}</small></span>
-          <span class="status-chip ${status === "approved" ? "status-complete" : status === "rejected" ? "status-locked" : "status-progress"}">${statusLabels[status] || "Setup required"}</span>
-          <button class="secondary-button" type="button" data-action="unlink-family-learner" data-learner-id="${escapeHtml(learner.learner_id)}">Unlink</button>
+          <span class="status-chip ${status === "approved" && learner.is_active ? "status-complete" : status === "rejected" || !learner.is_active ? "status-locked" : "status-progress"}">${status === "approved" && !learner.is_active ? "Deactivated" : statusLabels[status] || "Setup required"}</span>
+          ${status === "approved" ? `<button class="secondary-button" type="button" data-action="toggle-family-learner-active" data-learner-id="${escapeHtml(learner.learner_id)}" data-next-active="${String(!learner.is_active)}">${learner.is_active ? "Deactivate login" : "Reactivate login"}</button>` : ""}
+          <span class="status-chip ${learner.is_active === false ? "status-locked" : "status-complete"}">${learner.is_active === false ? "Account inactive" : "Account active"}</span>
+          <div class="spec-record-actions">
+            ${learner.is_active === false
+              ? `<button class="secondary-button" type="button" data-action="set-family-learner-status" data-learner-id="${escapeHtml(learner.learner_id)}" data-active="true">Reactivate account</button>`
+              : `<button class="secondary-button" type="button" data-action="set-family-learner-status" data-learner-id="${escapeHtml(learner.learner_id)}" data-active="false">Deactivate account</button>`}
+            ${status !== "approved" && learner.application_id ? `<button class="secondary-button" type="button" data-action="cancel-family-learner-application" data-application-id="${escapeHtml(learner.application_id)}">Cancel pending account</button>` : ""}
+            <button class="secondary-button" type="button" data-action="unlink-family-learner" data-learner-id="${escapeHtml(learner.learner_id)}">Unlink</button>
+          </div>
           <div class="learner-private-profile">
             ${learner.has_profile_photo ? `<img src="/api/family/learners/${encodeURIComponent(learner.learner_id)}/profile-photo" alt="${escapeHtml(learner.learner_name)} profile photo">` : ""}
             <p><strong>Date of birth:</strong> ${escapeHtml(studentProfile?.dateOfBirth || "Not provided")} · <strong>Age:</strong> ${studentProfile?.age == null ? "—" : escapeHtml(String(studentProfile.age))} · <strong>Gender:</strong> ${escapeHtml(studentProfile?.gender || "Not provided")}</p>
             <p><strong>Education (parent-provided):</strong> ${academicProfile ? `${escapeHtml(academicProfile.board)} · ${escapeHtml(academicProfile.curriculum)} · Class ${escapeHtml(academicProfile.grade)} · ${escapeHtml(academicSubjects)}` : "Not provided"}</p>
             <p><strong>Certificate files:</strong> ${certificates.map((certificate) => `<a href="${escapeHtml(certificate.downloadUrl)}">${escapeHtml(certificate.title)}</a> · ${escapeHtml(certificate.issuingOrganization || "Issuer not listed")} · ${escapeHtml(certificate.issueDate || "Issue date not listed")}`).join(" · ") || "None"}</p>
           </div>
+          ${curriculumEditor}
+          <form class="mock-form" data-form="family-learner-edit" data-learner-id="${escapeHtml(learner.learner_id)}">
+            ${selectedCurriculum ? '<p class="field-hint">Board, curriculum, grade, and subjects are governed by the selected syllabus above. Update those in the curriculum section.</p>' : ""}
+            <div class="mock-fields">
+              <label class="mock-field"><span>Learner name</span><input name="name" maxlength="100" value="${escapeHtml(learner.learner_name)}" required></label>
+              <label class="mock-field"><span>Your relationship</span><select name="relationship" required>${["Parent", "Legal guardian", "Caregiver"].map((item) => `<option ${learner.relationship === item ? "selected" : ""}>${item}</option>`).join("")}</select></label>
+              <label class="mock-field"><span>Date of birth</span><input name="dateOfBirth" type="date" max="${new Date().toISOString().slice(0, 10)}" value="${escapeHtml(studentProfile?.dateOfBirth || "")}" required></label>
+              <label class="mock-field"><span>Gender</span><select name="gender"><option value="">Not provided</option><option value="female" ${studentProfile?.gender === "female" ? "selected" : ""}>Female</option><option value="male" ${studentProfile?.gender === "male" ? "selected" : ""}>Male</option></select></label>
+              <label class="mock-field"><span>Board / pathway</span><input name="board" maxlength="120" value="${escapeHtml(academicProfile?.board || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
+              <label class="mock-field"><span>Curriculum / stream</span><input name="curriculum" maxlength="120" value="${escapeHtml(academicProfile?.curriculum || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
+              <label class="mock-field"><span>Grade / class</span><input name="grade" maxlength="40" value="${escapeHtml(academicProfile?.grade || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
+              <label class="mock-field"><span>Academic year (optional)</span><input name="academicYear" maxlength="20" value="${escapeHtml(academicProfile?.academicYear || "")}" ${selectedCurriculum ? "readonly" : ""}></label>
+              <label class="mock-field"><span>Subjects (comma-separated)</span><textarea name="subjects" maxlength="1600" rows="3" ${selectedCurriculum ? "readonly" : ""} required>${escapeHtml(academicSubjects === "Not provided" ? "" : academicSubjects)}</textarea></label>
+            </div>
+            <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save learner details</button></div>
+          </form>
+          <form class="mock-form" data-form="family-learner-password" data-learner-id="${escapeHtml(learner.learner_id)}">
+            <div class="mock-fields">
+              <label class="mock-field"><span>New learner password</span><input name="newPassword" type="password" minlength="8" maxlength="72" autocomplete="new-password" required></label>
+              <label class="mock-field"><span>Confirm new password</span><input name="confirmPassword" type="password" minlength="8" maxlength="72" autocomplete="new-password" required></label>
+            </div>
+            <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Reset learner password</button></div>
+          </form>
+          <details class="family-record-edit"><summary>Edit learner academic profile</summary>
+            <form class="mock-form" data-form="student-academic-profile" data-learner-id="${escapeHtml(learner.learner_id)}">${selectedCurriculum ? '<p class="field-hint">The selected syllabus is authoritative for board, curriculum, grade, and subjects. Use the curriculum section above to change them.</p>' : ""}<div class="mock-fields">
+              <label class="mock-field"><span>Date of birth</span><input name="dateOfBirth" type="date" max="${new Date().toISOString().slice(0, 10)}" value="${escapeHtml(studentProfile?.dateOfBirth || "")}" required></label>
+              <label class="mock-field"><span>Gender (optional)</span><select name="gender"><option value="">Not provided</option><option value="female" ${studentProfile?.gender === "female" ? "selected" : ""}>Female</option><option value="male" ${studentProfile?.gender === "male" ? "selected" : ""}>Male</option></select></label>
+              <label class="mock-field"><span>Board / pathway</span><input name="board" maxlength="120" value="${escapeHtml(academicProfile?.board || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
+              <label class="mock-field"><span>Curriculum / stream</span><input name="curriculum" maxlength="120" value="${escapeHtml(academicProfile?.curriculum || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
+              <label class="mock-field"><span>Grade / class</span><input name="grade" maxlength="40" value="${escapeHtml(academicProfile?.grade || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
+              <label class="mock-field"><span>Academic year</span><input name="academicYear" maxlength="20" value="${escapeHtml(academicProfile?.academicYear || "")}" ${selectedCurriculum ? "readonly" : ""}></label>
+              <label class="mock-field"><span>Subjects (comma-separated)</span><textarea name="subjects" maxlength="1600" rows="2" ${selectedCurriculum ? "readonly" : ""} required>${escapeHtml(academicSubjects === "Not provided" ? "" : academicSubjects)}</textarea></label>
+            </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save learner profile</button></div></form>
+          </details>
         </article>`;
       }).join("");
       content = `<div class="sample-banner">${icon("shield")}<span>Student accounts become active after email verification and profile completion. Guardian consent is recorded, but legal identity or guardianship is not independently verified.</span></div>
@@ -7231,11 +8022,18 @@ async function renderAccountServicePage(route) {
     } else if (route === "account-profile") {
       const { user, profile } = await edupilotApi.request("/api/auth/profile");
       const educator = ["teacher", "tutor"].includes(user.primary_role);
+      const familyProfileData = ["parent", "student"].includes(user.primary_role)
+        ? await edupilotApi.request("/api/auth/family-profile")
+        : null;
+      const educatorProfileData = educator
+        ? await edupilotApi.request("/api/auth/educator-profile")
+        : null;
       const studentProfileData = user.primary_role === "student"
         ? await edupilotApi.request("/api/student/profile")
         : null;
       content = `<section class="panel">${cardHeader("Personal account")}<form class="mock-form" data-form="account-profile"><div class="mock-fields">
         <label class="mock-field"><span>Display name</span><input name="name" maxlength="100" value="${escapeHtml(user.name)}" required></label>
+        <label class="mock-field"><span>Account ID</span><input value="${escapeHtml(String(user.id))}" readonly><small>This unique ID belongs to your account.</small></label>
         <label class="mock-field"><span>Account email</span><input type="email" value="${escapeHtml(user.email)}" readonly><small>Email changes require a verified address and aren’t available here.</small></label>
         <label class="mock-field"><span>Preferred language</span><select name="preferredLanguage">${["English", "Urdu"].map((item) => `<option ${profile.preferredLanguage === item ? "selected" : ""}>${item}</option>`).join("")}</select><small>Preference is saved; translation/localization is not enabled.</small></label>
         <label class="mock-field"><span>Text size</span><select name="textSize">${["Default", "Large", "Extra large"].map((item) => `<option ${profile.textSize === item ? "selected" : ""}>${item}</option>`).join("")}</select></label>
@@ -7245,7 +8043,56 @@ async function renderAccountServicePage(route) {
         ${educator ? `<label class="mock-check educator-role-toggle"><input type="checkbox" name="dualEducator" ${user.secondary_role ? "checked" : ""}><span>Enable both Teacher and Tutor workspaces</span></label><p class="field-hint">When enabled, a workspace switch appears beside Log out. Disable it here to remove access to the other educator workspace.</p>` : ""}
       </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save account settings</button></div></form></section>
       <section class="panel">${cardHeader("Account recovery")}
-        <div class="spec-record-actions"><a class="secondary-button" href="#${user.primary_role === "student" ? "student-forgot" : user.primary_role === "parent" ? "parent-forgot" : ["teacher", "tutor"].includes(user.primary_role) ? `${user.role}-forgot` : "admin-forgot"}">Reset password</a></div></section>`;
+        <div class="spec-record-actions"><a class="secondary-button" href="#${user.primary_role === "student" ? "student-forgot" : user.primary_role === "parent" ? "parent-forgot" : ["teacher", "tutor"].includes(user.primary_role) ? `${user.role}-forgot` : "admin-forgot"}">Reset password</a></div>
+        <form class="mock-form" data-form="change-password"><div class="mock-fields">
+          <label class="mock-field"><span>Current password</span><input type="password" name="currentPassword" autocomplete="current-password" required></label>
+          <label class="mock-field"><span>New password</span><input type="password" name="newPassword" minlength="8" autocomplete="new-password" required></label>
+          <label class="mock-field"><span>Confirm new password</span><input type="password" name="confirmPassword" minlength="8" autocomplete="new-password" required></label>
+        </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Change password</button></div></form></section>`;
+      if (familyProfileData?.application) {
+        const familyProfile = familyProfileData.profile || {};
+        content += `<section class="panel">${cardHeader(user.primary_role === "student" ? "Learner profile details" : "Parent / guardian profile")}
+          <form class="mock-form" data-form="family-profile-update" data-application-id="${escapeHtml(familyProfileData.application.id)}"><div class="mock-fields">
+            <label class="mock-field"><span>Display name</span><input name="displayName" maxlength="100" value="${escapeHtml(familyProfile.displayName || user.name)}" required></label>
+            <label class="mock-field"><span>City / region</span><input name="city" maxlength="120" value="${escapeHtml(familyProfile.city || "")}" required></label>
+            <label class="mock-field"><span>Timezone</span><input name="timezone" maxlength="80" value="${escapeHtml(familyProfile.timezone || "")}" required></label>
+            <label class="mock-field"><span>Preferred language</span><select name="preferredLanguage" required>${["English", "Urdu"].map((language) => `<option ${familyProfile.preferredLanguage === language ? "selected" : ""}>${language}</option>`).join("")}</select></label>
+            ${user.primary_role === "student" ? `<label class="mock-field"><span>Grade / year level</span><input name="gradeLevel" maxlength="40" value="${escapeHtml(familyProfile.gradeLevel || "")}" required></label>` : ""}
+          </div><label class="mock-check"><input type="checkbox" name="profileConfirmed" required><span>I confirm these updated profile details are accurate.</span></label>
+          <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Update learner profile</button></div></form></section>`;
+      }
+      if (user.primary_role === "student" && studentProfileData) {
+        const academic = studentProfileData.profile.academicProfile || {};
+        content += `<section class="panel">${cardHeader("Academic and learner details")}
+          <form class="mock-form" data-form="student-academic-profile"><div class="mock-fields">
+            <label class="mock-field"><span>Date of birth</span><input name="dateOfBirth" type="date" max="${new Date().toISOString().slice(0, 10)}" value="${escapeHtml(studentProfileData.profile.dateOfBirth || "")}" required></label>
+            <label class="mock-field"><span>Gender (optional)</span><select name="gender"><option value="">Not provided</option><option value="female" ${studentProfileData.profile.gender === "female" ? "selected" : ""}>Female</option><option value="male" ${studentProfileData.profile.gender === "male" ? "selected" : ""}>Male</option></select></label>
+            <label class="mock-field"><span>Board / pathway</span><input name="board" maxlength="120" value="${escapeHtml(academic.board || "")}" required></label>
+            <label class="mock-field"><span>Curriculum / stream</span><input name="curriculum" maxlength="120" value="${escapeHtml(academic.curriculum || "")}" required></label>
+            <label class="mock-field"><span>Grade / class</span><input name="grade" maxlength="40" value="${escapeHtml(academic.grade || "")}" required></label>
+            <label class="mock-field"><span>Academic year (optional)</span><input name="academicYear" maxlength="20" value="${escapeHtml(academic.academicYear || "")}"></label>
+            <label class="mock-field"><span>Subjects (comma-separated)</span><textarea name="subjects" maxlength="1600" rows="3" required>${escapeHtml(Array.isArray(academic.subjects) ? academic.subjects.join(", ") : "")}</textarea></label>
+          </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Update learner details</button></div></form></section>`;
+      }
+      if (educatorProfileData?.application?.status === "approved") {
+        const application = educatorProfileData.application;
+        const professional = application.professional_profile || {};
+        content += `<section class="panel">${cardHeader("Educator professional profile")}
+          <form class="mock-form" data-form="educator-profile-update" data-application-id="${escapeHtml(application.id)}"><div class="mock-fields">
+            <label class="mock-field"><span>Display name</span><input name="displayName" maxlength="100" value="${escapeHtml(professional.displayName || user.name)}" required></label>
+            <label class="mock-field"><span>Professional title</span><input name="professionalTitle" maxlength="120" value="${escapeHtml(professional.professionalTitle || "")}"></label>
+            <label class="mock-field"><span>City / region</span><input name="city" maxlength="120" value="${escapeHtml(professional.city || "")}"></label>
+            <label class="mock-field"><span>Timezone</span><input name="timezone" maxlength="80" value="${escapeHtml(professional.timezone || "")}"></label>
+            <label class="mock-field"><span>Qualification</span><input name="qualification" maxlength="120" value="${escapeHtml(application.qualification || "")}"></label>
+            <label class="mock-field"><span>Institution</span><input name="institution" maxlength="160" value="${escapeHtml(application.institution || "")}"></label>
+            <label class="mock-field"><span>Subject specialization</span><input name="subject" maxlength="120" value="${escapeHtml(application.subject_specialization || "")}"></label>
+            <label class="mock-field"><span>Years of experience</span><input name="experienceYears" type="number" min="0" max="60" value="${escapeHtml(application.experience_years ?? "")}"></label>
+            <label class="mock-field"><span>Professional bio</span><textarea name="bio" maxlength="1500" rows="4">${escapeHtml(professional.bio || "")}</textarea></label>
+          </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Update educator profile</button></div></form></section>`;
+      }
+      content += `<section class="panel account-deactivation-panel">${cardHeader("Delete / deactivate account")}
+        <p>Deactivating ends all sessions and blocks sign-in. Account records are retained; contact an administrator if you need reactivation.</p>
+        <button class="secondary-button" type="button" data-action="deactivate-account">Deactivate my account</button></section>`;
       if (studentProfileData) {
         content += renderPrivateStudentProfile(studentProfileData.profile, studentProfileData.certificates);
       }
@@ -7282,6 +8129,85 @@ async function renderAccountServicePage(route) {
   }
 }
 
+async function renderFamilyStudyPlanService() {
+  const app = document.querySelector("#app");
+  const routeAtStart = window.location.hash.slice(1);
+  const account = currentApiUser();
+  const title = "Study plan";
+  app.innerHTML = renderShell(renderLoadingPanel("Loading the learner's curriculum and study plan…"), title, "SHARED CURRICULUM · ACCOUNT-PERSISTED PLANS");
+  try {
+    let learnerId = account?.role === "student" ? String(account.id) : sessionStorage.getItem("edupilotStudyPlanLearnerId") || "";
+    let data;
+    if (account?.role === "student") {
+      data = await edupilotApi.request("/api/learning/study-plans");
+      learnerId = String(data.learnerId);
+    } else {
+      const available = await edupilotApi.request("/api/learning/study-plans");
+      if (!available.learners.length) {
+        const noLearners = account?.role === "parent"
+          ? '<p class="empty-state">No linked learners are available. Add a child in family setup first.</p><a class="secondary-button" href="#family-setup">Open family setup</a>'
+          : '<p class="empty-state">No learner has accepted an educator connection yet. Curriculum and study plans become available after a learner connection is accepted.</p><a class="secondary-button" href="#tutor-dashboard">Open educator dashboard</a>';
+        if (window.location.hash.slice(1) === routeAtStart) app.innerHTML = renderShell(`<section class="panel">${noLearners}</section>`, title, "SHARED CURRICULUM · ACCOUNT-PERSISTED PLANS");
+        return;
+      }
+      if (!available.learners.some((learner) => String(learner.id) === learnerId)) {
+        learnerId = String(available.learners[0].id);
+      }
+      sessionStorage.setItem("edupilotStudyPlanLearnerId", learnerId);
+      data = await edupilotApi.request(`/api/learning/study-plans?learnerId=${encodeURIComponent(learnerId)}`);
+      data.learners = available.learners;
+    }
+    if (window.location.hash.slice(1) !== routeAtStart) return;
+    const learners = Array.isArray(data.learners) ? data.learners : [];
+    const selection = data.selection;
+    const subjects = Array.isArray(selection?.subjects) ? selection.subjects : [];
+    const learnerSelector = account?.role === "student" ? ""
+      : `<label class="mock-field"><span>${account?.role === "parent" ? "Linked child" : "Connected learner"}</span><select data-action="choose-study-plan-learner">${learners.map((learner) => `<option value="${escapeHtml(learner.id)}" ${String(learner.id) === String(learnerId) ? "selected" : ""}>${escapeHtml(learner.name)}</option>`).join("")}</select></label>`;
+    const selectionPanel = selection
+      ? `<section class="panel">${cardHeader("Parent-selected board and syllabus")}
+          <p><strong>${escapeHtml(selection.board)}</strong> · ${escapeHtml(selection.curriculum)} · Grade ${escapeHtml(selection.grade)}${selection.academicYear ? ` · ${escapeHtml(selection.academicYear)}` : ""}</p>
+          <p><strong>Selected subjects:</strong> ${escapeHtml(subjects.join(", "))}</p>
+          ${selection.syllabusUrl ? `<p><a class="secondary-button" href="${escapeHtml(selection.syllabusUrl)}">Download syllabus PDF · ${escapeHtml(selection.syllabusName || "Open syllabus")}</a></p>` : '<p class="field-hint">No PDF is attached to the current selection.</p>'}
+          ${account?.role === "parent" ? '<p class="field-hint">Changes to the selected board and syllabus are managed in family setup.</p><a class="secondary-button" href="#family-setup">Manage curriculum selection</a>' : ""}
+        </section>`
+      : `<section class="panel"><h2>No parent-selected curriculum</h2><p>The parent or guardian needs to select the learner's board, grade, and subjects before study plans can be created.</p>${account?.role === "parent" ? '<a class="secondary-button" href="#family-setup">Choose a curriculum in family setup</a>' : ""}</section>`;
+    const planRows = (data.plans || []).map((plan) => {
+      const planSubjects = Array.isArray(plan.selectionSubjects) ? plan.selectionSubjects : subjects;
+      return `<article class="spec-record family-study-plan-item">
+      <span class="spec-record-mark">${icon("calendar")}</span>
+      <span class="spec-record-copy"><strong>${escapeHtml(plan.title)} · ${escapeHtml(plan.subject)}</strong><small>${escapeHtml(plan.topic)} · ${escapeHtml(String(plan.studyDate).slice(0, 10))} · ${escapeHtml(plan.durationMinutes)} min${plan.board ? ` · ${escapeHtml(plan.board)} · Grade ${escapeHtml(plan.grade)}` : ""}${plan.notes ? ` · ${escapeHtml(plan.notes)}` : ""}</small></span>
+      <span class="status-chip ${plan.status === "completed" ? "status-complete" : "status-progress"}">${escapeHtml(plan.status.replaceAll("_", " "))}</span>
+      <form class="mock-form family-study-plan-edit" data-form="family-study-plan-update" data-plan-id="${escapeHtml(plan.id)}" data-learner-id="${escapeHtml(learnerId)}"><div class="mock-fields">
+        <label class="mock-field"><span>Title</span><input name="title" maxlength="160" value="${escapeHtml(plan.title)}" required></label>
+        <label class="mock-field"><span>Subject</span><select name="subject" required>${planSubjects.map((subject) => `<option ${subject === plan.subject ? "selected" : ""}>${escapeHtml(subject)}</option>`).join("")}</select></label>
+        <label class="mock-field"><span>Topic</span><input name="topic" maxlength="240" value="${escapeHtml(plan.topic)}" required></label>
+        <label class="mock-field"><span>Study date</span><input name="studyDate" type="date" value="${escapeHtml(String(plan.studyDate).slice(0, 10))}" required></label>
+        <label class="mock-field"><span>Minutes</span><input name="durationMinutes" type="number" min="5" max="600" value="${escapeHtml(plan.durationMinutes)}" required></label>
+        <label class="mock-field"><span>Status</span><select name="status">${[["planned", "Planned"], ["in_progress", "In progress"], ["completed", "Completed"]].map(([value, label]) => `<option value="${value}" ${plan.status === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+        <label class="mock-field"><span>Notes</span><textarea name="notes" maxlength="2000" rows="2">${escapeHtml(plan.notes || "")}</textarea></label>
+      </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save changes</button><button class="secondary-button" type="button" data-action="delete-study-plan" data-plan-id="${escapeHtml(plan.id)}" data-learner-id="${escapeHtml(learnerId)}">Delete</button></div></form>
+    </article>`;
+    }).join("");
+    const createForm = selection ? `<section class="panel">${cardHeader("Add to study plan")}
+      <form class="mock-form" data-form="family-study-plan-create" data-learner-id="${escapeHtml(learnerId)}"><div class="mock-fields">
+        <label class="mock-field"><span>Plan title</span><input name="title" maxlength="160" required></label>
+        <label class="mock-field"><span>Subject</span><select name="subject" required><option value="">Choose a selected subject</option>${subjects.map((subject) => `<option>${escapeHtml(subject)}</option>`).join("")}</select></label>
+        <label class="mock-field"><span>Topic / objective</span><input name="topic" maxlength="240" required></label>
+        <label class="mock-field"><span>Study date</span><input name="studyDate" type="date" required></label>
+        <label class="mock-field"><span>Planned minutes</span><input name="durationMinutes" type="number" min="5" max="600" value="30" required></label>
+        <label class="mock-field"><span>Notes</span><textarea name="notes" maxlength="2000" rows="2"></textarea></label>
+      </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Add study-plan item</button></div></form></section>` : "";
+    const content = `<div class="sample-banner">${icon("shield")}<span>Plans are stored on the server and scoped to the learner. The learner, linked parent/guardian, and educators with an accepted connection can view and manage them. Educator access ends when the connection is no longer accepted.</span></div>
+      <section class="panel"><div class="mock-fields">${learnerSelector}</div></section>
+      ${selectionPanel}${createForm}
+      <section class="panel">${cardHeader(`Study plan · ${(data.plans || []).length} items`)}<div class="spec-record-list">${planRows || '<p class="empty-state">No study-plan items have been created for this learner.</p>'}</div></section>`;
+    app.innerHTML = renderShell(content, title, "SHARED CURRICULUM · ACCOUNT-PERSISTED PLANS");
+  } catch (error) {
+    if (window.location.hash.slice(1) !== routeAtStart) return;
+    app.innerHTML = renderShell(learningServiceError(error.message), title, "SHARED CURRICULUM · ACCOUNT-PERSISTED PLANS");
+  }
+}
+
 function renderPrivateStudentProfile(profile = {}, certificates = []) {
   const academic = profile.academicProfile || {};
   const subjectList = Array.isArray(academic.subjects) ? academic.subjects.join(", ") : "Not provided";
@@ -7300,14 +8226,47 @@ function renderPrivateStudentProfile(profile = {}, certificates = []) {
 
 async function handleAccountServiceForm(form) {
   const formType = form.dataset.form;
-  if (!["family-link", "account-profile", "support-request", "support-response"].includes(formType)) return false;
+  if (!["family-link", "family-curriculum-selection", "family-learner-edit", "family-learner-password", "account-profile", "family-profile-update", "student-academic-profile", "educator-profile-update",
+    "change-password", "support-request", "support-response"].includes(formType)) return false;
   const values = new FormData(form);
   const feedback = form.querySelector(".mock-feedback");
   const button = form.querySelector('button[type="submit"]');
   if (button) button.disabled = true;
   if (feedback) feedback.textContent = "Saving…";
   try {
-    if (formType === "family-link") {
+    if (formType === "family-curriculum-selection") {
+      const catalogEntryId = String(values.get("catalogEntryId") || "");
+      const payload = {
+        catalogEntryId,
+        selectedSubjects: values.getAll("selectedSubjects"),
+      };
+      if (!catalogEntryId) {
+        payload.board = String(values.get("board") || "").trim();
+        payload.curriculum = String(values.get("curriculum") || "").trim();
+        payload.grade = String(values.get("grade") || "").trim();
+        payload.academicYear = String(values.get("academicYear") || "").trim();
+        payload.subjects = String(values.get("subjects") || "").trim();
+      }
+      const saved = await edupilotApi.request(
+        `/api/family/learners/${encodeURIComponent(form.dataset.learnerId)}/curriculum-selection`,
+        { method: "PUT", body: JSON.stringify(payload) },
+      );
+      const syllabus = values.get("syllabusPdf");
+      if (syllabus instanceof File && syllabus.size > 0) {
+        if (feedback) feedback.textContent = "Curriculum saved. Uploading syllabus PDF…";
+        await edupilotApi.request(`/api/family/curriculum-selections/${encodeURIComponent(saved.selection.id)}/syllabus`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/pdf",
+            "X-Original-Name": encodeURIComponent(syllabus.name),
+          },
+          body: syllabus,
+        });
+      }
+      showDemoToast("Curriculum selection shared with the learner and connected educators.");
+      await renderAccountServicePage("family-setup");
+      return true;
+    } else if (formType === "family-link") {
       if (values.has("leaderboardOptIn") && String(values.get("leaderboardDisplayName") || "").trim().length < 2) {
         throw new Error("Choose a leaderboard display name before enabling sharing.");
       }
@@ -7347,6 +8306,40 @@ async function handleAccountServiceForm(form) {
       });
       renderFamilyAccountEmailVerificationStep(form, data);
       return true;
+    } else if (formType === "family-learner-edit") {
+      const learnerId = form.dataset.learnerId;
+      await edupilotApi.request(`/api/family/learners/${encodeURIComponent(learnerId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          name: String(values.get("name") || "").trim(),
+          relationship: String(values.get("relationship") || ""),
+          dateOfBirth: String(values.get("dateOfBirth") || ""),
+          gender: String(values.get("gender") || ""),
+          board: String(values.get("board") || "").trim(),
+          curriculum: String(values.get("curriculum") || "").trim(),
+          grade: String(values.get("grade") || "").trim(),
+          academicYear: String(values.get("academicYear") || "").trim(),
+          subjects: String(values.get("subjects") || "").trim(),
+          leaderboardOptIn: "false",
+        }),
+      });
+      if (feedback) feedback.textContent = "Learner details updated.";
+      render();
+      showDemoToast("Learner details updated.");
+      return true;
+    } else if (formType === "family-learner-password") {
+      const learnerId = form.dataset.learnerId;
+      const newPassword = String(values.get("newPassword") || "");
+      if (newPassword !== String(values.get("confirmPassword") || "")) {
+        throw new Error("New password and confirmation do not match.");
+      }
+      await edupilotApi.request(`/api/family/learners/${encodeURIComponent(learnerId)}/password`, {
+        method: "POST",
+        body: JSON.stringify({ newPassword }),
+      });
+      if (feedback) feedback.textContent = "Learner password reset.";
+      showDemoToast("Learner password reset; existing learner sessions were signed out.");
+      return true;
     } else if (formType === "account-profile") {
       const data = await edupilotApi.request("/api/auth/profile", {
         method: "PUT",
@@ -7373,6 +8366,84 @@ async function handleAccountServiceForm(form) {
       edupilotApi.setSession(updatedUser);
       if (feedback) feedback.textContent = "Account settings saved.";
       applyAcademyPreferences();
+      render();
+      return true;
+    } else if (formType === "family-profile-update") {
+      const { message } = await edupilotApi.request(`/api/auth/family-applications/${encodeURIComponent(form.dataset.applicationId)}/profile`, {
+        method: "POST",
+        body: JSON.stringify({
+          displayName: String(values.get("displayName") || "").trim(),
+          city: String(values.get("city") || "").trim(),
+          timezone: String(values.get("timezone") || "").trim(),
+          preferredLanguage: String(values.get("preferredLanguage") || ""),
+          gradeLevel: String(values.get("gradeLevel") || "").trim(),
+          profileConfirmed: values.has("profileConfirmed"),
+        }),
+      });
+      const user = currentApiUser();
+      edupilotApi.setSession({ ...user, name: String(values.get("displayName") || "").trim() });
+      showDemoToast(message);
+      render();
+      return true;
+    } else if (formType === "student-academic-profile") {
+      const profileEndpoint = form.dataset.learnerId
+        ? `/api/family/learners/${encodeURIComponent(form.dataset.learnerId)}/profile`
+        : "/api/student/profile";
+      const { message } = await edupilotApi.request(profileEndpoint, {
+        method: "PUT",
+        body: JSON.stringify({
+          dateOfBirth: String(values.get("dateOfBirth") || ""),
+          gender: String(values.get("gender") || ""),
+          board: String(values.get("board") || "").trim(),
+          curriculum: String(values.get("curriculum") || "").trim(),
+          grade: String(values.get("grade") || "").trim(),
+          academicYear: String(values.get("academicYear") || "").trim(),
+          subjects: String(values.get("subjects") || "").trim(),
+        }),
+      });
+      showDemoToast(message);
+      render();
+      return true;
+    } else if (formType === "educator-profile-update") {
+      const { user, message } = await edupilotApi.request("/api/auth/educator-profile", {
+        method: "PUT",
+        body: JSON.stringify({
+          applicationId: form.dataset.applicationId,
+          displayName: String(values.get("displayName") || "").trim(),
+          professionalTitle: String(values.get("professionalTitle") || "").trim(),
+          city: String(values.get("city") || "").trim(),
+          timezone: String(values.get("timezone") || "").trim(),
+          qualification: String(values.get("qualification") || "").trim(),
+          institution: String(values.get("institution") || "").trim(),
+          subject: String(values.get("subject") || "").trim(),
+          experienceYears: String(values.get("experienceYears") || "").trim(),
+          bio: String(values.get("bio") || "").trim(),
+        }),
+      });
+      edupilotApi.setSession({ ...currentApiUser(), ...user });
+      showDemoToast(message);
+      render();
+      return true;
+    } else if (formType === "change-password") {
+      const newPassword = String(values.get("newPassword") || "");
+      if (newPassword !== String(values.get("confirmPassword") || "")) {
+        throw new Error("New password and confirmation do not match.");
+      }
+      const { message } = await edupilotApi.request("/api/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify({
+          currentPassword: String(values.get("currentPassword") || ""),
+          newPassword,
+        }),
+      });
+      const role = sessionStorage.getItem("edupilotRole");
+      edupilotApi.setSession(null);
+      sessionStorage.removeItem("edupilotRole");
+      sessionStorage.removeItem("edupilotWorkspace");
+      window.location.hash = role === "parent" ? "parent-login"
+        : ["teacher", "tutor"].includes(role) ? "educator-login"
+          : role === "admin" ? "admin-login" : "student-login";
+      showDemoToast(message);
       render();
       return true;
     } else if (formType === "support-request") {
@@ -7513,11 +8584,12 @@ function renderEducatorOnboardingPage() {
           </form></section>`
       : `<section class="panel educator-onboarding-panel educator-pending-panel">${cardHeader(status === "approved" ? "Profile approved" : status === "rejected" ? "Profile not approved" : "Profile under review")}
           <p role="status">${status === "pending_review"
-            ? "Your educator profile is complete and your account is active."
+            ? "Your profile is complete and is waiting for an administrator decision. Educator access becomes active after approval."
             : status === "rejected"
               ? "Your educator profile was not approved. Contact your academy administrator for the review outcome."
               : "Educator application status could not be determined. Please contact an administrator."}</p>
           ${account?.educator_application_status === "rejected" && account.educator_review_note ? `<p>${escapeHtml(account.educator_review_note)}</p>` : ""}
+          ${status === "rejected" ? `<button class="button button-primary" type="button" data-action="resubmit-educator-profile" data-application-id="${escapeHtml(applicationId || "")}">Resubmit profile for review</button>` : ""}
           <button class="secondary-button" type="button" data-action="logout">Log out</button></section>`;
   const title = status === "profile_incomplete" ? "Complete educator profile"
     : status === "pending_phone_verification" ? "Phone verification"
@@ -7692,6 +8764,141 @@ async function renderContentIntakePage(route) {
   }
 }
 
+async function renderAdminOperationsPage(route) {
+  const app = document.querySelector("#app");
+  const account = currentApiUser();
+  const titles = {
+    "finance-reconciliation": "Payment reconciliation",
+    "refund-admin": "Refund administration",
+    "access-admin": "Access administration",
+    "safety-review": "Safety report and review",
+  };
+  const title = titles[route];
+  if (!account) {
+    app.innerHTML = renderShell('<section class="panel"><h2>Sign in to continue</h2><p>These operational records require an authorized account.</p><a class="button button-primary" href="#login">Sign in</a></section>', title, "RESTRICTED OPERATIONAL RECORDS");
+    return;
+  }
+  const allowed = route === "safety-review"
+    || (route === "access-admin" && ["admin", "system"].includes(account.role))
+    || (["finance-reconciliation", "refund-admin"].includes(route) && ["finance", "admin", "system"].includes(account.role));
+  if (!allowed) {
+    app.innerHTML = renderShell('<section class="panel"><h2>Authorized access required</h2><p>Your account does not have permission to view this operational workspace.</p></section>', title, "RESTRICTED OPERATIONAL RECORDS");
+    return;
+  }
+  app.innerHTML = renderShell(renderLoadingPanel("Loading current records…"), title, "LIVE POSTGRESQL RECORDS · AUTHORIZED ACCESS");
+  try {
+    let content = "";
+    if (route === "finance-reconciliation") {
+      const data = await edupilotApi.request("/api/finance/reconciliation");
+      const invoices = data.invoices.map((invoice) => {
+        const latestReview = invoice.reconciliation_decision
+          ? `<p class="field-hint">Latest review: ${escapeHtml(invoice.reconciliation_decision.replaceAll("_", " "))} · ${escapeHtml(invoice.reconciliation_note)} · ${escapeHtml(invoice.reviewer_name || "Finance")} · ${new Date(invoice.reconciled_at).toLocaleString()}</p>`
+          : '<p class="field-hint">No reconciliation review recorded.</p>';
+        const canVerify = invoice.status === "pending_manual" && invoice.payment_reference;
+        const reviewForm = `<form class="mock-form" data-form="operations-finance-review" data-invoice-id="${escapeHtml(invoice.id)}">
+          <div class="mock-fields">
+            <label class="mock-field"><span>Reconciliation outcome</span><select name="decision" required><option value="matched">Reference matched</option><option value="unmatched">Reference did not match</option><option value="needs_follow_up">Needs follow-up</option></select></label>
+            <label class="mock-field"><span>Finance note</span><textarea name="note" rows="2" maxlength="1000" required></textarea></label>
+          </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save reconciliation review</button></div>
+        </form>`;
+        return `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(invoice.invoice_ref)} · ${escapeHtml(invoice.plan)}</span><h2>${escapeHtml(invoice.customer_name)}</h2></div><span class="status-chip ${demoStatusClass(invoice.status)}">${escapeHtml(invoice.status.replaceAll("_", " "))}</span></div>
+          <p>${escapeHtml(formatPublicPlanPrice(invoice.amount_paisa, invoice.currency))} · Invoice created ${new Date(invoice.created_at).toLocaleString()}</p>
+          <p>Customer transfer reference: <strong>${escapeHtml(invoice.payment_reference || "Not submitted")}</strong></p>
+          ${invoice.manual_reference ? `<p>Finance verification note: ${escapeHtml(invoice.manual_reference)}</p>` : ""}
+          ${latestReview}${reviewForm}
+          ${canVerify ? `<button class="secondary-button" type="button" data-action="finance-manual-verify" data-invoice-id="${escapeHtml(invoice.id)}">Verify transfer and activate plan</button>` : ""}
+        </article>`;
+      }).join("");
+      content = `<div class="sample-banner">${icon("shield")}<span>Only actual invoices are listed. Reconciliation notes are audited staff decisions; matching a reference does not move funds. Manual verification separately records a one-month plan and requires independent transfer verification.</span></div>
+        <section class="learning-review-list">${invoices || '<section class="panel"><h2>No invoices to reconcile</h2><p>Invoices from non-demo accounts in this organization will appear here.</p></section>'}</section>`;
+    } else if (route === "refund-admin") {
+      const data = await edupilotApi.request("/api/refunds");
+      const refunds = data.refunds.map((refund) => `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(refund.request_ref)} · ${escapeHtml(refund.invoice_ref)}</span><h2>${escapeHtml(refund.requester_name)} · ${escapeHtml(refund.plan)}</h2></div><span class="status-chip ${demoStatusClass(refund.status)}">${escapeHtml(refund.status)}</span></div>
+        <p>${escapeHtml(formatPublicPlanPrice(refund.amount_paisa, refund.currency))} · Requested ${new Date(refund.created_at).toLocaleString()}</p>
+        <p><strong>Customer reason:</strong> ${escapeHtml(refund.reason)}</p>
+        ${refund.finance_note ? `<p><strong>Finance decision note:</strong> ${escapeHtml(refund.finance_note)}</p>` : ""}
+        ${refund.status === "pending" ? `<form class="mock-form" data-form="operations-refund-decision" data-refund-id="${escapeHtml(refund.id)}"><div class="mock-fields">
+          <label class="mock-field"><span>Decision</span><select name="status"><option value="approved">Approve request</option><option value="declined">Decline request</option></select></label>
+          <label class="mock-field"><span>Finance decision note</span><textarea name="financeNote" rows="2" maxlength="1000" required></textarea></label>
+        </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save decision</button></div></form>` : ""}
+      </article>`).join("");
+      content = `<div class="sample-banner">${icon("shield")}<span>These are real customer refund requests and recorded finance decisions. Approving or declining records a decision only; no payment provider is connected to issue or settle a refund.</span></div>
+        <section class="learning-review-list">${refunds || '<section class="panel"><h2>No refund requests</h2><p>Customer requests in this organization will appear here.</p></section>'}</section>`;
+    } else if (route === "access-admin") {
+      const [data, educatorData] = await Promise.all([
+        edupilotApi.request("/api/access/users"),
+        edupilotApi.request("/api/educator-applications"),
+      ]);
+      const users = data.users.map((user) => `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(user.email)}</span><h2>${escapeHtml(user.name)}</h2></div><span class="status-chip status-complete">${escapeHtml(user.account_approval_status.replaceAll("_", " "))}</span></div>
+        <p>Current access: ${escapeHtml(user.role)}${user.secondary_role ? ` + ${escapeHtml(user.secondary_role)}` : ""}${["teacher", "tutor"].includes(user.role) ? ` · Educator approval: ${escapeHtml(user.educator_approval_status)}` : ""} · Account: ${user.is_active ? "Active" : "Deactivated"}</p>
+        ${user.id === account.id ? "" : `<button class="secondary-button" type="button" data-action="toggle-user-active" data-user-id="${escapeHtml(user.id)}" data-next-active="${String(!user.is_active)}">${user.is_active ? "Deactivate account" : "Reactivate account"}</button>`}
+        ${account.role === "system" ? `<form class="mock-form" data-form="operations-access-role" data-user-id="${escapeHtml(user.id)}"><div class="mock-fields">
+          <label class="mock-field"><span>Primary role</span><select name="role" required>${["student", "parent", "teacher", "tutor", "finance", "content", "admin"].map((role) => `<option value="${role}" ${role === user.role ? "selected" : ""}>${role}</option>`).join("")}</select></label>
+          <label class="mock-field"><span>Additional educator workspace</span><select name="secondaryRole"><option value="">None</option>${["teacher", "tutor"].map((role) => `<option value="${role}" ${role === user.secondary_role ? "selected" : ""}>${role}</option>`).join("")}</select></label>
+        </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Update access</button></div></form>` : ""}
+      </article>`).join("");
+      const educatorApplications = educatorData.applications.map((application) => {
+        const profile = application.professional_profile || {};
+        const reviewForm = application.status === "pending_review"
+          ? `<form class="mock-form" data-form="educator-review" data-application-id="${escapeHtml(application.id)}"><div class="mock-fields">
+              <label class="mock-field"><span>Decision</span><select name="status"><option value="approved">Approve educator</option><option value="rejected">Reject / request changes</option></select></label>
+              <label class="mock-field"><span>Review note</span><textarea name="reviewNote" rows="2" maxlength="1000" placeholder="Required when rejecting"></textarea></label>
+            </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save educator decision</button></div></form>`
+          : `<p class="report-copy">${escapeHtml(application.review_note || "No review note.")}</p>`;
+        return `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(application.role)} · ${escapeHtml(application.email)}</span><h3>${escapeHtml(application.name)}</h3></div><span class="status-chip ${application.status === "approved" ? "status-complete" : application.status === "rejected" ? "status-locked" : "status-progress"}">${escapeHtml(application.status.replaceAll("_", " "))}</span></div>
+          <p>${escapeHtml(profile.professionalTitle || "Educator")} · ${escapeHtml(application.subject_specialization || "Subject not provided")} · ${escapeHtml(application.qualification || "Qualification not provided")}</p>
+          <p>${escapeHtml(profile.bio || "No profile biography provided.")}</p>${reviewForm}</article>`;
+      }).join("");
+      const canCreateStudents = ["admin", "system"].includes(account.role);
+      content = `<div class="sample-banner">${icon("shield")}<span>Approved accounts in your authorized organization are listed below. Administrator role management is limited to the real Super Admin. Account activation and educator decisions are audited; deactivation revokes all active sessions.</span></div>
+        ${canCreateStudents ? `<section class="panel">${cardHeader("Create a student account")}<p class="report-copy">Create an account for a student. The learner must verify their email and complete their profile before access becomes active. Do not enter a password on behalf of someone without authorization.</p>
+          <form class="mock-form" data-form="admin-create-student"><div class="mock-fields">
+            <label class="mock-field"><span>Student name</span><input name="name" maxlength="100" required></label>
+            <label class="mock-field"><span>Student email</span><input name="email" type="email" maxlength="254" required></label>
+            <label class="mock-field"><span>Temporary password</span><input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
+            ${account.role === "system" ? '<label class="mock-field"><span>Organization ID</span><input name="tenantId" type="number" min="1" value="1" required></label>' : ""}
+            <label class="mock-check"><input type="checkbox" name="authorizationConfirmed" required><span>I confirm I am authorized to create this student account.</span></label>
+          </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Create student</button></div></form></section>` : ""}
+        <section class="panel">${cardHeader(`Educator approval requests · ${educatorData.applications.filter((item) => item.status === "pending_review").length}`)}<div class="learning-review-list">${educatorApplications || '<p class="empty-state">No completed educator profiles are waiting for review.</p>'}</div></section>
+        <section class="learning-review-list">${users || '<section class="panel"><h2>No eligible accounts</h2><p>Non-demo accounts in this organization will appear here.</p></section>'}</section>`;
+    } else {
+      const data = await edupilotApi.request("/api/safety/cases");
+      const cases = data.cases.map((item) => {
+        const history = data.canReview && item.history.length
+          ? `<details><summary>Review history (${item.history.length})</summary><div class="spec-record-list">${item.history.map((entry) => renderHomeOperationsRecord(
+            entry.status.replaceAll("_", " "),
+            `${entry.note} · ${entry.reviewerName} · ${new Date(entry.createdAt).toLocaleString()}`,
+            "Recorded",
+          )).join("")}</div></details>`
+          : "";
+        const reviewForm = data.canReview ? `<form class="mock-form" data-form="operations-safety-review" data-case-id="${escapeHtml(item.id)}"><div class="mock-fields">
+          <label class="mock-field"><span>Case status</span><select name="status">${[["open", "Open"], ["in_review", "In review"], ["referred", "Referred to designated lead"], ["resolved", "Resolved"], ["closed", "Closed"]].map(([value, label]) => `<option value="${value}" ${item.status === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+          <label class="mock-field"><span>Private reviewer note</span><textarea name="reviewerNote" rows="3" maxlength="2000" required>${escapeHtml(item.reviewer_note || "")}</textarea></label>
+        </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save triage update</button></div></form>` : "";
+        return `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">Case ${escapeHtml(item.id)} · ${escapeHtml(item.category)}</span><h2>${data.canReview ? escapeHtml(item.reporter_name) : "Your report"}</h2></div><span class="status-chip ${item.priority === "urgent" ? "status-progress" : "status-locked"}">${escapeHtml(item.priority)} · ${escapeHtml(item.status.replaceAll("_", " "))}</span></div>
+          <p>${escapeHtml(item.details)}</p>${item.people_involved ? `<p><strong>People involved:</strong> ${escapeHtml(item.people_involved)}</p>` : ""}
+          <small>Submitted ${new Date(item.created_at).toLocaleString()}${item.reviewer_name && data.canReview ? ` · Last reviewer ${escapeHtml(item.reviewer_name)}` : ""}</small>
+          ${data.canReview && item.reviewer_note ? `<p><strong>Latest private note:</strong> ${escapeHtml(item.reviewer_note)}</p>` : ""}${history}${reviewForm}
+        </article>`;
+      }).join("");
+      const reportForm = `<section class="panel"><h2>Submit a safety or content concern</h2><p>Reports are visible to you and authorized Super Admin reviewers. Do not include unnecessary sensitive details. This is not an emergency service; for immediate danger, contact a trusted adult and local emergency services.</p>
+        <form class="mock-form" data-form="operations-safety-report"><div class="mock-fields">
+          <label class="mock-field"><span>Concern type</span><select name="category" required>${["Safety concern", "Harassment or bullying", "Unsafe learning content", "Privacy concern", "Other safeguarding concern"].map((value) => `<option>${value}</option>`).join("")}</select></label>
+          <label class="mock-field"><span>Review priority</span><select name="priority"><option value="standard">Standard</option><option value="urgent">Urgent · prioritize human review</option></select></label>
+          <label class="mock-field"><span>People involved (optional)</span><input name="peopleInvolved" maxlength="180"></label>
+          <label class="mock-field"><span>What happened?</span><textarea name="details" rows="4" maxlength="2000" required></textarea></label>
+        </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Submit private report</button></div></form></section>`;
+      content = `${reportForm}<div class="sample-banner">${icon("shield")}<span>Case records are private, persisted in PostgreSQL, and available only to the reporter and the real Super Admin. Urgent prioritization notifies reviewers; it does not contact an emergency or external safeguarding service.</span></div>
+        <section class="learning-review-list">${cases || `<section class="panel"><h2>${data.canReview ? "No cases awaiting review" : "No reports submitted"}</h2><p>${data.canReview ? "Submitted safety reports will appear here for human review." : "Reports you submit will be listed here."}</p></section>`}</section>`;
+    }
+    if (window.location.hash.slice(1) !== route) return;
+    app.innerHTML = renderShell(content, title, "LIVE CASES · HUMAN REVIEW · NO EXTERNAL PAYMENT OR ESCALATION");
+  } catch (error) {
+    if (window.location.hash.slice(1) !== route) return;
+    app.innerHTML = renderShell(`<section class="panel"><h2>Unable to load operational records</h2><p role="alert">${escapeHtml(error.message)}</p><button class="secondary-button" type="button" data-action="reload-workspace">Try again</button></section>`, title, "LIVE POSTGRESQL RECORDS");
+  }
+}
+
 async function renderHomeLegacyRecordsPage(route) {
   const app = document.querySelector("#app");
   const kind = route === "home-legacy-assignments" ? "assignment" : "exam";
@@ -7792,7 +8999,7 @@ async function renderSchoolworkPage(route) {
 }
 
 const academyOperationalRoutes = new Set([
-  "tutor-dashboard", "tutor-roster", "tutor-scheduling", "rubric-workspace",
+  "tutor-dashboard", "tutor-roster", "tutor-scheduling", "rubric-workspace", "educator-studio",
   "curriculum-catalog", "question-bank", "question-editor", "assessment-blueprint",
   "assessment-studio", "academy-overview", "enrollment-admin", "tutor-assignments",
 ]);
@@ -7802,6 +9009,7 @@ const academyOperationalTitles = {
   "tutor-roster": "Educator roster",
   "tutor-scheduling": "Tutor class scheduling",
   "rubric-workspace": "Educator review workspace",
+  "educator-studio": "Educator teaching studio",
   "curriculum-catalog": "Curriculum objectives",
   "question-bank": "Question bank",
   "question-editor": "Question editor",
@@ -7865,7 +9073,57 @@ async function renderAcademyOperationsPage(route) {
     let content = "";
     const role = account.role;
     const userId = account.id;
-    if (route === "tutor-scheduling") {
+    if (route === "educator-studio") {
+      const [rosterData, coursesData, schoolworkData] = await Promise.all([
+        edupilotApi.request("/api/learning/roster"),
+        edupilotApi.request("/api/schoolwork/courses"),
+        edupilotApi.request("/api/schoolwork?kind=assignment"),
+      ]);
+      const roster = rosterData.roster;
+      const courses = coursesData.courses.filter((course) => course.enrolled_learners > 0);
+      const learners = [...new Map(roster.map((learner) => [learner.learner_id, learner])).values()];
+      const courseOptions = courses.map((course) =>
+        `<option value="${escapeHtml(course.id)}">${escapeHtml(course.title)} · ${escapeHtml(course.subject)} · ${course.enrolled_learners} learner${course.enrolled_learners === 1 ? "" : "s"}</option>`,
+      ).join("");
+      const learnerOptions = learners.map((learner) =>
+        `<option value="${escapeHtml(learner.learner_id)}" data-course-id="${escapeHtml(learner.course_id)}">${escapeHtml(learner.learner_name)} · ${escapeHtml(learner.course_title)}</option>`,
+      ).join("");
+      const guardianCourseOptions = courses.map((course) =>
+        `<option value="${escapeHtml(course.id)}" ${String(course.id) === String(learners[0]?.course_id) ? "selected" : ""}>${escapeHtml(course.title)} · ${escapeHtml(course.subject)}</option>`,
+      ).join("");
+      const assignments = [...new Map(schoolworkData.items.map((item) => [item.id, item])).values()];
+      const submitted = schoolworkData.items.filter((item) => item.submission_status === "submitted");
+      const assignmentRows = assignments.map((item) => {
+        const submissionCount = schoolworkData.items.filter((row) => row.id === item.id && row.submission_id).length;
+        return `<article class="spec-record"><span class="spec-record-mark">${icon("clipboard")}</span><span class="spec-record-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.course_title)} · due ${escapeHtml(formatSchoolworkDate(item.due_at))} · ${submissionCount} submission${submissionCount === 1 ? "" : "s"}</small></span><a class="secondary-button" href="#assignments-hub">Open assignment hub ${icon("arrow")}</a></article>`;
+      }).join("");
+      const createAssignment = courses.length
+        ? `<section class="panel"><h2>Publish an assignment</h2><p>Publishing makes this assignment available to approved learners enrolled in the selected course and notifies linked guardians in-app.</p>
+          <form class="mock-form" data-form="schoolwork-create" data-kind="assignment"><div class="mock-fields">
+            <label class="mock-field"><span>Assigned course</span><select name="courseId" required>${courseOptions}</select></label>
+            <label class="mock-field"><span>Assignment title</span><input name="title" maxlength="180" required></label>
+            <label class="mock-field"><span>Instructions</span><textarea name="description" rows="3" maxlength="4000"></textarea></label>
+            <label class="mock-field"><span>Due date and time</span><input name="dueAt" type="datetime-local" required></label>
+            <label class="mock-field"><span>Maximum points</span><input name="maxScore" type="number" min="1" max="1000" value="100" required></label>
+            <label class="mock-field"><span>Rubric criteria · one per line as criterion | points</span><textarea name="rubricCriteria" rows="3" placeholder="Accuracy | 60&#10;Explanation | 40"></textarea><small class="field-hint">Point values must total the maximum score. Leave blank for one overall-quality criterion.</small></label>
+          </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Publish assignment</button></div></form></section>`
+        : '<section class="panel"><h2>No assigned course is ready</h2><p>Published courses assigned to you with enrolled learners will appear here before you can publish work.</p></section>';
+      const guardianMessageForm = learners.length && ["teacher", "tutor", "admin"].includes(role)
+        ? `<section class="panel"><h2>Send an in-app guardian message</h2><p>The message goes only to approved, actively linked guardians for a learner in your assigned course. No email or SMS is sent.</p>
+          <form class="mock-form" data-form="educator-guardian-message"><div class="mock-fields">
+            <label class="mock-field"><span>Learner</span><select name="learnerId" required>${learnerOptions}</select></label>
+            <label class="mock-field"><span>Course context</span><select name="courseId" data-educator-guardian-course required>${guardianCourseOptions}</select></label>
+            <label class="mock-field"><span>Message</span><textarea name="message" rows="3" maxlength="500" required></textarea></label>
+          </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Send to linked guardians</button></div></form></section>`
+        : "";
+      content = `<div class="sample-banner">${icon("shield")}<span>Roster, published assignments, submissions, and reviews below come from your assigned course records. Assignment publishing and written feedback notify learners and linked guardians in-app. Course materials are authored in the course studio; drafts require authorized publication before learners can access them.</span></div>
+        <div class="spec-stats"><article class="spec-stat-card"><strong>${learners.length}</strong><small>Assigned learners</small></article><article class="spec-stat-card"><strong>${assignments.length}</strong><small>Published assignments</small></article><article class="spec-stat-card"><strong>${submitted.length}</strong><small>Submissions awaiting review</small></article></div>
+        <section class="panel"><h2>Teaching actions</h2><div class="spec-record-actions"><a class="secondary-button" href="#study-plan">Manage connected learner study plans ${icon("arrow")}</a><a class="secondary-button" href="#academic-studio">Create course material ${icon("arrow")}</a><a class="secondary-button" href="#tutor-scheduling">Schedule a class ${icon("arrow")}</a><a class="secondary-button" href="#rubric-workspace">Review written work ${icon("arrow")}</a><a class="secondary-button" href="#marking-queue">Review assessment attempts ${icon("arrow")}</a></div></section>
+        ${createAssignment}${guardianMessageForm}
+        <section class="panel">${cardHeader("Assigned learner roster")}<div class="spec-record-list">${learners.map((learner) => `<article class="spec-record"><span class="spec-record-mark">${icon("users")}</span><span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${escapeHtml(learner.course_title)} · ${escapeHtml(learner.subject)} · ${escapeHtml(learner.grade)}</small></span>${academyStatusChip(learner.enrollment_status)}</article>`).join("") || '<p class="empty-state">No learners are enrolled in your assigned courses yet.</p>'}</div></section>
+        <section class="panel">${cardHeader("Published assignments")}<div class="spec-record-list">${assignmentRows || '<p class="empty-state">Published assignments for your courses will appear here.</p>'}</div></section>
+        <section class="panel">${cardHeader("Written work awaiting feedback")}<div class="schoolwork-record-list">${submitted.map((item) => renderSchoolworkItem(item, role)).join("") || '<p class="empty-state">No submitted assignment work is waiting for review.</p>'}</div></section>`;
+    } else if (route === "tutor-scheduling") {
       await refreshLiveClasses();
       const livePage = renderLiveLearningPage("live-classes");
       content = livePage?.content ?? '<section class="panel"><h2>Unable to load class schedule</h2></section>';
@@ -8208,6 +9466,29 @@ async function handleSchoolworkForm(form) {
   }
 }
 
+async function handleEducatorGuardianMessage(form) {
+  const feedback = form.querySelector(".mock-feedback");
+  const button = form.querySelector('button[type="submit"]');
+  const values = new FormData(form);
+  if (button) button.disabled = true;
+  if (feedback) feedback.textContent = "Sending in-app message…";
+  try {
+    const result = await edupilotApi.request("/api/learning/guardian-messages", {
+      method: "POST",
+      body: JSON.stringify({
+        courseId: String(values.get("courseId") || ""),
+        learnerId: Number(values.get("learnerId")),
+        message: String(values.get("message") || "").trim(),
+      }),
+    });
+    showDemoToast(`In-app message delivered to ${result.recipientCount} linked guardian${result.recipientCount === 1 ? "" : "s"}.`);
+    render();
+  } catch (error) {
+    if (feedback) feedback.textContent = error.message;
+    if (button) button.disabled = false;
+  }
+}
+
 function render() {
   const app = document.querySelector("#app");
   const route = window.location.hash.slice(1) || "splash";
@@ -8263,7 +9544,7 @@ function render() {
     window.location.hash = "educator-forgot";
     return;
   }
-  if (["splash", "login", "home-login", "student-login", "parent-login", "educator-login", "admin-login", "student-forgot", "parent-forgot", "educator-forgot", "admin-forgot", "signup", "admin-signup", "forgot"].includes(route)) {
+  if (["splash", "login", "home-login", "student-login", "student-verify", "parent-login", "educator-login", "admin-login", "student-forgot", "parent-forgot", "educator-forgot", "admin-forgot", "signup", "admin-signup", "forgot"].includes(route)) {
     document.body.classList.remove("menu-open");
     app.innerHTML = renderAuth(route);
     if (route === "signup") sessionStorage.removeItem("edupilotPendingEducatorApplication");
@@ -8273,6 +9554,10 @@ function render() {
   }
   if (["family-setup", "account-profile", "notifications", "support"].includes(route)) {
     void renderAccountServicePage(route);
+    return;
+  }
+  if (route === "study-plan" && ["parent", "student", "teacher", "tutor"].includes(account?.role)) {
+    void renderFamilyStudyPlanService();
     return;
   }
   if (route === "leaderboard" && account && account.role !== "student") {
@@ -8397,6 +9682,10 @@ function render() {
     app.innerHTML = renderShell(homePage.content, homePage.title, homePage.subtitle);
     return;
   }
+  if (["finance-reconciliation", "refund-admin", "access-admin", "safety-review"].includes(route)) {
+    void renderAdminOperationsPage(route);
+    return;
+  }
   if (route === "school-admin-settings" && account?.role === "system") void loadPublicSiteAdmin();
   const homeOperationsPage = renderHomeOperationsPage(route);
   if (homeOperationsPage) {
@@ -8436,7 +9725,7 @@ function render() {
   }
   if (route === "ai-assistant-lab") {
     const screen = specScreenByRoute[route];
-    app.innerHTML = renderShell(renderAIAssistantLabPage(), screen?.title ?? "AI learning assistant", "LIVE AI SERVICE");
+    app.innerHTML = renderShell(renderAIAssistantLabPage(), screen?.title ?? "AI learning assistant", "SCRIPTED ASSISTANT PREVIEW · NO AI MODEL");
     return;
   }
   if (route === "learning-experience-hub") {
@@ -8468,7 +9757,11 @@ function render() {
   };
   if (advancedPages[route]) {
     const screen = specScreenByRoute[route];
-    app.innerHTML = renderShell(advancedPages[route](), screen?.title ?? pageTitles[route], "INTERACTIVE SESSION DEMO · FICTIONAL DATA");
+    app.innerHTML = renderShell(renderLoadingPanel("Loading live workspace records…"), screen?.title ?? pageTitles[route], "ACCOUNT-PERSISTED WORKSPACE · LIVE UPDATES");
+    void hydrateAdvancedFeatureRecords(route).finally(() => {
+      if (window.location.hash.slice(1) !== route) return;
+      app.innerHTML = renderShell(advancedPages[route](), screen?.title ?? pageTitles[route], "ACCOUNT-PERSISTED WORKSPACE · LIVE UPDATES");
+    });
     return;
   }
   if (route === "screen-index") {
@@ -8586,6 +9879,14 @@ function startLocalExamCountdown(output, expiresAt) {
 }
 
 document.addEventListener("input", (event) => {
+  const curriculumSearch = event.target.closest('[data-action="filter-family-curricula"]');
+  if (curriculumSearch) {
+    const query = curriculumSearch.value.trim().toLocaleLowerCase();
+    curriculumSearch.form?.querySelectorAll('select[name="catalogEntryId"] option').forEach((option) => {
+      option.hidden = Boolean(query) && !option.textContent.toLocaleLowerCase().includes(query);
+    });
+    return;
+  }
   const search = event.target.closest("[data-live-student-search]");
   if (!search) return;
   const query = search.value.trim().toLocaleLowerCase();
@@ -8595,6 +9896,28 @@ document.addEventListener("input", (event) => {
 });
 
 document.addEventListener("change", (event) => {
+  const curriculumSelect = event.target.closest('form[data-form="family-curriculum-selection"] select[name="catalogEntryId"]');
+  if (curriculumSelect) {
+    const selectedId = curriculumSelect.value;
+    for (const group of curriculumSelect.form.querySelectorAll("[data-family-curriculum-subjects]")) {
+      const active = group.dataset.familyCurriculumSubjects === selectedId;
+      group.hidden = !active;
+      group.disabled = !active;
+      if (!active) group.querySelectorAll('input[name="selectedSubjects"]').forEach((checkbox) => { checkbox.checked = false; });
+    }
+    const customFields = curriculumSelect.form.querySelector("[data-family-custom-curriculum]");
+    if (customFields) {
+      customFields.hidden = Boolean(selectedId);
+      customFields.disabled = Boolean(selectedId);
+    }
+    return;
+  }
+  const studyPlanLearner = event.target.closest('[data-action="choose-study-plan-learner"]');
+  if (studyPlanLearner) {
+    sessionStorage.setItem("edupilotStudyPlanLearnerId", studyPlanLearner.value);
+    void renderFamilyStudyPlanService();
+    return;
+  }
   const batchSelect = event.target.closest("[data-live-batch-select]");
   if (!batchSelect) return;
   const batch = liveBatchesCache.find((item) => item.id === batchSelect.value);
@@ -8604,7 +9927,56 @@ document.addEventListener("change", (event) => {
   });
 });
 
+document.addEventListener("change", (event) => {
+  const learnerSelect = event.target.closest('form[data-form="educator-guardian-message"] select[name="learnerId"]');
+  if (!learnerSelect) return;
+  const courseSelect = learnerSelect.form.querySelector("[data-educator-guardian-course]");
+  const courseId = learnerSelect.selectedOptions[0]?.dataset.courseId;
+  if (courseSelect && courseId && [...courseSelect.options].some((option) => option.value === courseId)) {
+    courseSelect.value = courseId;
+  }
+});
+
 document.addEventListener("click", async (event) => {
+  const openFamilyStudyPlan = event.target.closest('[data-action="open-family-study-plan"]');
+  if (openFamilyStudyPlan) {
+    sessionStorage.setItem("edupilotStudyPlanLearnerId", openFamilyStudyPlan.dataset.learnerId);
+    window.location.hash = "study-plan";
+    return;
+  }
+  const archiveCurriculum = event.target.closest('[data-action="archive-family-curriculum"]');
+  if (archiveCurriculum) {
+    if (!window.confirm("Archive this selected curriculum? Existing study plans and syllabus records will be retained.")) return;
+    archiveCurriculum.disabled = true;
+    try {
+      await edupilotApi.request(`/api/family/curriculum-selections/${encodeURIComponent(archiveCurriculum.dataset.selectionId)}`, {
+        method: "DELETE",
+      });
+      await renderAccountServicePage("family-setup");
+      showDemoToast("Curriculum archived; linked study-plan history is retained.");
+    } catch (error) {
+      archiveCurriculum.disabled = false;
+      showDemoToast(error.message);
+    }
+    return;
+  }
+  const deleteStudyPlan = event.target.closest('[data-action="delete-study-plan"]');
+  if (deleteStudyPlan) {
+    if (!window.confirm("Delete this study-plan item?")) return;
+    deleteStudyPlan.disabled = true;
+    try {
+      await edupilotApi.request(`/api/learning/study-plans/${encodeURIComponent(deleteStudyPlan.dataset.planId)}`, {
+        method: "DELETE",
+      });
+      sessionStorage.setItem("edupilotStudyPlanLearnerId", deleteStudyPlan.dataset.learnerId);
+      await renderFamilyStudyPlanService();
+      showDemoToast("Study-plan item deleted.");
+    } catch (error) {
+      deleteStudyPlan.disabled = false;
+      showDemoToast(error.message);
+    }
+    return;
+  }
   const passwordToggle = event.target.closest('[data-action="toggle-password"]');
   if (passwordToggle) {
     const input = passwordToggle.closest(".password-input-wrap")?.querySelector("[data-password-input]");
@@ -9114,6 +10486,38 @@ document.addEventListener("click", async (event) => {
     showDemoToast("Fictional analytics CSV exported locally.");
     return;
   }
+  if (action === "export-platform-architecture") {
+    downloadDemoJson("edupilot-platform-architecture.json", {
+      generatedAt: new Date().toISOString(),
+      notice: "Deployment-independent local architecture snapshot; infrastructure is not provisioned.",
+      route: "platform-architecture",
+      application: "Node.js, Express, browser UI and PostgreSQL",
+      status: "Preview",
+    });
+    showDemoToast("Architecture snapshot downloaded.");
+    return;
+  }
+  if (action === "export-development-roadmap") {
+    downloadDemoJson("edupilot-development-roadmap.json", {
+      generatedAt: new Date().toISOString(),
+      notice: "Implementation status snapshot; not a funded or scheduled roadmap.",
+      route: "development-roadmap",
+      phases: 12,
+      status: "Local repository phases",
+    });
+    showDemoToast("Roadmap snapshot downloaded.");
+    return;
+  }
+  if (action === "export-screen-directory") {
+    downloadDemoJson("edupilot-screen-directory.json", {
+      generatedAt: new Date().toISOString(),
+      notice: "UI navigation manifest; routes marked demo or local service may require account access.",
+      count: screenCatalog.length,
+      screens: screenCatalog.map(([id, area, title, route, audience]) => ({ id, area, title, route, audience })),
+    });
+    showDemoToast("Screen directory downloaded.");
+    return;
+  }
   if (action === "export-learning-passport") {
     const learning = readLearningDemoState();
     const advanced = readAdvancedFeatureState();
@@ -9391,7 +10795,7 @@ document.addEventListener("click", async (event) => {
       if (output) output.innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
     }
   }
-  if (action === "verify-manual-invoice") {
+  if (action === "verify-manual-invoice" || action === "finance-manual-verify") {
     const invoiceId = actionButton?.dataset.invoiceId;
     if (!invoiceId || !window.confirm("Confirm you have independently verified the JazzCash transfer. This will mark the invoice paid and create a one-month active plan record.")) return;
     actionButton.disabled = true;
@@ -9401,6 +10805,10 @@ document.addEventListener("click", async (event) => {
         body: JSON.stringify({ status: "paid_manual", manualReference: "JazzCash transfer verified by Finance" }),
       });
       showDemoToast("Transfer verified; the one-month plan record is active.");
+      if (window.location.hash.slice(1) === "finance-reconciliation") {
+        await renderAdminOperationsPage("finance-reconciliation");
+        return;
+      }
       const data = await edupilotApi.request("/api/invoices");
       const output = document.getElementById("local-finance-output");
       if (output) output.innerHTML = renderFinanceInvoices(data.invoices);
@@ -9476,6 +10884,75 @@ document.addEventListener("click", async (event) => {
     } catch (error) {
       showDemoToast(`Notification update failed: ${error.message}`);
     }
+    if (action === "toggle-user-active") {
+      const userId = String(actionButton.dataset.userId || "");
+      const isActive = actionButton.dataset.nextActive === "true";
+      const actionLabel = isActive ? "reactivate" : "deactivate";
+      if (!userId || !window.confirm(`Confirm you want to ${actionLabel} this account?`)) return;
+      actionButton.disabled = true;
+      try {
+        const result = await edupilotApi.request(`/api/access/users/${encodeURIComponent(userId)}/status`, {
+          method: "PATCH",
+          body: JSON.stringify({ isActive }),
+        });
+        showDemoToast(result.message);
+        await renderAdminOperationsPage("access-admin");
+      } catch (error) {
+        showDemoToast(`Account status could not be changed: ${error.message}`);
+        actionButton.disabled = false;
+      }
+      return;
+    }
+    if (action === "toggle-family-learner-active") {
+      const learnerId = String(actionButton.dataset.learnerId || "");
+      const isActive = actionButton.dataset.nextActive === "true";
+      if (!learnerId || !window.confirm(`${isActive ? "Reactivate" : "Deactivate"} this learner's sign-in account?`)) return;
+      actionButton.disabled = true;
+      try {
+        const { message } = await edupilotApi.request(
+          `/api/family/learners/${encodeURIComponent(learnerId)}/status`,
+          { method: "PATCH", body: JSON.stringify({ isActive }) },
+        );
+        showDemoToast(message);
+        render();
+      } catch (error) {
+        showDemoToast(`Learner account status could not be changed: ${error.message}`);
+        actionButton.disabled = false;
+      }
+      return;
+    }
+  }
+  if (action === "set-family-learner-status") {
+    const learnerId = String(actionButton.dataset.learnerId || "");
+    const active = actionButton.dataset.active === "true";
+    if (!learnerId) return;
+    const confirmation = active
+      ? "Reactivate this learner account?"
+      : "Deactivate this learner account? It will be signed out and cannot log in until reactivated.";
+    if (!window.confirm(confirmation)) return;
+    try {
+      await edupilotApi.request(`/api/family/learners/${encodeURIComponent(learnerId)}/status`, {
+        method: "PATCH",
+        body: JSON.stringify({ active }),
+      });
+      render();
+      showDemoToast(active ? "Learner account reactivated." : "Learner account deactivated.");
+    } catch (error) {
+      showDemoToast(error.message);
+    }
+    return;
+  }
+  if (action === "cancel-family-learner-application") {
+    const applicationId = String(actionButton.dataset.applicationId || "");
+    if (!applicationId || !window.confirm("Cancel this pending learner account application and remove the linked account?")) return;
+    try {
+      await edupilotApi.request(`/api/family/learner-applications/${encodeURIComponent(applicationId)}`, { method: "DELETE" });
+      render();
+      showDemoToast("Pending learner account cancelled.");
+    } catch (error) {
+      showDemoToast(error.message);
+    }
+    return;
   }
   if (action === "unlink-family-learner") {
     const learnerId = String(actionButton.dataset.learnerId || "");
@@ -9503,6 +10980,67 @@ document.addEventListener("click", async (event) => {
     sessionStorage.removeItem("edupilotWorkspace");
     lastWorkspaceArea = "Student learning";
     window.location.hash = loginRoute;
+  }
+  if (action === "deactivate-account") {
+    if (!window.confirm("Deactivate your account? You will be signed out immediately. Your account records will be retained.")) return;
+    try {
+      const { message } = await edupilotApi.request("/api/auth/account", { method: "DELETE" });
+      const role = sessionStorage.getItem("edupilotRole");
+      edupilotApi.setSession(null);
+      sessionStorage.removeItem("edupilotRole");
+      sessionStorage.removeItem("edupilotWorkspace");
+      window.location.hash = role === "parent" ? "parent-login"
+        : ["teacher", "tutor"].includes(role) ? "educator-login"
+          : role === "admin" ? "admin-login" : "student-login";
+      showDemoToast(message);
+      render();
+    } catch (error) {
+      showDemoToast(`Account could not be deactivated: ${error.message}`);
+    }
+    return;
+  }
+  if (action === "resubmit-educator-profile") {
+    const applicationId = String(actionButton.dataset.applicationId || "");
+    actionButton.disabled = true;
+    try {
+      const { message } = await edupilotApi.request(
+        `/api/auth/educator-applications/${encodeURIComponent(applicationId)}/resubmit`,
+        { method: "POST", body: "{}" },
+      );
+      edupilotApi.setSession({
+        ...currentApiUser(),
+        educator_approval_status: "pending_review",
+        educator_application_status: "pending_review",
+      });
+      showDemoToast(message);
+      render();
+    } catch (error) {
+      showDemoToast(`Profile could not be resubmitted: ${error.message}`);
+      actionButton.disabled = false;
+    }
+    return;
+  }
+  if (action === "resend-student-verification") {
+    const form = actionButton.closest("form");
+    const applicationId = String(form?.elements.applicationId?.value || "").trim();
+    const feedback = form?.querySelector(".form-feedback");
+    if (!applicationId) {
+      if (feedback) feedback.textContent = "Enter the application reference before requesting another code.";
+      return;
+    }
+    actionButton.disabled = true;
+    try {
+      const { message } = await edupilotApi.request(
+        `/api/auth/account-applications/${encodeURIComponent(applicationId)}/resend`,
+        { method: "POST", body: JSON.stringify({ channel: "email" }) },
+      );
+      if (feedback) feedback.textContent = message;
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+    } finally {
+      actionButton.disabled = false;
+    }
+    return;
   }
   if (action === "mock-action") {
     const message = event.target.closest("[data-message]")?.dataset.message ?? "Action";
@@ -9695,6 +11233,11 @@ document.addEventListener("click", async (event) => {
       showDemoToast("Change request saved to your account; no authoritative plan was changed.");
     }
     writeLearningDemoState(state);
+    const evidenceRecord = state.learningEvidence[state.learningEvidence.length - 1];
+    void persistAdvancedFeatureRecord("adaptive-profile", `Sample evidence: ${topic}`, {
+      kind: "learning-evidence",
+      ...evidenceRecord,
+    });
     render();
   }
   if (action === "generate-smart-plan") {
@@ -9781,7 +11324,138 @@ document.addEventListener("click", async (event) => {
   if (action === "select-live-class") {
     if (joinedLiveClassId && joinedLiveClassId !== actionButton.dataset.classId) await leaveLiveClassRoom();
     setActiveLiveClass(actionButton.dataset.classId);
+    await refreshLiveClassDetail(actionButton.dataset.classId);
     window.location.hash = "class-details";
+    render();
+    return;
+  }
+  if (action === "preview-live-devices") {
+    try {
+      await startLiveDevicePreview();
+    } catch (error) {
+      console.error("Unable to start classroom device preview.", error);
+      showDemoToast(`Device preview failed: ${error.message}`);
+    }
+    return;
+  }
+  if (action === "stop-live-device-preview") {
+    await stopLiveDevicePreview();
+    return;
+  }
+  if (action === "whiteboard-page") {
+    moveWhiteboardPage(Number(actionButton.dataset.direction));
+    return;
+  }
+  if (action === "toggle-live-hand") {
+    if (!joinedLiveClassId || realtimeSocket?.readyState !== WebSocket.OPEN) {
+      showDemoToast("Join the live class before raising your hand.");
+      return;
+    }
+    const userId = Number(currentApiUserId());
+    const raised = !liveRaisedHands.has(userId);
+    if (raised) liveRaisedHands.set(userId, currentApiUser()?.name || "You");
+    else liveRaisedHands.delete(userId);
+    realtimeSocket.send(JSON.stringify({ type: "live-class-hand", classId: joinedLiveClassId, raised }));
+    renderLiveRoomSignals();
+    actionButton.textContent = raised ? "Lower hand" : "Raise hand";
+    return;
+  }
+  if (action === "send-live-reaction") {
+    if (!joinedLiveClassId || realtimeSocket?.readyState !== WebSocket.OPEN) {
+      showDemoToast("Join the live class before sending a reaction.");
+      return;
+    }
+    realtimeSocket.send(JSON.stringify({
+      type: "live-class-reaction", classId: joinedLiveClassId, reaction: actionButton.dataset.reaction,
+    }));
+    return;
+  }
+  if (action === "control-live-room" || action === "control-live-participant") {
+    try {
+      const control = actionButton.dataset.control;
+      if (control === "whiteboard-permissions") {
+        await edupilotApi.request(`/api/live/classes/${encodeURIComponent(activeLiveClassId)}/whiteboard-permissions`, {
+          method: "PUT",
+          body: JSON.stringify({ userIds: [] }),
+        });
+      } else {
+        await edupilotApi.request(`/api/live/classes/${encodeURIComponent(activeLiveClassId)}/room-control`, {
+          method: "POST",
+          body: JSON.stringify({ action: control, userId: Number(actionButton.dataset.userId) || undefined }),
+        });
+      }
+      await refreshLiveClassDetail();
+      render();
+      showDemoToast(control === "mute" ? "Participant audio muted." : `Classroom ${control.replaceAll("-", " ")} complete.`);
+    } catch (error) {
+      console.error("Unable to apply classroom control.", error);
+      showDemoToast(`Classroom control failed: ${error.message}`);
+    }
+    return;
+  }
+  if (action === "admit-live-participant") {
+    try {
+      await edupilotApi.request(
+        `/api/live/classes/${encodeURIComponent(activeLiveClassId)}/participants/${encodeURIComponent(actionButton.dataset.userId)}/admission`,
+        { method: "POST", body: JSON.stringify({ status: actionButton.dataset.decision }) },
+      );
+      await refreshLiveClassDetail();
+      render();
+    } catch (error) {
+      showDemoToast(`Unable to update admission: ${error.message}`);
+    }
+    return;
+  }
+  if (action === "cancel-live-class") {
+    if (!window.confirm("Cancel this scheduled class and notify invited learners and linked guardians?")) return;
+    try {
+      await edupilotApi.request(`/api/live/classes/${encodeURIComponent(actionButton.dataset.classId)}/status`, {
+        method: "POST", body: JSON.stringify({ status: "cancelled" }),
+      });
+      await refreshLiveClasses();
+      render();
+      showDemoToast("Class cancelled and notifications sent.");
+    } catch (error) {
+      showDemoToast(`Unable to cancel class: ${error.message}`);
+    }
+    return;
+  }
+  if (action === "start-live-recording") {
+    if (!window.confirm("Request recording consent from every participant and linked guardian? Recording will start only if everyone agrees. Browser camera/microphone permissions remain required.")) return;
+    try {
+      const result = await edupilotApi.request(
+        `/api/live/classes/${encodeURIComponent(activeLiveClassId)}/recordings`,
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      liveRecordingRequestId = result.recording.id;
+      if (result.recording.status === "recording") await startLiveClassRecording(result.recording.id);
+      else showDemoToast("Recording consent requested. Recording will start only after every required person agrees.");
+      render();
+    } catch (error) {
+      console.error("Unable to request recording consent.", error);
+      showDemoToast(`Recording could not be requested: ${error.message}`);
+    }
+    return;
+  }
+  if (action === "stop-live-recording") {
+    if (!liveRecorder) {
+      showDemoToast("No active browser recording is running.");
+      return;
+    }
+    stopLiveClassRecording();
+    return;
+  }
+  if (action === "delete-live-followup") {
+    try {
+      await edupilotApi.request(
+        `/api/live/classes/${encodeURIComponent(activeLiveClassId)}/followups/${encodeURIComponent(actionButton.dataset.followupId)}`,
+        { method: "DELETE" },
+      );
+      await refreshLiveClassDetail();
+      render();
+    } catch (error) {
+      showDemoToast(`Unable to delete follow-up: ${error.message}`);
+    }
     return;
   }
   if (action === "start-live-class") {
@@ -10137,14 +11811,19 @@ function handleAdvancedFeatureForm(form) {
     return save(state, "Configurable demo ranking weights saved.");
   }
   if (formType === "advanced-competition") {
-    state.competitions.unshift({
+    const entry = {
       id: `competition-${Date.now()}`,
       title: value("title"), category: value("category"), group: value("group"),
       accessibility: value("accessibility"), safety: value("safety"),
       status: value("safety") === "Guardian approved · demo" ? "Entered · demo" : "Awaiting guardian approval",
       createdAt: new Date().toISOString(),
+    };
+    state.competitions.unshift(entry);
+    void persistAdvancedFeatureRecord("competition-center", `Competition entry: ${entry.title}`, {
+      kind: "competition-entry",
+      ...entry,
     });
-    return save(state, "Competition entry saved privately in this demo.");
+    return save(state, "Competition entry saved and synced live.");
   }
   if (formType === "advanced-assessment") {
     const count = Number(value("questionCount"));
@@ -10200,6 +11879,11 @@ function handleAdvancedFeatureForm(form) {
       prompt: prompt.slice(0, 500), response: responseByStyle[value("style")] ?? "Review the sample lesson and ask a trusted adult for help.",
       createdAt: new Date().toLocaleString(),
     });
+    const tutorSession = state.tutorSessions[0];
+    void persistAdvancedFeatureRecord("tutor-agent-hub", `Scripted tutor session: ${tutorSession.agent}`, {
+      kind: "tutor-session",
+      ...tutorSession,
+    });
     return save(state, "Scripted tutor-agent preview saved; no AI or media analysis occurred.");
   }
   if (formType === "advanced-family-controls") {
@@ -10230,13 +11914,18 @@ function handleAdvancedFeatureForm(form) {
   }
   if (formType === "advanced-project") {
     if (!value("title") || !value("goal") || !value("skills") || !value("mentor")) return invalid("Complete the project title, goal, skills, and reviewer.");
-    state.projects.unshift({
+    const project = {
       id: `project-${Date.now()}`, title: value("title").slice(0, 100), category: value("category"),
       goal: value("goal").slice(0, 240), skills: value("skills").slice(0, 160), rubric: value("rubric"),
       mentor: value("mentor").slice(0, 80),
       feedback: "", status: "Draft · adult review needed",
+    };
+    state.projects.unshift(project);
+    void persistAdvancedFeatureRecord("experiential-studio", `Experiential project: ${project.title}`, {
+      kind: "experiential-project",
+      ...project,
     });
-    return save(state, "Project draft saved locally.");
+    return save(state, "Project draft saved and synced live.");
   }
   if (formType === "advanced-project-feedback") {
     const project = state.projects.find((item) => item.id === form.dataset.projectId);
@@ -10244,7 +11933,14 @@ function handleAdvancedFeatureForm(form) {
     project.feedback = value("feedback").slice(0, 400);
     project.reviewer = value("reviewer").slice(0, 80);
     project.status = "Feedback saved · adult review";
-    return save(state, "Mentor feedback saved locally; no external reviewer was contacted.");
+    void persistAdvancedFeatureRecord("experiential-studio", `Project feedback: ${project.title}`, {
+      kind: "experiential-project-feedback",
+      projectId: project.id,
+      feedback: project.feedback,
+      reviewer: project.reviewer,
+      status: project.status,
+    });
+    return save(state, "Mentor feedback saved and synced live.");
   }
   if (formType === "advanced-digital-twin") {
     const minutes = Number(value("minutes"));
@@ -10255,8 +11951,20 @@ function handleAdvancedFeatureForm(form) {
       || !Number.isInteger(baseline) || baseline < 0 || baseline > 100 || !Number.isInteger(scenario) || scenario < 0 || scenario > 100) {
       return invalid("Enter valid scenario values within the displayed ranges.");
     }
-    state.digitalTwinRuns.unshift({ id: `scenario-${Date.now()}`, minutes, weeks, baseline, scenario });
-    return save(state, "User-entered schedule scenario saved; this is not a forecast.");
+    const run = {
+      id: `scenario-${Date.now()}`,
+      minutes,
+      weeks,
+      baseline,
+      scenario,
+      createdAt: new Date().toISOString(),
+    };
+    state.digitalTwinRuns.unshift(run);
+    void persistAdvancedFeatureRecord("learning-systems", `Schedule scenario: ${minutes} minutes/week for ${weeks} weeks`, {
+      kind: "digital-twin-scenario",
+      ...run,
+    });
+    return save(state, "Schedule scenario saved and synced live.");
   }
   if (formType === "advanced-analytics") {
     state.analyticsView = { dashboard: value("dashboard"), window: value("window"), group: value("group"), savedAt: new Date().toISOString() };
@@ -10361,12 +12069,61 @@ document.addEventListener("change", (event) => {
   }
 });
 
+async function handleOperationalOperationsForm(form) {
+  const feedback = form.querySelector(".mock-feedback");
+  const button = form.querySelector('button[type="submit"]');
+  const values = new FormData(form);
+  const value = (name) => String(values.get(name) || "").trim();
+  const formType = form.dataset.form;
+  const id = encodeURIComponent(form.dataset.invoiceId || form.dataset.refundId || form.dataset.userId || form.dataset.caseId || "");
+  let path;
+  let body;
+  if (formType === "operations-finance-review") {
+    path = "/api/finance/reconciliation";
+    body = { invoiceId: Number(id), decision: value("decision"), note: value("note") };
+  } else if (formType === "operations-refund-decision") {
+    path = `/api/refunds/${id}/decision`;
+    body = { status: value("status"), financeNote: value("financeNote") };
+  } else if (formType === "operations-access-role") {
+    path = `/api/access/users/${id}/role`;
+    body = { role: value("role"), secondaryRole: value("secondaryRole") || null };
+  } else if (formType === "operations-safety-report") {
+    path = "/api/safety/cases";
+    body = {
+      category: value("category"),
+      priority: value("priority"),
+      peopleInvolved: value("peopleInvolved"),
+      details: value("details"),
+    };
+  } else if (formType === "operations-safety-review") {
+    path = `/api/safety/cases/${id}`;
+    body = { status: value("status"), reviewerNote: value("reviewerNote") };
+  } else {
+    return false;
+  }
+  if (button) button.disabled = true;
+  if (feedback) feedback.textContent = "Saving to PostgreSQL…";
+  try {
+    await edupilotApi.request(path, {
+      method: formType === "operations-safety-report" || formType === "operations-finance-review" ? "POST" : "PATCH",
+      body: JSON.stringify(body),
+    });
+    showDemoToast("Operational record saved.");
+    await renderAdminOperationsPage(window.location.hash.slice(1));
+  } catch (error) {
+    if (feedback) feedback.textContent = error.message;
+    if (button) button.disabled = false;
+  }
+  return true;
+}
+
 document.addEventListener("submit", async (event) => {
   const form = event.target.closest("[data-form]");
   if (!form) return;
   event.preventDefault();
   if (await handleHomeSchoolAdminForm(form)) return;
   const submitter = event.submitter;
+  if (await handleOperationalOperationsForm(form)) return;
   if (["public-contact", "public-content-editor"].includes(form.dataset.form)) {
     await handlePublicSiteForm(form);
     return;
@@ -10584,8 +12341,35 @@ document.addEventListener("submit", async (event) => {
     }
     return;
   }
+  if (form.dataset.form === "invoice-refund-request") {
+    const feedback = form.querySelector(".mock-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    const values = new FormData(form);
+    if (button) button.disabled = true;
+    if (feedback) feedback.textContent = "Submitting refund request…";
+    try {
+      const result = await edupilotApi.request("/api/refunds", {
+        method: "POST",
+        body: JSON.stringify({
+          invoiceId: Number(form.dataset.invoiceId),
+          reason: String(values.get("reason") || "").trim(),
+        }),
+      });
+      if (feedback) feedback.textContent = `Request ${result.refund.request_ref} submitted for Finance review. No funds have been transferred.`;
+      parentBillingState.loadedAt = 0;
+      await loadParentBillingData(window.location.hash.slice(1), true);
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
   if (["schoolwork-create", "schoolwork-submit", "schoolwork-review"].includes(form.dataset.form)) {
     await handleSchoolworkForm(form);
+    return;
+  }
+  if (form.dataset.form === "educator-guardian-message") {
+    await handleEducatorGuardianMessage(form);
     return;
   }
   if (form.dataset.form === "academy-ops") {
@@ -10604,6 +12388,7 @@ document.addEventListener("submit", async (event) => {
         body: JSON.stringify({
           teacherId: Number(values.get("teacherId")),
           learnerId: Number(values.get("learnerId")),
+          message: String(values.get("message") || "").trim(),
         }),
       });
       await refreshLiveClasses();
@@ -10612,6 +12397,84 @@ document.addEventListener("submit", async (event) => {
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
       if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "educator-connection-message") {
+    const feedback = form.querySelector(".mock-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    const message = String(new FormData(form).get("message") || "").trim();
+    if (button) button.disabled = true;
+    if (feedback) feedback.textContent = "Sending message…";
+    try {
+      await edupilotApi.request(`/api/educator-connections/${encodeURIComponent(form.dataset.connectionId)}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ message }),
+      });
+      await refreshLiveClasses();
+      render();
+      showDemoToast("Message sent to the connected family and educator.");
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "educator-demo-class-request") {
+    const values = new FormData(form);
+    const feedback = form.querySelector(".mock-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.disabled = true;
+    if (feedback) feedback.textContent = "Sending introductory class request…";
+    try {
+      const localTime = String(values.get("preferredAt") || "");
+      const preferredAt = new Date(localTime);
+      if (Number.isNaN(preferredAt.getTime())) throw new Error("Choose a valid preferred date and time.");
+      await edupilotApi.request(`/api/educator-connections/${encodeURIComponent(form.dataset.connectionId)}/demo-classes`, {
+        method: "POST",
+        body: JSON.stringify({
+          subject: String(values.get("subject") || "").trim(),
+          preferredAt: preferredAt.toISOString(),
+          note: String(values.get("note") || "").trim(),
+        }),
+      });
+      await refreshLiveClasses();
+      render();
+      showDemoToast("Introductory class request sent. No charge is created.");
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "educator-demo-class-response") {
+    const values = new FormData(form);
+    const decision = submitter?.value;
+    const feedback = form.querySelector(".mock-feedback");
+    if (!["accepted", "declined"].includes(decision)) return;
+    const scheduledAt = decision === "accepted" ? new Date(String(values.get("scheduledAt") || "")) : null;
+    if (decision === "accepted" && (!scheduledAt || Number.isNaN(scheduledAt.getTime()))) {
+      if (feedback) feedback.textContent = "Choose a valid class date and time.";
+      return;
+    }
+    if (submitter) submitter.disabled = true;
+    if (feedback) feedback.textContent = decision === "accepted" ? "Scheduling introductory class…" : "Declining request…";
+    try {
+      await edupilotApi.request(`/api/educator-demo-classes/${encodeURIComponent(form.dataset.requestId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: decision,
+          scheduledAt: scheduledAt?.toISOString(),
+          durationMinutes: Number(values.get("durationMinutes") || 30),
+          teacherNote: String(values.get("teacherNote") || "").trim(),
+        }),
+      });
+      await refreshLiveClasses();
+      render();
+      showDemoToast(decision === "accepted" ? "Introductory class scheduled without a charge." : "Introductory class request declined.");
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (submitter) submitter.disabled = false;
     }
     return;
   }
@@ -10661,17 +12524,135 @@ document.addEventListener("submit", async (event) => {
         body: JSON.stringify({
           title: String(values.get("title") || "").trim(),
           subject: String(values.get("subject") || "").trim(),
+          description: String(values.get("description") || "").trim(),
+          agenda: String(values.get("agenda") || "").trim(),
           scheduledAt: scheduledDate.toISOString(),
           durationMinutes: Number(values.get("durationMinutes")),
           batchId: String(values.get("batchId") || "") || null,
           studentIds,
+          recurrence: {
+            frequency: String(values.get("recurrenceFrequency") || "none"),
+            count: Number(values.get("recurrenceCount") || 1),
+          },
+          attachments: String(values.get("attachmentTitle") || "").trim()
+            && String(values.get("attachmentUrl") || "").trim()
+            ? [{ title: String(values.get("attachmentTitle")).trim(), url: String(values.get("attachmentUrl")).trim() }]
+            : [],
         }),
       });
-      setActiveLiveClass(result.class.id);
+      setActiveLiveClass(result.classes[0].id);
       await refreshLiveClasses();
       form.reset();
-      showDemoToast("Class scheduled. Invited learners can now see it in their calendar.");
+      showDemoToast(result.classes.length > 1
+        ? `${result.classes.length} recurring classes scheduled. Invited families were notified.`
+        : "Class scheduled. Invited learners and linked parents were notified.");
       render();
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "live-class-edit") {
+    const values = new FormData(form);
+    const feedback = form.querySelector(".mock-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    const scheduledDate = new Date(String(values.get("scheduledAt") || ""));
+    if (Number.isNaN(scheduledDate.getTime())) {
+      if (feedback) feedback.textContent = "Choose a valid class date and time.";
+      return;
+    }
+    if (button) button.disabled = true;
+    try {
+      await edupilotApi.request(`/api/live/classes/${encodeURIComponent(form.dataset.classId)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          title: String(values.get("title") || "").trim(),
+          subject: String(values.get("subject") || "").trim(),
+          description: String(values.get("description") || "").trim(),
+          agenda: String(values.get("agenda") || "").trim(),
+          scheduledAt: scheduledDate.toISOString(),
+          durationMinutes: Number(values.get("durationMinutes")),
+          studentIds: values.getAll("studentIds").map(Number),
+          attachments: String(values.get("attachmentTitle") || "").trim()
+            && String(values.get("attachmentUrl") || "").trim()
+            ? [{ title: String(values.get("attachmentTitle")).trim(), url: String(values.get("attachmentUrl")).trim() }]
+            : [],
+        }),
+      });
+      await refreshLiveClasses();
+      await refreshLiveClassDetail(form.dataset.classId);
+      render();
+      showDemoToast("Class updated and affected learners and guardians notified.");
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "live-class-chat") {
+    const values = new FormData(form);
+    const feedback = form.querySelector(".mock-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.disabled = true;
+    try {
+      await edupilotApi.request(`/api/live/classes/${encodeURIComponent(form.dataset.classId)}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ message: String(values.get("message") || "").trim() }),
+      });
+      form.reset();
+      if (feedback) feedback.textContent = "";
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+    } finally {
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "live-whiteboard-permissions") {
+    const values = new FormData(form);
+    const feedback = form.querySelector(".mock-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.disabled = true;
+    try {
+      await edupilotApi.request(`/api/live/classes/${encodeURIComponent(form.dataset.classId)}/whiteboard-permissions`, {
+        method: "PUT",
+        body: JSON.stringify({ userIds: values.getAll("userIds").map(Number) }),
+      });
+      await refreshLiveClassDetail(form.dataset.classId);
+      render();
+      showDemoToast("Whiteboard editor permissions saved.");
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "live-class-followup") {
+    const values = new FormData(form);
+    const feedback = form.querySelector(".mock-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.disabled = true;
+    const dueValue = String(values.get("dueAt") || "");
+    const dueAt = dueValue ? new Date(dueValue) : null;
+    if (dueValue && Number.isNaN(dueAt.getTime())) {
+      if (feedback) feedback.textContent = "Choose a valid due date.";
+      if (button) button.disabled = false;
+      return;
+    }
+    try {
+      await edupilotApi.request(`/api/live/classes/${encodeURIComponent(form.dataset.classId)}/followups`, {
+        method: "POST",
+        body: JSON.stringify({
+          title: String(values.get("title") || "").trim(),
+          description: String(values.get("description") || "").trim(),
+          resourceUrl: String(values.get("resourceUrl") || "").trim(),
+          dueAt: dueAt?.toISOString() || null,
+        }),
+      });
+      await refreshLiveClassDetail(form.dataset.classId);
+      render();
+      showDemoToast("Follow-up shared with class participants and linked guardians.");
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
       if (button) button.disabled = false;
@@ -10882,6 +12863,73 @@ document.addEventListener("submit", async (event) => {
     }
     return;
   }
+  if (form.dataset.form === "admin-create-student") {
+    const values = new FormData(form);
+    const feedback = form.querySelector(".mock-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.disabled = true;
+    if (feedback) feedback.textContent = "Creating student account…";
+    try {
+      const payload = {
+        name: String(values.get("name") || "").trim(),
+        email: String(values.get("email") || "").trim(),
+        password: String(values.get("password") || ""),
+        authorizationConfirmed: values.has("authorizationConfirmed"),
+      };
+      if (values.has("tenantId")) payload.tenantId = Number(values.get("tenantId"));
+      const result = await edupilotApi.request("/api/admin/students", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (feedback) feedback.innerHTML = `${escapeHtml(result.message)} Application reference: <strong>${escapeHtml(result.applicationId)}</strong>. Share this reference with the learner. <a href="#student-verify">Open student verification</a>.`;
+      form.reset();
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "student-email-verify") {
+    const values = new FormData(form);
+    const applicationId = String(values.get("applicationId") || "").trim();
+    const feedback = form.querySelector(".form-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.disabled = true;
+    if (feedback) feedback.textContent = "Verifying student email…";
+    try {
+      const result = await edupilotApi.request(
+        `/api/auth/account-applications/${encodeURIComponent(applicationId)}/verify`,
+        { method: "POST", body: JSON.stringify({ emailCode: String(values.get("emailCode") || "").trim() }) },
+      );
+      if (feedback) feedback.textContent = `${result.message} Continue to student sign in.`;
+      form.reset();
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "educator-review") {
+    const values = new FormData(form);
+    const feedback = form.querySelector(".mock-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.disabled = true;
+    try {
+      const result = await edupilotApi.request(`/api/educator-applications/${encodeURIComponent(form.dataset.applicationId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: String(values.get("status") || ""),
+          reviewNote: String(values.get("reviewNote") || "").trim(),
+        }),
+      });
+      showDemoToast(result.message);
+      await renderAdminOperationsPage("access-admin");
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
   if (form.dataset.form === "admin-review") {
     const values = new FormData(form);
     const feedback = form.querySelector(".mock-feedback");
@@ -10899,6 +12947,39 @@ document.addEventListener("submit", async (event) => {
         body: JSON.stringify(reviewBody),
       });
       await renderAdminApplicationsPage();
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (["family-study-plan-create", "family-study-plan-update"].includes(form.dataset.form)) {
+    const values = new FormData(form);
+    const feedback = form.querySelector(".mock-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    const payload = {
+      learnerId: Number(form.dataset.learnerId),
+      title: String(values.get("title") || "").trim(),
+      subject: String(values.get("subject") || "").trim(),
+      topic: String(values.get("topic") || "").trim(),
+      studyDate: String(values.get("studyDate") || ""),
+      durationMinutes: Number(values.get("durationMinutes")),
+      notes: String(values.get("notes") || "").trim(),
+      status: String(values.get("status") || "planned"),
+    };
+    if (button) button.disabled = true;
+    if (feedback) feedback.textContent = "Saving study plan…";
+    try {
+      const updating = form.dataset.form === "family-study-plan-update";
+      await edupilotApi.request(
+        updating
+          ? `/api/learning/study-plans/${encodeURIComponent(form.dataset.planId)}`
+          : "/api/learning/study-plans",
+        { method: updating ? "PATCH" : "POST", body: JSON.stringify(payload) },
+      );
+      sessionStorage.setItem("edupilotStudyPlanLearnerId", String(form.dataset.learnerId));
+      showDemoToast(updating ? "Study-plan item updated." : "Study-plan item added.");
+      await renderFamilyStudyPlanService();
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
       if (button) button.disabled = false;
@@ -11003,6 +13084,13 @@ document.addEventListener("submit", async (event) => {
     const state = readLearningDemoState();
     state.learningPreferences = { focusSubject: subject, pace, interest, weeklyMinutes };
     writeLearningDemoState(state);
+    void persistAdvancedFeatureRecord("adaptive-profile", "Learner preferences updated", {
+      kind: "learning-preferences",
+      focusSubject: subject,
+      pace,
+      interest,
+      weeklyMinutes,
+    });
     render();
     showDemoToast("Learner preferences saved to your account.");
     return;
@@ -11264,6 +13352,15 @@ document.addEventListener("submit", async (event) => {
     });
     state.aiAssistantPreviews = state.aiAssistantPreviews.slice(0, 20);
     writeLearningDemoState(state);
+    void persistAdvancedFeatureRecord("ai-assistant-lab", `Scripted assistant preview: ${subject}`, {
+      kind: "assistant-preview",
+      subject,
+      helpStyle,
+      question,
+      source,
+      response: state.aiAssistantPreviews[0].response,
+      createdAt: state.aiAssistantPreviews[0].createdAt,
+    });
     render();
     showDemoToast("Scripted preview saved locally; no AI request was made.");
     return;
@@ -12243,6 +14340,26 @@ document.addEventListener("change", (event) => {
   if (event.target.matches('form[data-form="mock-screen"] select')) applySpecRecordFilters(event.target.form);
 });
 
+document.addEventListener("change", async (event) => {
+  const target = event.target;
+  if (!["live-camera-device", "live-microphone-device", "live-speaker-device"].includes(target.id)) return;
+  try {
+    if (target.id === "live-speaker-device" && liveKitRoom && target.value
+        && typeof liveKitRoom.switchActiveDevice === "function") {
+      await liveKitRoom.switchActiveDevice("audiooutput", target.value);
+    } else if (target.id === "live-camera-device" && liveKitRoom) {
+      await liveKitRoom.switchActiveDevice("videoinput", target.value);
+    } else if (target.id === "live-microphone-device" && liveKitRoom) {
+      await liveKitRoom.switchActiveDevice("audioinput", target.value);
+    } else if (document.querySelector("#live-device-preview") && liveDevicePreviewStream) {
+      await startLiveDevicePreview();
+    }
+  } catch (error) {
+    console.error("Unable to switch classroom device.", error);
+    showDemoToast(`Device could not be changed: ${error.message}`);
+  }
+});
+
 let activeLiveStroke = null;
 document.addEventListener("input", (event) => {
   const editor = event.target.closest("[data-live-resource]");
@@ -12259,6 +14376,15 @@ document.addEventListener("pointerdown", (event) => {
   if (!canvas || !joinedLiveClassId) return;
   event.preventDefault();
   const kind = canvas.dataset.liveCanvas;
+  const liveClass = liveClassDetailCache?.class;
+  const userId = Number(currentApiUserId());
+  if (kind === "whiteboard" && (liveClass?.whiteboard_locked
+      || (Array.isArray(liveClass?.whiteboard_editors) && liveClass.whiteboard_editors.length
+        && !liveClass.whiteboard_editors.includes(userId)
+        && Number(liveClass.teacher_id) !== userId))) {
+    showDemoToast("The teacher has restricted whiteboard editing.");
+    return;
+  }
   const context = canvas.getContext("2d");
   if (!context) return;
   const bounds = canvas.getBoundingClientRect();
@@ -12272,15 +14398,19 @@ document.addEventListener("pointerdown", (event) => {
     pointerId: event.pointerId,
     stroke: {
       color: document.querySelector(`[data-live-color="${kind}"]`)?.value || "#1f5f9f",
-      width: 4,
+      width: document.querySelector(`[data-live-whiteboard-width]`)?.value || 4,
+      tool: kind === "whiteboard" ? document.querySelector("[data-live-whiteboard-tool]")?.value || "pen" : "pen",
+      page: kind === "whiteboard" ? liveWhiteboardPage : 1,
       points: [point],
     },
   };
   canvas.setPointerCapture(event.pointerId);
-  context.fillStyle = activeLiveStroke.stroke.color;
-  context.beginPath();
-  context.arc(point[0], point[1], 2, 0, Math.PI * 2);
-  context.fill();
+  if (activeLiveStroke.stroke.tool === "pen" || activeLiveStroke.stroke.tool === "eraser") {
+    context.fillStyle = activeLiveStroke.stroke.tool === "eraser" ? "#fff" : activeLiveStroke.stroke.color;
+    context.beginPath();
+    context.arc(point[0], point[1], Number(activeLiveStroke.stroke.width) / 2, 0, Math.PI * 2);
+    context.fill();
+  }
 });
 
 document.addEventListener("pointermove", (event) => {
@@ -12291,17 +14421,19 @@ document.addEventListener("pointermove", (event) => {
     Math.max(0, Math.min(canvas.width, (event.clientX - bounds.left) * canvas.width / bounds.width)),
     Math.max(0, Math.min(canvas.height, (event.clientY - bounds.top) * canvas.height / bounds.height)),
   ];
-  const previous = stroke.points[stroke.points.length - 1];
-  stroke.points.push(point);
+  if (stroke.points.length < 400) stroke.points.push(point);
   const context = canvas.getContext("2d");
-  if (context) {
+  if (context && (stroke.tool === "pen" || stroke.tool === "eraser")) {
+    const previous = stroke.points[stroke.points.length - 2];
     context.strokeStyle = stroke.color;
     context.lineWidth = stroke.width;
+    context.globalCompositeOperation = stroke.tool === "eraser" ? "destination-out" : "source-over";
     context.lineCap = "round";
     context.beginPath();
     context.moveTo(previous[0], previous[1]);
     context.lineTo(point[0], point[1]);
     context.stroke();
+    context.globalCompositeOperation = "source-over";
   }
 });
 
@@ -12309,12 +14441,14 @@ document.addEventListener("pointerup", (event) => {
   if (!activeLiveStroke || activeLiveStroke.pointerId !== event.pointerId) return;
   const { kind, stroke } = activeLiveStroke;
   activeLiveStroke = null;
+  if (stroke.tool === "rectangle" && stroke.points.length < 2) return;
   const current = liveClassResources[kind];
   const strokes = Array.isArray(current?.strokes) ? current.strokes.slice(-999) : [];
   strokes.push(stroke);
   const content = { strokes };
   liveClassResources[kind] = content;
   if (kind === "whiteboard") {
+    drawSavedLiveStrokes(kind);
     if (realtimeSocket?.readyState === WebSocket.OPEN) {
       realtimeSocket.send(JSON.stringify({ type: "live-class-operation", classId: joinedLiveClassId, kind, payload: { stroke } }));
     }

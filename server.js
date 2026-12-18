@@ -5,6 +5,8 @@ const path = require("path");
 const os = require("os");
 const crypto = require("crypto");
 const net = require("net");
+const { Transform } = require("stream");
+const { pipeline } = require("stream/promises");
 const express = require("express");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
@@ -35,7 +37,27 @@ const {
   studentRewardChallengeDefinitions,
   studentRewardRuleDefaults,
 } = require("./student-rewards-validation");
+const {
+  normalizeFamilyCurriculumSelection,
+  normalizeStudyPlanItem,
+} = require("./family-curriculum-validation");
 const { sendSms } = require("./sms");
+const { resolveLoginRole } = require("./account-login-validation");
+const {
+  normalizeAccountActiveInput,
+  normalizePasswordChangeInput,
+} = require("./account-lifecycle-validation");
+const {
+  normalizeConnectionMessage,
+  normalizeDemoClassDecision,
+  normalizeDemoClassRequest,
+} = require("./educator-connection-validation");
+const {
+  normalizeAccessRoleChange,
+  normalizeFinanceReconciliation,
+  normalizeSafetyCaseDecision,
+  normalizeSafetyReport,
+} = require("./operations-validation");
 const {
   listBackups,
   verifyBackup,
@@ -274,6 +296,12 @@ const notificationSendLimiter = rateLimit({
   standardHeaders: "draft-7",
   legacyHeaders: false,
 });
+const syllabusUploadLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 10,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+});
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tenants (
@@ -294,6 +322,8 @@ CREATE TABLE IF NOT EXISTS users (
   email_verified_at TIMESTAMPTZ,
   phone_verified_at TIMESTAMPTZ,
   terms_accepted_at TIMESTAMPTZ,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  deactivated_at TIMESTAMPTZ,
   account_approval_status TEXT NOT NULL DEFAULT 'approved'
     CHECK (account_approval_status IN ('not_required','pending_verification','profile_incomplete','pending_phone_verification','pending_review','approved','rejected')),
   educator_approval_status TEXT NOT NULL DEFAULT 'approved'
@@ -460,6 +490,17 @@ CREATE TABLE IF NOT EXISTS refund_requests (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS finance_reconciliation_reviews (
+  id BIGSERIAL PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  invoice_id INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  reviewer_id INTEGER NOT NULL REFERENCES users(id),
+  decision TEXT NOT NULL CHECK (decision IN ('matched','unmatched','needs_follow_up')),
+  note TEXT NOT NULL CHECK (length(note) BETWEEN 1 AND 1000),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_finance_reconciliation_invoice
+  ON finance_reconciliation_reviews(tenant_id,invoice_id,created_at DESC);
 CREATE TABLE IF NOT EXISTS learning_evidence (
   id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -829,6 +870,40 @@ CREATE INDEX IF NOT EXISTS idx_educator_connection_requests_teacher
   ON educator_connection_requests(tenant_id,teacher_id,status,created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_educator_connection_requests_learner
   ON educator_connection_requests(tenant_id,learner_id,status,created_at DESC);
+ALTER TABLE educator_connection_requests
+  ADD COLUMN IF NOT EXISTS request_message TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS educator_connection_messages (
+  id UUID PRIMARY KEY,
+  connection_id UUID NOT NULL REFERENCES educator_connection_requests(id) ON DELETE CASCADE,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  message TEXT NOT NULL CHECK (length(message) BETWEEN 1 AND 4000),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_educator_connection_messages_thread
+  ON educator_connection_messages(connection_id,created_at,id);
+CREATE TABLE IF NOT EXISTS educator_demo_class_requests (
+  id UUID PRIMARY KEY,
+  connection_id UUID NOT NULL REFERENCES educator_connection_requests(id) ON DELETE CASCADE,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  learner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  requested_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  teacher_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  subject TEXT NOT NULL CHECK (length(subject) BETWEEN 1 AND 80),
+  preferred_at TIMESTAMPTZ NOT NULL,
+  scheduled_at TIMESTAMPTZ,
+  duration_minutes INTEGER NOT NULL DEFAULT 30 CHECK (duration_minutes BETWEEN 15 AND 60),
+  note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 1000),
+  teacher_note TEXT NOT NULL DEFAULT '' CHECK (length(teacher_note) <= 1000),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','declined','cancelled')),
+  live_class_id UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_educator_demo_class_teacher
+  ON educator_demo_class_requests(tenant_id,teacher_id,status,preferred_at);
+CREATE INDEX IF NOT EXISTS idx_educator_demo_class_learner
+  ON educator_demo_class_requests(tenant_id,learner_id,created_at DESC);
 CREATE TABLE IF NOT EXISTS educator_batches (
   id UUID PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -918,15 +993,46 @@ CREATE TABLE IF NOT EXISTS live_classes (
   teacher_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
   subject TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  agenda TEXT NOT NULL DEFAULT '',
+  attachments JSONB NOT NULL DEFAULT '[]'::jsonb,
   scheduled_at TIMESTAMPTZ NOT NULL,
   duration_minutes INTEGER NOT NULL CHECK (duration_minutes BETWEEN 15 AND 180),
-  status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled','live','ended')),
+  status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled','live','ended','cancelled')),
+  recurrence_series_id UUID,
+  recurrence_index INTEGER NOT NULL DEFAULT 1,
+  recurrence_count INTEGER NOT NULL DEFAULT 1,
+  room_locked BOOLEAN NOT NULL DEFAULT FALSE,
+  whiteboard_locked BOOLEAN NOT NULL DEFAULT FALSE,
+  whiteboard_editors INTEGER[] NOT NULL DEFAULT '{}',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   started_at TIMESTAMPTZ,
   ended_at TIMESTAMPTZ
 );
 ALTER TABLE live_classes
   ADD COLUMN IF NOT EXISTS batch_id UUID REFERENCES educator_batches(id) ON DELETE SET NULL;
+ALTER TABLE live_classes ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE live_classes ADD COLUMN IF NOT EXISTS agenda TEXT NOT NULL DEFAULT '';
+ALTER TABLE live_classes ADD COLUMN IF NOT EXISTS attachments JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE live_classes ADD COLUMN IF NOT EXISTS recurrence_series_id UUID;
+ALTER TABLE live_classes ADD COLUMN IF NOT EXISTS recurrence_index INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE live_classes ADD COLUMN IF NOT EXISTS recurrence_count INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE live_classes ADD COLUMN IF NOT EXISTS room_locked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE live_classes ADD COLUMN IF NOT EXISTS whiteboard_locked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE live_classes ADD COLUMN IF NOT EXISTS whiteboard_editors INTEGER[] NOT NULL DEFAULT '{}';
+DO $$
+DECLARE constraint_row RECORD;
+BEGIN
+  FOR constraint_row IN
+    SELECT conname FROM pg_constraint
+    WHERE conrelid='live_classes'::regclass AND contype='c'
+      AND pg_get_constraintdef(oid) LIKE '%status%'
+  LOOP
+    EXECUTE format('ALTER TABLE live_classes DROP CONSTRAINT %I', constraint_row.conname);
+  END LOOP;
+  ALTER TABLE live_classes ADD CONSTRAINT live_classes_status_check
+    CHECK (status IN ('scheduled','live','ended','cancelled'));
+END $$;
 CREATE TABLE IF NOT EXISTS live_class_participants (
   class_id UUID NOT NULL REFERENCES live_classes(id) ON DELETE CASCADE,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -934,6 +1040,28 @@ CREATE TABLE IF NOT EXISTS live_class_participants (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (class_id,user_id)
 );
+CREATE TABLE IF NOT EXISTS live_class_participant_admissions (
+  class_id UUID NOT NULL REFERENCES live_classes(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'invited'
+    CHECK (status IN ('invited','waiting','admitted','denied','removed')),
+  requested_at TIMESTAMPTZ,
+  decided_at TIMESTAMPTZ,
+  decided_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  PRIMARY KEY (class_id,user_id)
+);
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname='educator_demo_class_requests_live_class_id_fkey'
+      AND conrelid='educator_demo_class_requests'::regclass
+  ) THEN
+    ALTER TABLE educator_demo_class_requests
+      ADD CONSTRAINT educator_demo_class_requests_live_class_id_fkey
+      FOREIGN KEY (live_class_id) REFERENCES live_classes(id) ON DELETE SET NULL;
+  END IF;
+END $$;
 DO $$
 BEGIN
   IF EXISTS (
@@ -980,6 +1108,7 @@ CREATE TABLE IF NOT EXISTS live_class_recordings (
   size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
   started_at TIMESTAMPTZ,
   ended_at TIMESTAMPTZ,
+  retention_expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '30 days'),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -989,6 +1118,28 @@ CREATE TABLE IF NOT EXISTS live_class_recording_consents (
   consent BOOLEAN,
   responded_at TIMESTAMPTZ,
   PRIMARY KEY (recording_id,user_id)
+);
+ALTER TABLE live_class_recordings
+  ADD COLUMN IF NOT EXISTS retention_expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '30 days');
+CREATE TABLE IF NOT EXISTS live_class_messages (
+  id UUID PRIMARY KEY,
+  class_id UUID NOT NULL REFERENCES live_classes(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  message TEXT NOT NULL CHECK (length(message) BETWEEN 1 AND 1000),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_live_class_messages_class
+  ON live_class_messages(class_id,created_at DESC);
+CREATE TABLE IF NOT EXISTS live_class_followups (
+  id UUID PRIMARY KEY,
+  class_id UUID NOT NULL REFERENCES live_classes(id) ON DELETE CASCADE,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 120),
+  description TEXT NOT NULL DEFAULT '',
+  resource_url TEXT NOT NULL DEFAULT '',
+  due_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_live_class_recordings_class
   ON live_class_recordings(class_id,created_at DESC);
@@ -1011,6 +1162,34 @@ CREATE TABLE IF NOT EXISTS support_requests (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS safety_cases (
+  id BIGSERIAL PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  reporter_id INTEGER NOT NULL REFERENCES users(id),
+  category TEXT NOT NULL,
+  details TEXT NOT NULL CHECK (length(details) BETWEEN 1 AND 2000),
+  people_involved TEXT NOT NULL DEFAULT '',
+  priority TEXT NOT NULL CHECK (priority IN ('standard','urgent')),
+  status TEXT NOT NULL DEFAULT 'open'
+    CHECK (status IN ('open','in_review','referred','resolved','closed')),
+  reviewer_note TEXT NOT NULL DEFAULT '',
+  reviewer_id INTEGER REFERENCES users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_safety_cases_tenant_status
+  ON safety_cases(tenant_id,status,created_at DESC);
+CREATE TABLE IF NOT EXISTS safety_case_reviews (
+  id BIGSERIAL PRIMARY KEY,
+  case_id BIGINT NOT NULL REFERENCES safety_cases(id) ON DELETE CASCADE,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  reviewer_id INTEGER NOT NULL REFERENCES users(id),
+  status TEXT NOT NULL CHECK (status IN ('open','in_review','referred','resolved','closed')),
+  note TEXT NOT NULL CHECK (length(note) BETWEEN 1 AND 2000),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_safety_case_reviews_case
+  ON safety_case_reviews(tenant_id,case_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_support_requests_tenant_status
   ON support_requests(tenant_id, status, created_at DESC);
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -1034,6 +1213,48 @@ CREATE TABLE IF NOT EXISTS uploads (
   scan_status TEXT NOT NULL DEFAULT 'unscanned',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE uploads ALTER COLUMN size_bytes TYPE BIGINT;
+CREATE TABLE IF NOT EXISTS family_curriculum_selections (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  parent_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  learner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  catalog_entry_id UUID REFERENCES curriculum_catalog_entries(id) ON DELETE SET NULL,
+  board TEXT NOT NULL,
+  curriculum TEXT NOT NULL,
+  grade TEXT NOT NULL,
+  academic_year TEXT NOT NULL DEFAULT '',
+  subjects JSONB NOT NULL CHECK (jsonb_typeof(subjects)='array'),
+  syllabus_upload_id INTEGER REFERENCES uploads(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','archived')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  archived_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_family_curriculum_active_learner
+  ON family_curriculum_selections(tenant_id,learner_id) WHERE status='active';
+CREATE INDEX IF NOT EXISTS idx_family_curriculum_parent
+  ON family_curriculum_selections(tenant_id,parent_id,created_at DESC);
+CREATE TABLE IF NOT EXISTS family_study_plans (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  learner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  curriculum_selection_id UUID REFERENCES family_curriculum_selections(id) ON DELETE SET NULL,
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  updated_by INTEGER NOT NULL REFERENCES users(id),
+  title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 160),
+  subject TEXT NOT NULL CHECK (length(subject) BETWEEN 1 AND 80),
+  topic TEXT NOT NULL CHECK (length(topic) BETWEEN 1 AND 240),
+  study_date DATE NOT NULL,
+  duration_minutes INTEGER NOT NULL CHECK (duration_minutes BETWEEN 5 AND 600),
+  notes TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'planned'
+    CHECK (status IN ('planned','in_progress','completed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_family_study_plans_learner
+  ON family_study_plans(tenant_id,learner_id,study_date,created_at DESC);
 CREATE TABLE IF NOT EXISTS student_profile_certificates (
   id BIGSERIAL PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -1277,6 +1498,7 @@ CREATE TABLE IF NOT EXISTS family_account_applications (
   user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
   role TEXT NOT NULL CHECK (role IN ('parent','student')),
+  created_by INTEGER REFERENCES users(id),
   guardian_id INTEGER REFERENCES users(id),
   relationship TEXT,
   guardian_consent_recorded_at TIMESTAMPTZ,
@@ -1448,6 +1670,9 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
     ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_verified_at TIMESTAMPTZ;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS deactivated_at TIMESTAMPTZ;
+    ALTER TABLE family_account_applications ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id);
     ALTER TABLE users ADD COLUMN IF NOT EXISTS account_approval_status TEXT NOT NULL DEFAULT 'approved';
     ALTER TABLE users ADD COLUMN IF NOT EXISTS educator_approval_status TEXT NOT NULL DEFAULT 'approved';
     ALTER TABLE invoices ADD COLUMN IF NOT EXISTS plan_code TEXT;
@@ -1525,10 +1750,6 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
       WHERE role IN ('parent','student') AND account_approval_status='pending_review';
     UPDATE family_account_applications SET status='approved',updated_at=NOW()
       WHERE role IN ('parent','student') AND status='pending_review';
-    UPDATE users SET educator_approval_status='approved'
-      WHERE role IN ('teacher','tutor') AND educator_approval_status='pending_review';
-    UPDATE educator_applications e SET status='approved',updated_at=NOW()
-      FROM users u WHERE e.user_id=u.id AND u.role IN ('teacher','tutor') AND e.status='pending_review';
     CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_e164_unique
       ON users(phone_e164) WHERE phone_e164 IS NOT NULL;
     ALTER TABLE exam_attempts ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'submitted';
@@ -1948,7 +2169,7 @@ async function authenticateToken(token) {
   if (!payload.sub || !payload.tenant) return null;
   const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
   const result = await pool.query(
-    `SELECT u.id,u.name,u.email,u.role AS primary_role,u.secondary_role,u.is_demo,
+    `SELECT u.id,u.name,u.email,u.role AS primary_role,u.secondary_role,u.is_demo,u.is_active,
      u.profile_photo_upload_id,
      u.educator_approval_status,u.account_approval_status,u.phone_e164,u.email_verified_at,u.phone_verified_at,
        e.id AS educator_application_id,e.status AS educator_application_status,
@@ -1962,7 +2183,8 @@ async function authenticateToken(token) {
      JOIN user_sessions s ON s.user_id=u.id
      LEFT JOIN educator_applications e ON e.user_id=u.id
      LEFT JOIN family_account_applications f ON f.user_id=u.id
-     WHERE u.id=$1 AND u.tenant_id=$2 AND s.token_hash=$3 AND s.expires_at>NOW()
+     WHERE u.id=$1 AND u.tenant_id=$2 AND u.is_active=true
+       AND s.token_hash=$3 AND s.expires_at>NOW()
        AND ($4::boolean=false OR u.is_demo=false)`,
     [payload.sub, payload.tenant, tokenHash, isProduction],
   );
@@ -2056,6 +2278,14 @@ app.get("/api/live/classes/:classId/token", authenticate, requireRole("student",
   if (!liveClass || liveClass.status !== "live") {
     return res.status(404).json({ error: "Live class not found or you are not invited." });
   }
+  if (!liveClass.is_teacher) {
+    const admission = await pool.query(
+      `SELECT 1 FROM live_class_participant_admissions
+       WHERE class_id=$1 AND user_id=$2 AND status='admitted'`,
+      [liveClass.id, req.user.id],
+    );
+    if (!admission.rowCount) return res.status(403).json({ error: "The teacher must admit you before you can enter the media room." });
+  }
   const config = getLiveKitConfig();
   const now = Math.floor(Date.now() / 1000);
   const token = jwt.sign(
@@ -2084,11 +2314,40 @@ app.get("/api/educator-directory", authenticate, requireRole("student", "parent"
     return res.status(403).json({ error: "Account approval is required before requesting an educator connection." });
   }
   const educators = await pool.query(
-    `SELECT id,name,role,secondary_role FROM users
-     WHERE tenant_id=$1 AND is_demo=false AND account_approval_status='approved'
-       AND educator_approval_status='approved'
-       AND (role IN ('teacher','tutor') OR secondary_role IN ('teacher','tutor'))
-     ORDER BY name`,
+    `SELECT u.id,u.name,u.role,u.secondary_role,
+       COALESCE((
+         SELECT jsonb_build_object(
+           'professionalTitle',COALESCE(application.professional_profile->>'professionalTitle',''),
+           'bio',COALESCE(application.professional_profile->>'bio',''),
+           'city',COALESCE(application.professional_profile->>'city',''),
+           'timezone',COALESCE(application.professional_profile->>'timezone',''),
+           'qualification',COALESCE(application.qualification,''),
+           'institution',COALESCE(application.institution,''),
+           'subject',COALESCE(application.subject_specialization,''),
+           'experienceYears',application.experience_years
+         )
+         FROM educator_applications application
+         WHERE application.user_id=u.id AND application.tenant_id=u.tenant_id
+           AND application.status='approved'
+       ),'{}'::jsonb) AS profile,
+       COALESCE((
+         SELECT jsonb_agg(jsonb_build_object(
+           'id',course.id,'title',course.title,'subject',course.subject,
+           'grade',course.grade,'curriculum',course.curriculum,'description',course.description,
+           'alignmentStatus',course.alignment_status
+         ) ORDER BY course.title)
+         FROM learning_courses course
+         WHERE course.tenant_id=u.tenant_id AND course.status='published'
+           AND (course.created_by=u.id OR EXISTS (
+             SELECT 1 FROM learning_course_staff staff
+             WHERE staff.course_id=course.id AND staff.staff_user_id=u.id
+           ))
+       ),'[]'::jsonb) AS courses
+     FROM users u
+     WHERE u.tenant_id=$1 AND u.is_demo=false AND u.account_approval_status='approved'
+       AND u.educator_approval_status='approved'
+       AND (u.role IN ('teacher','tutor') OR u.secondary_role IN ('teacher','tutor'))
+     ORDER BY u.name`,
     [req.user.tenant_id],
   );
   const learners = req.user.role === "parent"
@@ -2107,12 +2366,59 @@ app.get("/api/educator-directory", authenticate, requireRole("student", "parent"
 app.get("/api/educator-connections", authenticate, requireRole("student", "parent", "teacher", "tutor"), async (req, res) => {
   const rows = await pool.query(
     `SELECT r.id,r.teacher_id,r.learner_id,r.requested_by,r.status,r.created_at,r.accepted_at,
-       t.name AS teacher_name,l.name AS learner_name,requester.name AS requested_by_name,
+       r.request_message,t.name AS teacher_name,l.name AS learner_name,requester.name AS requested_by_name,
        CASE WHEN r.requested_by=r.learner_id THEN 'student' ELSE 'parent' END AS requested_by_role
+       ,CASE WHEN r.status='accepted' AND $3 IN ('teacher','tutor') THEN jsonb_build_object(
+         'learnerId',l.id,'learnerName',l.name,
+         'academicProfile',COALESCE(application.profile->'academicProfile','{}'::jsonb),
+         'guardians',COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id',guardian.id,'name',guardian.name,'relationship',family.relationship
+           ) ORDER BY guardian.name)
+           FROM family_links family JOIN users guardian ON guardian.id=family.guardian_id
+           WHERE family.tenant_id=r.tenant_id AND family.learner_id=r.learner_id
+             AND family.revoked_at IS NULL
+         ),'[]'::jsonb)
+       ) ELSE NULL END AS learner_profile,
+       CASE WHEN r.status='accepted' AND $3 IN ('student','parent') THEN jsonb_build_object(
+         'name',t.name,'role',t.role,'secondaryRole',t.secondary_role,
+         'profile',jsonb_build_object(
+           'professionalTitle',COALESCE(educator.professional_profile->>'professionalTitle',''),
+           'bio',COALESCE(educator.professional_profile->>'bio',''),
+           'city',COALESCE(educator.professional_profile->>'city',''),
+           'timezone',COALESCE(educator.professional_profile->>'timezone',''),
+           'qualification',COALESCE(educator.qualification,''),
+           'institution',COALESCE(educator.institution,''),
+           'subject',COALESCE(educator.subject_specialization,''),
+           'experienceYears',educator.experience_years
+         )
+       ) ELSE NULL END AS educator_profile,
+       COALESCE((
+         SELECT jsonb_agg(jsonb_build_object(
+           'id',message.id,'senderId',message.sender_id,'senderName',sender.name,
+           'message',message.message,'createdAt',message.created_at
+         ) ORDER BY message.created_at,message.id)
+         FROM educator_connection_messages message
+         JOIN users sender ON sender.id=message.sender_id
+         WHERE message.connection_id=r.id AND message.tenant_id=r.tenant_id
+       ),'[]'::jsonb) AS messages,
+       COALESCE((
+         SELECT jsonb_agg(jsonb_build_object(
+           'id',demo.id,'subject',demo.subject,'preferredAt',demo.preferred_at,
+           'scheduledAt',demo.scheduled_at,'durationMinutes',demo.duration_minutes,
+           'note',demo.note,'teacherNote',demo.teacher_note,'status',demo.status,
+           'liveClassId',demo.live_class_id,'requestedBy',demo.requested_by
+         ) ORDER BY demo.created_at DESC)
+         FROM educator_demo_class_requests demo
+         WHERE demo.connection_id=r.id AND demo.tenant_id=r.tenant_id
+       ),'[]'::jsonb) AS demo_classes
      FROM educator_connection_requests r
      JOIN users t ON t.id=r.teacher_id
      JOIN users l ON l.id=r.learner_id
      JOIN users requester ON requester.id=r.requested_by
+     LEFT JOIN educator_applications educator ON educator.user_id=t.id AND educator.tenant_id=t.tenant_id
+     LEFT JOIN family_account_applications application ON application.user_id=l.id
+       AND application.tenant_id=l.tenant_id AND application.role='student'
      WHERE r.tenant_id=$1 AND (
        r.teacher_id=$2
        OR r.learner_id=$2
@@ -2131,9 +2437,11 @@ app.get("/api/educator-connections", authenticate, requireRole("student", "paren
 app.post("/api/educator-connections", authenticate, requireRole("student", "parent"), async (req, res) => {
   const teacherId = Number(req.body.teacherId);
   const learnerId = req.user.role === "student" ? req.user.id : Number(req.body.learnerId);
+  const requestMessage = normalizeConnectionMessage(req.body.message);
   if (req.user.account_approval_status !== "approved"
       || !Number.isInteger(teacherId) || teacherId <= 0
-      || !Number.isInteger(learnerId) || learnerId <= 0) {
+      || !Number.isInteger(learnerId) || learnerId <= 0
+      || requestMessage === null) {
     return res.status(400).json({ error: "Choose an approved educator and learner." });
   }
   const educator = await pool.query(
@@ -2158,13 +2466,14 @@ app.post("/api/educator-connections", authenticate, requireRole("student", "pare
     if (!familyLink.rowCount) return res.status(403).json({ error: "You can request connections only for your actively linked learners." });
   }
   const inserted = await pool.query(
-    `INSERT INTO educator_connection_requests(id,tenant_id,teacher_id,learner_id,requested_by)
-     VALUES ($1,$2,$3,$4,$5)
+    `INSERT INTO educator_connection_requests(id,tenant_id,teacher_id,learner_id,requested_by,request_message)
+     VALUES ($1,$2,$3,$4,$5,$6)
      ON CONFLICT (teacher_id,learner_id) DO UPDATE SET
-       status='pending',requested_by=EXCLUDED.requested_by,created_at=NOW(),updated_at=NOW(),accepted_at=NULL
+       status='pending',requested_by=EXCLUDED.requested_by,request_message=EXCLUDED.request_message,
+       created_at=NOW(),updated_at=NOW(),accepted_at=NULL
      WHERE educator_connection_requests.status='declined'
      RETURNING id,status`,
-    [crypto.randomUUID(), req.user.tenant_id, teacherId, learnerId, req.user.id],
+    [crypto.randomUUID(), req.user.tenant_id, teacherId, learnerId, req.user.id, requestMessage],
   );
   if (!inserted.rowCount) {
     return res.status(409).json({ error: "A request or accepted connection already exists for this educator and learner." });
@@ -2174,6 +2483,9 @@ app.post("/api/educator-connections", authenticate, requireRole("student", "pare
     [teacherId, "Educator connection request", `${req.user.name} requested a teacher connection for ${learner.rows[0].name}.`],
   );
   broadcast({ type: "notification", userId: teacherId });
+  broadcast({ type: "educator-connections-updated", userId: teacherId });
+  broadcast({ type: "educator-connections-updated", userId: req.user.id });
+  if (req.user.role === "parent") broadcast({ type: "educator-connections-updated", userId: learnerId });
   await audit(req, "educator_connection.requested", "educator_connection", inserted.rows[0].id);
   res.status(201).json({ connection: inserted.rows[0] });
 });
@@ -2210,9 +2522,191 @@ app.put("/api/educator-connections/:connectionId", authenticate, requireRole("te
       [recipientId, "Educator connection updated", notice],
     );
     broadcast({ type: "notification", userId: recipientId });
+    broadcast({ type: "educator-connections-updated", userId: recipientId });
   }
   await audit(req, `educator_connection.${decision}`, "educator_connection", connection.id);
+  await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, connection.learner_id);
+  if (decision === "declined") {
+    broadcast({
+      type: "learning-study-plan-updated",
+      tenantId: req.user.tenant_id,
+      userId: req.user.id,
+      learnerId: connection.learner_id,
+    });
+  }
   res.json({ connection: { id: connection.id, learnerId: connection.learner_id, status: decision } });
+});
+
+async function findAccessibleEducatorConnection(req, connectionId, client = pool) {
+  const result = await client.query(
+    `SELECT connection.id,connection.tenant_id,connection.teacher_id,connection.learner_id,
+       connection.requested_by,connection.status,learner.name AS learner_name,
+       teacher.name AS teacher_name
+     FROM educator_connection_requests connection
+     JOIN users learner ON learner.id=connection.learner_id AND learner.tenant_id=connection.tenant_id
+     JOIN users teacher ON teacher.id=connection.teacher_id AND teacher.tenant_id=connection.tenant_id
+     WHERE connection.id=$1 AND connection.tenant_id=$2 AND connection.status='accepted'
+       AND (
+         ($3 IN ('teacher','tutor') AND connection.teacher_id=$4)
+         OR ($3='student' AND connection.learner_id=$4)
+         OR ($3='parent' AND EXISTS (
+           SELECT 1 FROM family_links link
+           WHERE link.tenant_id=connection.tenant_id AND link.guardian_id=$4
+             AND link.learner_id=connection.learner_id AND link.revoked_at IS NULL
+         ))
+       )`,
+    [connectionId, req.user.tenant_id, req.user.role, req.user.id],
+  );
+  return result.rows[0] || null;
+}
+
+app.post("/api/educator-connections/:connectionId/messages", authenticate, requireRole("student", "parent", "teacher", "tutor"), async (req, res) => {
+  if (!isUuid(req.params.connectionId)) return res.status(400).json({ error: "A valid educator connection is required." });
+  const message = typeof req.body.message === "string" ? req.body.message.trim() : "";
+  if (!message || message.length > 4000) return res.status(400).json({ error: "Enter a message between 1 and 4,000 characters." });
+  const connection = await findAccessibleEducatorConnection(req, req.params.connectionId);
+  if (!connection) return res.status(404).json({ error: "Accepted educator connection not found." });
+  const saved = await pool.query(
+    `INSERT INTO educator_connection_messages(id,connection_id,tenant_id,sender_id,message)
+     VALUES ($1,$2,$3,$4,$5)
+     RETURNING id,connection_id,sender_id,message,created_at`,
+    [crypto.randomUUID(), connection.id, req.user.tenant_id, req.user.id, message],
+  );
+  const recipients = new Set([connection.teacher_id, connection.learner_id]);
+  const guardians = await pool.query(
+    `SELECT guardian_id FROM family_links
+     WHERE tenant_id=$1 AND learner_id=$2 AND revoked_at IS NULL`,
+    [req.user.tenant_id, connection.learner_id],
+  );
+  for (const guardian of guardians.rows) recipients.add(Number(guardian.guardian_id));
+  recipients.delete(Number(req.user.id));
+  const notifications = await pool.query(
+    `INSERT INTO notifications(user_id,title,body)
+     SELECT recipient_id,'New educator connection message',$2
+     FROM unnest($1::int[]) AS recipients(recipient_id)
+     RETURNING id,user_id,title,body,read_at,created_at`,
+    [[...recipients], `${req.user.name} sent a message about ${connection.learner_name}.`],
+  );
+  await audit(req, "educator_connection.message", "educator_connection", connection.id);
+  for (const notification of notifications.rows) {
+    broadcast({ type: "notification", userId: notification.user_id, notification });
+    broadcast({ type: "educator-connections-updated", userId: notification.user_id });
+  }
+  broadcast({ type: "educator-connections-updated", userId: req.user.id });
+  res.status(201).json({ message: saved.rows[0] });
+});
+
+app.post("/api/educator-connections/:connectionId/demo-classes", authenticate, requireRole("student", "parent"), async (req, res) => {
+  if (!isUuid(req.params.connectionId)) return res.status(400).json({ error: "A valid educator connection is required." });
+  const request = normalizeDemoClassRequest(req.body);
+  if (!request) {
+    return res.status(400).json({ error: "Choose a subject, a preferred time within 90 days, and an optional note up to 1,000 characters." });
+  }
+  const connection = await findAccessibleEducatorConnection(req, req.params.connectionId);
+  if (!connection) return res.status(404).json({ error: "Accepted educator connection not found." });
+  const created = await pool.query(
+    `INSERT INTO educator_demo_class_requests(
+       id,connection_id,tenant_id,learner_id,requested_by,teacher_id,subject,preferred_at,note
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+     RETURNING id,status,subject,preferred_at AS "preferredAt",note,created_at AS "createdAt"`,
+    [crypto.randomUUID(), connection.id, req.user.tenant_id, connection.learner_id, req.user.id,
+      connection.teacher_id, request.subject, request.preferredAt, request.note],
+  );
+  const notice = await pool.query(
+    `INSERT INTO notifications(user_id,title,body)
+     VALUES ($1,'Introductory class request',$2)
+     RETURNING id,user_id,title,body,read_at,created_at`,
+    [connection.teacher_id, `${req.user.name} requested a no-charge introductory ${request.subject} class for ${connection.learner_name}.`],
+  );
+  await audit(req, "educator_connection.demo_class.request", "educator_demo_class_request", created.rows[0].id);
+  broadcast({ type: "notification", userId: connection.teacher_id, notification: notice.rows[0] });
+  broadcast({ type: "educator-connections-updated", userId: connection.teacher_id });
+  broadcast({ type: "educator-connections-updated", userId: req.user.id });
+  res.status(201).json({ request: created.rows[0] });
+});
+
+app.patch("/api/educator-demo-classes/:requestId", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  if (!isUuid(req.params.requestId)) return res.status(400).json({ error: "A valid introductory class request is required." });
+  const decision = normalizeDemoClassDecision(req.body);
+  if (!decision) return res.status(400).json({ error: "Choose accept or decline; accepted requests require a valid future start time and 15–60 minute duration." });
+  const client = await pool.connect();
+  let saved;
+  let recipients = new Set();
+  try {
+    await client.query("BEGIN");
+    const request = await client.query(
+      `SELECT demo.*,connection.status AS connection_status,learner.name AS learner_name
+       FROM educator_demo_class_requests demo
+       JOIN educator_connection_requests connection ON connection.id=demo.connection_id
+       JOIN users learner ON learner.id=demo.learner_id
+       WHERE demo.id=$1 AND demo.tenant_id=$2 AND demo.teacher_id=$3 AND demo.status='pending'
+       FOR UPDATE OF demo`,
+      [req.params.requestId, req.user.tenant_id, req.user.id],
+    );
+    if (!request.rowCount || request.rows[0].connection_status !== "accepted") {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Pending introductory class request not found for this educator." });
+    }
+    const record = request.rows[0];
+    let liveClassId = null;
+    if (decision.status === "accepted") {
+      liveClassId = crypto.randomUUID();
+      await client.query(
+        `INSERT INTO live_classes(id,tenant_id,teacher_id,title,subject,scheduled_at,duration_minutes)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [liveClassId, req.user.tenant_id, req.user.id, `Introductory demo: ${record.subject}`,
+          record.subject, decision.scheduledAt, decision.durationMinutes],
+      );
+      await client.query(
+        `INSERT INTO live_class_participants(class_id,user_id,invited_by)
+         VALUES ($1,$2,$3)`,
+        [liveClassId, record.learner_id, req.user.id],
+      );
+    }
+    const updated = await client.query(
+      `UPDATE educator_demo_class_requests SET status=$1,scheduled_at=$2,duration_minutes=$3,
+         teacher_note=$4,live_class_id=$5,updated_at=NOW()
+       WHERE id=$6
+       RETURNING id,status,subject,preferred_at AS "preferredAt",scheduled_at AS "scheduledAt",
+         duration_minutes AS "durationMinutes",note,teacher_note AS "teacherNote",
+         live_class_id AS "liveClassId"`,
+      [decision.status, decision.status === "accepted" ? decision.scheduledAt : null,
+        decision.durationMinutes || record.duration_minutes, decision.teacherNote, liveClassId, record.id],
+    );
+    const family = await client.query(
+      `SELECT guardian_id FROM family_links
+       WHERE tenant_id=$1 AND learner_id=$2 AND revoked_at IS NULL`,
+      [req.user.tenant_id, record.learner_id],
+    );
+    recipients = new Set([Number(record.requested_by), Number(record.learner_id)]);
+    for (const guardian of family.rows) recipients.add(Number(guardian.guardian_id));
+    recipients.delete(Number(req.user.id));
+    const message = decision.status === "accepted"
+      ? `Introductory ${record.subject} class accepted for ${record.learner_name}.`
+      : `Introductory ${record.subject} class request for ${record.learner_name} was declined.${decision.teacherNote ? ` ${decision.teacherNote}` : ""}`;
+    const notifications = await client.query(
+      `INSERT INTO notifications(user_id,title,body)
+       SELECT recipient_id,'Introductory class request updated',$2
+       FROM unnest($1::int[]) AS recipients(recipient_id)
+       RETURNING id,user_id,title,body,read_at,created_at`,
+      [[...recipients], message],
+    );
+    await client.query("COMMIT");
+    saved = { request: updated.rows[0], notifications: notifications.rows, learnerId: record.learner_id };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, `educator_connection.demo_class.${decision.status}`, "educator_demo_class_request", req.params.requestId);
+  for (const notification of saved.notifications) {
+    broadcast({ type: "notification", userId: notification.user_id, notification });
+    broadcast({ type: "educator-connections-updated", userId: notification.user_id });
+  }
+  broadcast({ type: "educator-connections-updated", userId: req.user.id });
+  if (saved.request.liveClassId) broadcast({ type: "live-class-list-updated", tenantId: req.user.tenant_id });
+  res.json({ request: saved.request, message: decision.status === "accepted" ? "Introductory class scheduled without a charge." : "Introductory class request declined." });
 });
 
 app.get("/api/educator-roster", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
@@ -2232,6 +2726,7 @@ app.get("/api/educator-roster", authenticate, requireRole("teacher", "tutor"), a
     ),
     pool.query(
       `SELECT r.id,r.learner_id,u.name AS learner_name,requester.name AS requested_by_name,
+         r.request_message,
          CASE WHEN r.requested_by=r.learner_id THEN 'student' ELSE 'parent' END AS requested_by_role,
          r.created_at
        FROM educator_connection_requests r
@@ -2363,6 +2858,8 @@ async function authenticate(req, res, next) {
     const applicationRoute = /^\/api\/auth\/family-applications\/[0-9a-f-]{36}\/(profile|verify-phone|resend-phone)$/i.test(req.path);
     const accountRoute = req.path === "/api/auth/me"
       || (req.path === "/api/auth/profile" && req.method === "GET")
+      || (req.path === "/api/auth/change-password" && req.method === "POST")
+      || (req.path === "/api/auth/account" && req.method === "DELETE")
       || (req.method === "GET" && (
         req.path === "/api/student/profile"
         || req.path === "/api/student/profile/photo"
@@ -2379,9 +2876,11 @@ async function authenticate(req, res, next) {
     }
   }
   if (["teacher", "tutor"].includes(user.primary_role) && user.educator_approval_status !== "approved") {
-    const applicationRoute = /^\/api\/auth\/educator-applications\/[0-9a-f-]{36}\/(profile|verify-phone)$/i.test(req.path);
+    const applicationRoute = /^\/api\/auth\/educator-applications\/[0-9a-f-]{36}\/(profile|verify-phone|resubmit)$/i.test(req.path);
     const accountRoute = req.path === "/api/auth/me"
       || (req.path === "/api/auth/profile" && req.method === "GET")
+      || (req.path === "/api/auth/change-password" && req.method === "POST")
+      || (req.path === "/api/auth/account" && req.method === "DELETE")
       || (req.path === "/api/auth/logout" && req.method === "POST");
     if (!applicationRoute && !accountRoute) {
       return res.status(403).json({
@@ -2409,6 +2908,11 @@ function requireRealSuperAdmin(req, res, next) {
   if (req.user.role !== "system" || req.user.is_demo) {
     return res.status(403).json({ error: "Only the real Super Admin can review admin applications." });
   }
+  next();
+}
+
+function requireNonDemoAccount(req, res, next) {
+  if (req.user.is_demo) return res.status(403).json({ error: "Demo accounts cannot access live operations records." });
   next();
 }
 
@@ -2455,6 +2959,7 @@ function broadcast(event) {
   for (const [client, session] of clients) {
     const { user } = session;
     if (event.systemAdminsOnly && user.role !== "system") continue;
+    if (event.roles && !event.roles.includes(user.role)) continue;
     if (event.userId != null && Number(event.userId) !== user.id) continue;
     if (tenantId != null && Number(tenantId) !== user.tenant_id) continue;
     if (client.readyState === WebSocket.OPEN) client.send(payload);
@@ -2611,7 +3116,7 @@ function hashLoginOtp(challengeId, channel, code) {
 
 async function deliverEducatorOtp(application, channel, code, accountType = "educator") {
   const destination = channel === "email" ? application.email : application.phone_e164;
-  const message = `Your EduPilot ${channel === "email" ? "email" : "phone"} verification code is ${code}. It expires in 10 minutes.`;
+  const message = `Your EduPilot ${channel === "email" ? "email" : "phone"} verification code is ${code}. It expires in 10 minutes.${accountType === "student" && channel === "email" ? ` Your student account application reference is ${application.id}. Open Student sign in, then choose Verify a new student account.` : ""}`;
   let delivery;
   if (channel === "email") {
     if (process.env.SMTP_HOST) {
@@ -3875,6 +4380,303 @@ app.post("/api/auth/educator-applications/:applicationId/resend", async (req, re
   }
 });
 
+app.get("/api/access/users", authenticate, requireRole("admin", "system"), async (req, res) => {
+  if (req.user.is_demo) return res.status(403).json({ error: "Real administrator access is required." });
+  const systemWide = req.user.role === "system";
+  const result = await pool.query(
+    `SELECT id,name,email,role,secondary_role,account_approval_status,
+            educator_approval_status,is_active,tenant_id,created_at
+     FROM users
+     WHERE ($1::boolean OR tenant_id=$2) AND role<>'system' AND is_demo=false
+     ORDER BY role,name,id
+     LIMIT 500`,
+    [systemWide, req.user.tenant_id],
+  );
+  res.json({ users: result.rows });
+});
+
+app.patch("/api/access/users/:userId/role", authenticate, requireRole("system"), requireRealSuperAdmin, async (req, res) => {
+  const targetId = Number(req.params.userId);
+  const roleChange = normalizeAccessRoleChange(req.body);
+  if (!Number.isSafeInteger(targetId) || targetId < 1 || !roleChange) {
+    return res.status(400).json({ error: "Choose a valid account role and optional teacher/tutor workspace." });
+  }
+  if (targetId === req.user.id) {
+    return res.status(409).json({ error: "The active Super Admin account cannot change its own access." });
+  }
+  const client = await pool.connect();
+  let updatedUser;
+  let previousRole;
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT id FROM tenants WHERE id=$1 FOR UPDATE", [req.user.tenant_id]);
+    const target = await client.query(
+      `SELECT id,role,educator_approval_status
+       FROM users
+       WHERE id=$1 AND tenant_id=$2 AND role<>'system' AND is_demo=false
+         AND account_approval_status='approved'
+       FOR UPDATE`,
+      [targetId, req.user.tenant_id],
+    );
+    if (!target.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Approved account not found in this organization." });
+    }
+    previousRole = target.rows[0].role;
+    if (["teacher", "tutor"].includes(roleChange.role)
+      && target.rows[0].educator_approval_status !== "approved") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Only an approved educator account can receive teacher or tutor access." });
+    }
+    if (target.rows[0].role === "admin" && roleChange.role !== "admin") {
+      const admins = await client.query(
+        `SELECT COUNT(*)::int AS count FROM users
+         WHERE tenant_id=$1 AND role='admin' AND is_demo=false AND account_approval_status='approved'`,
+        [req.user.tenant_id],
+      );
+      if (admins.rows[0].count <= 1) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "Keep at least one approved organization admin assigned." });
+      }
+    }
+    const result = await client.query(
+      `UPDATE users SET role=$1,secondary_role=$2
+       WHERE id=$3 AND tenant_id=$4
+       RETURNING id,name,email,role,secondary_role,account_approval_status,educator_approval_status`,
+      [roleChange.role, roleChange.secondaryRole, targetId, req.user.tenant_id],
+    );
+    await client.query(
+      `INSERT INTO tenant_memberships(tenant_id,user_id,role) VALUES ($1,$2,$3)
+       ON CONFLICT (tenant_id,user_id) DO UPDATE SET role=EXCLUDED.role`,
+      [req.user.tenant_id, targetId, roleChange.role],
+    );
+    await client.query("DELETE FROM user_sessions WHERE user_id=$1", [targetId]);
+    updatedUser = result.rows[0];
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "access.role.update", "user", String(targetId), {
+    previousRole,
+    role: roleChange.role,
+    secondaryRole: roleChange.secondaryRole,
+  });
+  closeUserSockets(targetId);
+  broadcast({ type: "access-updated", tenantId: req.user.tenant_id, roles: ["system"] });
+  res.json({ user: updatedUser, message: "Access updated; the account must sign in again." });
+});
+
+app.post("/api/admin/students", authenticate, requireRole("admin", "system"), async (req, res) => {
+  const name = String(req.body.name || "").trim();
+  const email = String(req.body.email || "").trim().toLowerCase();
+  const password = String(req.body.password || "");
+  const tenantId = req.user.role === "system"
+    ? Number(req.body.tenantId || req.user.tenant_id)
+    : req.user.tenant_id;
+  if (req.user.is_demo || !name || name.length > 100
+      || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254
+      || password.length < 8 || !Number.isSafeInteger(tenantId) || tenantId < 1
+      || req.body.authorizationConfirmed !== true) {
+    return res.status(400).json({ error: "Enter the student name, valid email, 8-character password, and confirm you are authorized to create this account." });
+  }
+  const applicationId = crypto.randomUUID();
+  const emailCode = createEducatorOtp();
+  const client = await pool.connect();
+  let learner;
+  try {
+    await client.query("BEGIN");
+    const tenant = await client.query("SELECT id FROM tenants WHERE id=$1 FOR SHARE", [tenantId]);
+    if (!tenant.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Organization not found." });
+    }
+    const passwordHash = await bcrypt.hash(password, 10);
+    const created = await client.query(
+      `INSERT INTO users(name,email,password_hash,role,tenant_id,is_demo,account_approval_status)
+       VALUES ($1,$2,$3,'student',$4,false,'pending_verification')
+       RETURNING id,name,email,role,tenant_id`,
+      [name, email, passwordHash, tenantId],
+    );
+    learner = created.rows[0];
+    await client.query(
+      "INSERT INTO tenant_memberships(tenant_id,user_id,role) VALUES ($1,$2,'student')",
+      [tenantId, learner.id],
+    );
+    await client.query(
+      `INSERT INTO family_account_applications(id,user_id,tenant_id,role,created_by,profile,status)
+       VALUES ($1,$2,$3,'student',$4,'{}'::jsonb,'pending_verification')`,
+      [applicationId, learner.id, tenantId, req.user.id],
+    );
+    await client.query(
+      `INSERT INTO family_account_verification_codes(application_id,channel,code_hash,expires_at)
+       VALUES ($1,'email',$2,NOW()+INTERVAL '10 minutes')`,
+      [applicationId, hashEducatorOtp(applicationId, "email", emailCode)],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if (error.code === "23505") return res.status(409).json({ error: "An account with this email already exists." });
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "admin.student.create", "family_account_application", applicationId, { tenantId });
+  let delivery;
+  try {
+    delivery = await deliverEducatorOtp({ id: applicationId, email }, "email", emailCode, "student");
+  } catch (error) {
+    console.error(`[student-verification] email delivery failed for application ${applicationId}: ${error.message}`);
+    delivery = { status: "failed" };
+  }
+  res.status(201).json({
+    applicationId,
+    learner,
+    delivery,
+    message: "Student account created. The learner must verify their email and complete their profile before access is activated.",
+  });
+});
+
+app.get("/api/educator-applications", authenticate, requireRole("admin", "system"), async (req, res) => {
+  if (req.user.is_demo) return res.status(403).json({ error: "Real administrator access is required." });
+  const systemWide = req.user.role === "system";
+  const result = await pool.query(
+    `SELECT e.id,e.user_id,e.tenant_id,e.status,e.review_note,e.created_at,e.updated_at,
+            e.teacher_registration_id,e.qualification,e.institution,e.subject_specialization,
+            e.experience_years,e.professional_profile,
+            u.name,u.email,u.role,u.email_verified_at
+     FROM educator_applications e JOIN users u ON u.id=e.user_id
+     WHERE ($1::boolean OR e.tenant_id=$2)
+       AND e.status IN ('pending_review','rejected','approved')
+     ORDER BY CASE e.status WHEN 'pending_review' THEN 0 WHEN 'rejected' THEN 1 ELSE 2 END,e.created_at DESC
+     LIMIT 300`,
+    [systemWide, req.user.tenant_id],
+  );
+  res.json({ applications: result.rows });
+});
+
+app.patch("/api/educator-applications/:applicationId", authenticate, requireRole("admin", "system"), async (req, res) => {
+  const applicationId = String(req.params.applicationId || "");
+  const status = String(req.body.status || "");
+  const reviewNote = String(req.body.reviewNote || "").trim();
+  if (req.user.is_demo || !isUuid(applicationId) || !["approved", "rejected"].includes(status)
+      || reviewNote.length > 1000 || (status === "rejected" && !reviewNote)) {
+    return res.status(400).json({ error: "Choose approve or reject and provide a review note when rejecting." });
+  }
+  const client = await pool.connect();
+  let application;
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT e.id,e.user_id,e.tenant_id,e.status,u.name,u.email,u.email_verified_at,
+              e.profile_submitted_at
+       FROM educator_applications e JOIN users u ON u.id=e.user_id
+       WHERE e.id=$1 AND ($2::boolean OR e.tenant_id=$3)
+       FOR UPDATE OF e,u`,
+      [applicationId, req.user.role === "system", req.user.tenant_id],
+    );
+    if (!found.rowCount || found.rows[0].status !== "pending_review"
+        || !found.rows[0].email_verified_at || !found.rows[0].profile_submitted_at) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Verified educator profile awaiting review was not found." });
+    }
+    application = found.rows[0];
+    await client.query(
+      `UPDATE educator_applications
+       SET status=$1,review_note=$2,reviewed_by=$3,reviewed_at=NOW(),updated_at=NOW()
+       WHERE id=$4`,
+      [status, reviewNote || null, req.user.id, applicationId],
+    );
+    await client.query(
+      "UPDATE users SET educator_approval_status=$1 WHERE id=$2",
+      [status, application.user_id],
+    );
+    await client.query("DELETE FROM user_sessions WHERE user_id=$1", [application.user_id]);
+    const notification = await client.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+      [
+        application.user_id,
+        status === "approved" ? "Educator account approved" : "Educator profile needs changes",
+        status === "approved"
+          ? "Your educator account is approved and active."
+          : `Your educator profile needs changes before approval. ${reviewNote}`,
+      ],
+    );
+    await client.query("COMMIT");
+    broadcast({ type: "notification", userId: application.user_id, notification: notification.rows[0] });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, `educator.application.${status}`, "educator_application", applicationId, { reviewNote });
+  closeUserSockets(application.user_id);
+  res.json({ application: { id: applicationId, status, reviewNote }, message: `Educator profile ${status}.` });
+});
+
+app.patch("/api/access/users/:userId/status", authenticate, requireRole("admin", "system"), async (req, res) => {
+  const targetId = Number(req.params.userId);
+  const isActive = normalizeAccountActiveInput(req.body.isActive);
+  const systemWide = req.user.role === "system";
+  if (req.user.is_demo || !Number.isSafeInteger(targetId) || targetId < 1 || isActive === null) {
+    return res.status(400).json({ error: "Choose a valid account and active status." });
+  }
+  if (targetId === req.user.id) {
+    return res.status(409).json({ error: "Use the account deactivation action to deactivate your own account." });
+  }
+  const client = await pool.connect();
+  let target;
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT id,role,tenant_id,account_approval_status,educator_approval_status,is_active
+       FROM users WHERE id=$1 AND role<>'system' AND is_demo=false
+         AND ($2::boolean OR tenant_id=$3) FOR UPDATE`,
+      [targetId, systemWide, req.user.tenant_id],
+    );
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Account not found in your organization." });
+    }
+    target = found.rows[0];
+    if (isActive && (target.account_approval_status !== "approved"
+        || (["teacher", "tutor"].includes(target.role) && target.educator_approval_status !== "approved"))) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Complete required account verification and approval before activating this account." });
+    }
+    if (!isActive && target.role === "admin") {
+      const activeAdmins = await client.query(
+        `SELECT COUNT(*)::int AS count FROM users
+         WHERE tenant_id=$1 AND role='admin' AND is_demo=false AND is_active=true
+           AND account_approval_status='approved' AND id<>$2`,
+        [target.tenant_id, targetId],
+      );
+      if (activeAdmins.rows[0].count < 1) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "Keep at least one active approved administrator for this organization." });
+      }
+    }
+    await client.query(
+      "UPDATE users SET is_active=$1,deactivated_at=CASE WHEN $1 THEN NULL ELSE NOW() END WHERE id=$2",
+      [isActive, targetId],
+    );
+    if (!isActive) await client.query("DELETE FROM user_sessions WHERE user_id=$1", [targetId]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (!isActive) closeUserSockets(targetId);
+  await audit(req, `account.${isActive ? "activated" : "deactivated"}`, "user", String(targetId));
+  broadcast({ type: "access-updated", tenantId: target.tenant_id, roles: ["admin", "system"] });
+  res.json({ user: { id: targetId, is_active: isActive }, message: `Account ${isActive ? "activated" : "deactivated"}.` });
+});
+
 app.post("/api/auth/educator-applications/:applicationId/verify", async (req, res) => {
   const applicationId = String(req.params.applicationId || "");
   if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid educator application." });
@@ -4086,44 +4888,49 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     teachingMode, availability, classSizePreference, hourlyRate, rateCurrency,
     awardsPublications, portfolioUrl, certificateExpiry, referencesConsent, payoutConsent,
   };
-  const encryptedSensitiveDetails = encryptEducatorSensitiveDetails({
-    nationalId,
-    references,
-    accountHolderName,
-    bankName,
-    bankCountry,
-    payoutAccount,
-    routingCode,
-    swiftBic,
-    payoutCurrency,
-  });
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
     const pending = await client.query(
-      "SELECT id FROM educator_applications WHERE id=$1 AND user_id=$2 AND status='profile_incomplete' FOR UPDATE",
+      `SELECT id,status,sensitive_details_encrypted FROM educator_applications
+       WHERE id=$1 AND user_id=$2 AND status IN ('profile_incomplete','pending_review','rejected','approved')
+       FOR UPDATE`,
       [applicationId, req.user.id],
     );
     if (!pending.rowCount) {
       await client.query("ROLLBACK");
       return invalid(409, "This application is no longer waiting for profile details.");
     }
+    const existingSensitive = pending.rows[0].sensitive_details_encrypted
+      ? decryptEducatorSensitiveDetails(pending.rows[0].sensitive_details_encrypted)
+      : {};
+    const submittedSensitive = {
+      nationalId, references, accountHolderName, bankName, bankCountry,
+      payoutAccount, routingCode, swiftBic, payoutCurrency,
+    };
+    const mergedSensitive = Object.fromEntries(
+      Object.entries(submittedSensitive).map(([key, value]) => [key, value || existingSensitive[key] || ""]),
+    );
+    const nextStatus = pending.rows[0].status === "approved" ? "approved" : "pending_review";
     await client.query(
       `UPDATE educator_applications SET teacher_registration_id=$1,qualification=$2,institution=$3,
          subject_specialization=$4,experience_years=$5,profile_photo_upload_id=NULL,educator_id_upload_id=NULL,
          qualification_upload_id=NULL,identity_document_upload_id=NULL,background_check_upload_id=NULL,
          professional_profile=$6::jsonb,sensitive_details_encrypted=$7,
          profile_submitted_at=NOW(),profile_confirmed_at=CASE WHEN $8::boolean THEN NOW() ELSE NULL END,
-         status='approved',updated_at=NOW()
-       WHERE id=$9 AND user_id=$10`,
+         status=$9,review_note=CASE WHEN $9='pending_review' THEN NULL ELSE review_note END,
+         reviewed_by=CASE WHEN $9='pending_review' THEN NULL ELSE reviewed_by END,
+         reviewed_at=CASE WHEN $9='pending_review' THEN NULL ELSE reviewed_at END,
+         updated_at=NOW()
+       WHERE id=$10 AND user_id=$11`,
       [registrationId || null, qualification || null, institution || null, subject || null,
         experienceYearsInput ? experienceYears : null,
-        JSON.stringify(professionalProfile), encryptedSensitiveDetails,
-        req.body.detailsConfirmed === "true", applicationId, req.user.id],
+        JSON.stringify(professionalProfile), encryptEducatorSensitiveDetails(mergedSensitive),
+        req.body.detailsConfirmed === "true", nextStatus, applicationId, req.user.id],
     );
     await client.query(
-      "UPDATE users SET educator_approval_status='approved' WHERE id=$1",
-      [req.user.id],
+      "UPDATE users SET educator_approval_status=$1 WHERE id=$2",
+      [nextStatus, req.user.id],
     );
     await client.query("COMMIT");
   } catch (error) {
@@ -4136,9 +4943,44 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
   await audit(req, "educator.profile.submit", "educator_application", applicationId);
   res.status(201).json({
     applicationId,
-    status: "approved",
-    message: "Your profile is complete and your educator account is active.",
+    status: nextStatus,
+    message: nextStatus === "approved"
+      ? "Your educator profile was updated."
+      : "Your profile is complete and has been submitted for administrator approval.",
   });
+});
+
+app.post("/api/auth/educator-applications/:applicationId/resubmit", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const applicationId = String(req.params.applicationId || "");
+  if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid educator application." });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const updated = await client.query(
+      `UPDATE educator_applications
+       SET status='pending_review',review_note=NULL,reviewed_by=NULL,reviewed_at=NULL,updated_at=NOW()
+       WHERE id=$1 AND user_id=$2 AND tenant_id=$3 AND status='rejected'
+         AND profile_submitted_at IS NOT NULL
+       RETURNING id`,
+      [applicationId, req.user.id, req.user.tenant_id],
+    );
+    if (!updated.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "A rejected completed educator profile was not found." });
+    }
+    await client.query(
+      "UPDATE users SET educator_approval_status='pending_review' WHERE id=$1",
+      [req.user.id],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "educator.application.resubmitted", "educator_application", applicationId);
+  res.json({ status: "pending_review", message: "Your educator profile has been resubmitted for administrator review." });
 });
 
 app.post("/api/auth/educator-applications/:applicationId/verify-phone", authenticate, async (req, res) => {
@@ -4192,11 +5034,11 @@ app.post("/api/auth/educator-applications/:applicationId/verify-phone", authenti
       [applicationId],
     );
     await client.query(
-      "UPDATE educator_applications SET status='approved',updated_at=NOW() WHERE id=$1",
+      "UPDATE educator_applications SET status='pending_review',updated_at=NOW() WHERE id=$1",
       [applicationId],
     );
     await client.query(
-      "UPDATE users SET phone_verified_at=NOW(),educator_approval_status='approved' WHERE id=$1",
+      "UPDATE users SET phone_verified_at=NOW(),educator_approval_status='pending_review' WHERE id=$1",
       [req.user.id],
     );
     await client.query("COMMIT");
@@ -4208,8 +5050,8 @@ app.post("/api/auth/educator-applications/:applicationId/verify-phone", authenti
   }
   await audit(req, "educator.profile.phone_verified", "educator_application", applicationId);
   res.json({
-    status: "approved",
-    message: "Phone verified. Your educator account is active.",
+    status: "pending_review",
+    message: "Phone verified. Your educator profile is awaiting administrator approval.",
   });
 });
 
@@ -4228,7 +5070,7 @@ app.post("/api/auth/login", async (req, res) => {
                 u.name,u.email,u.role,u.secondary_role,u.tenant_id,u.is_demo,
                 u.account_approval_status,u.educator_approval_status
          FROM login_verification_codes c JOIN users u ON u.id=c.user_id
-         WHERE c.id=$1 FOR UPDATE OF c`,
+         WHERE c.id=$1 AND u.is_active=true FOR UPDATE OF c`,
         [loginChallengeId],
       );
       if (!challenge.rowCount) {
@@ -4236,6 +5078,14 @@ app.post("/api/auth/login", async (req, res) => {
         return res.status(404).json({ error: "This sign-in OTP has expired. Sign in again." });
       }
       const row = challenge.rows[0];
+      const requestedRole = String(req.body.requestedRole || "");
+      const resolvedRole = requestedRole
+        ? resolveLoginRole({ role: row.role, secondary_role: row.secondary_role }, requestedRole)
+        : row.active_role;
+      if (!resolvedRole || resolvedRole !== row.active_role) {
+        await client.query("ROLLBACK");
+        return res.status(403).json({ error: "This account does not have access to that portal." });
+      }
       if (row.attempts >= 5 || new Date(row.expires_at).getTime() <= Date.now()) {
         await client.query("DELETE FROM login_verification_codes WHERE id=$1", [loginChallengeId]);
         await client.query("COMMIT");
@@ -4281,7 +5131,7 @@ app.post("/api/auth/login", async (req, res) => {
        f.review_note AS family_review_note
      FROM users u LEFT JOIN educator_applications e ON e.user_id=u.id
      LEFT JOIN family_account_applications f ON f.user_id=u.id
-     WHERE lower(u.email)=lower($1)`,
+     WHERE lower(u.email)=lower($1) AND u.is_active=true`,
     [email],
   );
   if (!result.rowCount || (isProduction && result.rows[0].is_demo)
@@ -4289,15 +5139,17 @@ app.post("/api/auth/login", async (req, res) => {
     return res.status(401).json({ error: "Email or password is incorrect." });
   }
   const user = result.rows[0];
+  const requestedRole = String(req.body.requestedRole || "");
+  const activeRole = resolveLoginRole(user, requestedRole);
+  if (!activeRole) {
+    return res.status(403).json({ error: "This account does not have access to that portal." });
+  }
   if (["parent", "student"].includes(user.role) && user.account_approval_status === "pending_verification") {
     return res.status(403).json({ error: "Verify your email before signing in." });
   }
   if (["teacher", "tutor"].includes(user.role)) {
     if (user.educator_approval_status === "pending_verification") {
       return res.status(403).json({ error: "Verify your email before signing in." });
-    }
-    if (user.educator_approval_status === "rejected") {
-      return res.status(403).json({ error: "Your educator profile was not approved. Contact the academy administrator." });
     }
   }
   if (user.role === "admin" && user.account_approval_status !== "approved") {
@@ -4308,18 +5160,6 @@ app.post("/api/auth/login", async (req, res) => {
     });
   }
   user.primary_role = user.role;
-  const requestedRole = String(req.body.requestedRole || "");
-  let activeRole = user.role;
-  if (requestedRole === "educator") {
-    if (![user.role, user.secondary_role].some((role) => ["teacher", "tutor"].includes(role))) {
-      return res.status(403).json({ error: "This account does not have access to the educator portal." });
-    }
-  } else if (["teacher", "tutor"].includes(requestedRole)) {
-    if (![user.role, user.secondary_role].includes(requestedRole)) {
-      return res.status(403).json({ error: "This account does not have access to that educator workspace." });
-    }
-    activeRole = requestedRole;
-  }
   if (!loginOtpEnabled) {
     delete user.password_hash;
     delete user.is_demo;
@@ -4442,7 +5282,7 @@ app.post("/api/auth/forgot", async (req, res) => {
   if (!process.env.SMTP_HOST && (!isLoopbackRequest || isProduction)) {
     return res.status(503).json({ error: "Password recovery email is unavailable. Configure SMTP for this server." });
   }
-  const result = await pool.query("SELECT id,email,name FROM users WHERE email=$1 AND is_demo=false", [email]);
+  const result = await pool.query("SELECT id,email,name FROM users WHERE email=$1 AND is_demo=false AND is_active=true", [email]);
   let localResetToken;
   if (result.rowCount) {
     const raw = crypto.randomBytes(32).toString("hex");
@@ -4475,7 +5315,7 @@ app.post("/api/auth/reset", async (req, res) => {
     `SELECT t.user_id FROM password_reset_tokens t
      JOIN users u ON u.id=t.user_id
      WHERE t.token_hash=$1 AND t.expires_at>NOW() AND t.used_at IS NULL
-       AND u.is_demo=false`,
+       AND u.is_demo=false AND u.is_active=true`,
     [hash],
   );
   if (!found.rowCount) return res.status(400).json({ error: "Reset token is invalid or expired." });
@@ -4565,6 +5405,95 @@ app.get("/api/auth/profile", authenticate, async (req, res) => {
   });
 });
 
+app.get("/api/auth/family-profile", authenticate, requireRole("parent", "student"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT id,role,status,profile
+     FROM family_account_applications
+     WHERE user_id=$1 AND tenant_id=$2`,
+    [req.user.id, req.user.tenant_id],
+  );
+  res.json({ application: result.rows[0] || null, profile: result.rows[0]?.profile || {} });
+});
+
+app.get("/api/auth/educator-profile", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT id,status,teacher_registration_id,qualification,institution,subject_specialization,
+            experience_years,professional_profile
+     FROM educator_applications WHERE user_id=$1 AND tenant_id=$2`,
+    [req.user.id, req.user.tenant_id],
+  );
+  res.json({ application: result.rows[0] || null });
+});
+
+app.put("/api/auth/educator-profile", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const applicationId = String(req.body.applicationId || "");
+  const displayName = String(req.body.displayName || "").trim();
+  const professionalTitle = String(req.body.professionalTitle || "").trim();
+  const bio = String(req.body.bio || "").trim();
+  const city = String(req.body.city || "").trim();
+  const timezone = String(req.body.timezone || "").trim();
+  const qualification = String(req.body.qualification || "").trim();
+  const institution = String(req.body.institution || "").trim();
+  const subject = String(req.body.subject || "").trim();
+  const experienceInput = String(req.body.experienceYears ?? "").trim();
+  const experienceYears = experienceInput === "" ? null : Number(experienceInput);
+  if (!isUuid(applicationId) || !displayName || displayName.length > 100
+      || professionalTitle.length > 120 || bio.length > 1500 || city.length > 120 || timezone.length > 80
+      || qualification.length > 120 || institution.length > 160 || subject.length > 120
+      || (experienceYears !== null && (!Number.isInteger(experienceYears) || experienceYears < 0 || experienceYears > 60))) {
+    return res.status(400).json({ error: "Check the educator profile fields and their length limits." });
+  }
+  const client = await pool.connect();
+  let application;
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT id,status,teacher_registration_id,qualification,institution,subject_specialization,
+              experience_years,professional_profile
+       FROM educator_applications
+       WHERE id=$1 AND user_id=$2 AND tenant_id=$3 AND status='approved'
+       FOR UPDATE`,
+      [applicationId, req.user.id, req.user.tenant_id],
+    );
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Active educator profile not found." });
+    }
+    application = found.rows[0];
+    const previous = application.professional_profile || {};
+    const professionalProfile = {
+      ...previous,
+      displayName,
+      professionalTitle,
+      bio,
+      city,
+      timezone,
+    };
+    await client.query(
+      `UPDATE educator_applications SET qualification=$1,institution=$2,subject_specialization=$3,
+         experience_years=$4,professional_profile=$5::jsonb,updated_at=NOW()
+       WHERE id=$6 AND user_id=$7`,
+      [
+        qualification || null, institution || null, subject || null, experienceYears,
+        JSON.stringify(professionalProfile), applicationId, req.user.id,
+      ],
+    );
+    const updatedUser = await client.query(
+      "UPDATE users SET name=$1 WHERE id=$2 RETURNING id,name,email,role AS primary_role,secondary_role,tenant_id",
+      [displayName, req.user.id],
+    );
+    application = { ...application, qualification, institution, subject_specialization: subject, experience_years: experienceYears, professional_profile: professionalProfile };
+    await client.query("COMMIT");
+    await audit({ user: { ...req.user, ...updatedUser.rows[0] } }, "educator.profile.update", "educator_application", applicationId);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  res.json({ application, message: "Educator profile updated." });
+});
+
 app.put("/api/auth/profile", authenticate, async (req, res) => {
   const name = String(req.body.name || "").trim();
   const profile = req.body.profile;
@@ -4601,6 +5530,94 @@ app.put("/api/auth/profile", authenticate, async (req, res) => {
   } finally {
     client.release();
   }
+});
+
+app.post("/api/auth/change-password", authenticate, async (req, res) => {
+  const input = normalizePasswordChangeInput(req.body);
+  if (!input) {
+    return res.status(400).json({ error: "Enter your current password and a new password between 8 and 72 bytes." });
+  }
+  const { currentPassword, newPassword } = input;
+  const found = await pool.query("SELECT password_hash FROM users WHERE id=$1 AND is_active=true", [req.user.id]);
+  if (!found.rowCount || !(await bcrypt.compare(currentPassword, found.rows[0].password_hash))) {
+    return res.status(400).json({ error: "Current password is incorrect." });
+  }
+  if (await bcrypt.compare(newPassword, found.rows[0].password_hash)) {
+    return res.status(400).json({ error: "Choose a new password different from your current password." });
+  }
+  const passwordHash = await bcrypt.hash(newPassword, 10);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const updated = await client.query(
+      "UPDATE users SET password_hash=$1 WHERE id=$2 AND is_active=true RETURNING id",
+      [passwordHash, req.user.id],
+    );
+    if (!updated.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Account is no longer active." });
+    }
+    await client.query("DELETE FROM user_sessions WHERE user_id=$1", [req.user.id]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  closeUserSockets(req.user.id);
+  await audit(req, "account.password.change", "user", String(req.user.id));
+  setSessionCookie(res, "", 0);
+  res.json({ message: "Password changed. Sign in again with your new password." });
+});
+
+app.delete("/api/auth/account", authenticate, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT id FROM tenants WHERE id=$1 FOR UPDATE", [req.user.tenant_id]);
+    if (req.user.primary_role === "admin") {
+      const activeAdmins = await client.query(
+        `SELECT COUNT(*)::int AS count FROM users
+         WHERE tenant_id=$1 AND role='admin' AND is_demo=false AND is_active=true
+           AND account_approval_status='approved' AND id<>$2`,
+        [req.user.tenant_id, req.user.id],
+      );
+      if (activeAdmins.rows[0].count < 1) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "Ask another active administrator to take over before deactivating this account." });
+      }
+    }
+    if (req.user.primary_role === "system") {
+      const activeSuperAdmins = await client.query(
+        "SELECT COUNT(*)::int AS count FROM users WHERE role='system' AND is_demo=false AND is_active=true AND id<>$1",
+        [req.user.id],
+      );
+      if (activeSuperAdmins.rows[0].count < 1) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "The only active Super Admin account cannot be deactivated." });
+      }
+    }
+    const deactivated = await client.query(
+      "UPDATE users SET is_active=false,deactivated_at=NOW() WHERE id=$1 AND is_active=true RETURNING id",
+      [req.user.id],
+    );
+    if (!deactivated.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Account is already deactivated." });
+    }
+    await client.query("DELETE FROM user_sessions WHERE user_id=$1", [req.user.id]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  closeUserSockets(req.user.id);
+  await audit(req, "account.self_deactivate", "user", String(req.user.id));
+  setSessionCookie(res, "", 0);
+  res.json({ message: "Account deactivated. Its records are retained; contact an administrator to reactivate it." });
 });
 
 app.post("/api/auth/logout", authenticate, async (req, res) => {
@@ -4679,6 +5696,112 @@ function normalizeLearningExperiencePayload(payload) {
   return normalized;
 }
 
+function normalizeAdvancedFeaturePayload(route, payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const kind = String(payload.kind || "");
+  const text = (value, max) => {
+    if (typeof value !== "string") return null;
+    const normalized = value.trim();
+    return normalized && normalized.length <= max ? normalized : null;
+  };
+
+  if (route === "competition-center" && kind === "competition-entry") {
+    const title = text(payload.title, 120);
+    const category = text(payload.category, 80);
+    const group = text(payload.group, 80);
+    const accessibility = text(payload.accessibility, 100);
+    const safety = text(payload.safety, 100);
+    const status = text(payload.status, 100);
+    if (!title || !category || !group || !accessibility || !safety || !status) return null;
+    return { kind, title, category, group, accessibility, safety, status,
+      id: text(payload.id, 100), createdAt: text(payload.createdAt, 100) };
+  }
+  if (route === "experiential-studio" && ["experiential-project", "experiential-project-feedback"].includes(kind)) {
+    if (kind === "experiential-project") {
+      const title = text(payload.title, 100);
+      const category = text(payload.category, 80);
+      const goal = text(payload.goal, 240);
+      const skills = text(payload.skills, 160);
+      const rubric = text(payload.rubric, 160);
+      const mentor = text(payload.mentor, 80);
+      if (!title || !category || !goal || !skills || !rubric || !mentor) return null;
+      return { kind, id: text(payload.id, 100), title, category, goal, skills, rubric, mentor,
+        attachment: text(payload.attachment, 100) || "", reviewer: text(payload.reviewer, 80) || "",
+        feedback: text(payload.feedback, 400) || "", status: text(payload.status, 100) || "Draft · adult review needed",
+        createdAt: text(payload.createdAt, 100) };
+    }
+    const projectId = text(payload.projectId, 100);
+    const feedback = text(payload.feedback, 400);
+    const reviewer = text(payload.reviewer, 80);
+    const status = text(payload.status, 100);
+    if (!projectId || !feedback || !reviewer || !status) return null;
+    return { kind, projectId, feedback, reviewer, status };
+  }
+  if (route === "learning-systems" && kind === "digital-twin-scenario") {
+    const minutes = Number(payload.minutes);
+    const weeks = Number(payload.weeks);
+    const baseline = Number(payload.baseline);
+    const scenario = Number(payload.scenario);
+    if (!Number.isInteger(minutes) || minutes < 0 || minutes > 2000
+      || !Number.isInteger(weeks) || weeks < 1 || weeks > 52
+      || !Number.isInteger(baseline) || baseline < 0 || baseline > 100
+      || !Number.isInteger(scenario) || scenario < 0 || scenario > 100) return null;
+    return { kind, id: text(payload.id, 100), minutes, weeks, baseline, scenario,
+      createdAt: text(payload.createdAt, 100) };
+  }
+  if (route === "adaptive-profile") {
+    if (kind === "learning-preferences") {
+      const subject = text(payload.focusSubject, 80);
+      const pace = text(payload.pace, 80);
+      const interest = text(payload.interest, 60);
+      const weeklyMinutes = Number(payload.weeklyMinutes);
+      if (!subject || !pace || !interest || !Number.isInteger(weeklyMinutes)
+        || weeklyMinutes < 30 || weeklyMinutes > 1200) return null;
+      return { kind, focusSubject: subject, pace, interest, weeklyMinutes };
+    }
+    if (kind === "learning-evidence") {
+      const subject = text(payload.subject, 80);
+      const topic = text(payload.topic, 80);
+      const id = text(payload.id, 100);
+      const numberInRange = (value, min, max) => Number.isInteger(Number(value)) && Number(value) >= min && Number(value) <= max;
+      if (!subject || !topic || !id
+        || !numberInRange(payload.score, 0, 100)
+        || !numberInRange(payload.previousScore, 0, 100)
+        || !numberInRange(payload.attempts, 1, 20)
+        || !numberInRange(payload.incorrect, 0, 20)
+        || !numberInRange(payload.timeMinutes, 1, 240)) return null;
+      return {
+        kind, id, subject, topic,
+        score: Number(payload.score), previousScore: Number(payload.previousScore),
+        attempts: Number(payload.attempts), incorrect: Number(payload.incorrect),
+        timeMinutes: Number(payload.timeMinutes),
+        prerequisites: text(payload.prerequisites, 100) || "",
+        interest: text(payload.interest, 60) || "",
+      };
+    }
+  }
+  if (route === "ai-assistant-lab" && kind === "assistant-preview") {
+    const subject = text(payload.subject, 80);
+    const helpStyle = text(payload.helpStyle, 100);
+    const question = text(payload.question, 300);
+    const source = text(payload.source, 160);
+    const response = text(payload.response, 1000);
+    const createdAt = text(payload.createdAt, 100);
+    if (!subject || !helpStyle || !question || !source || !response) return null;
+    return { kind, subject, helpStyle, question, source, response, createdAt };
+  }
+  if (route === "tutor-agent-hub" && kind === "tutor-session") {
+    const agent = text(payload.agent, 100);
+    const subject = text(payload.subject, 80);
+    const prompt = text(payload.prompt, 500);
+    const response = text(payload.response, 1000);
+    const createdAt = text(payload.createdAt, 100);
+    if (!agent || !subject || !prompt || !response) return null;
+    return { kind, id: text(payload.id, 100), agent, subject, prompt, response, createdAt };
+  }
+  return null;
+}
+
 app.get("/api/operations/records", authenticate, async (req, res) => {
   const route = String(req.query.route || "");
   if (!/^[a-z0-9][a-z0-9-]{0,80}$/.test(route)) {
@@ -4743,7 +5866,9 @@ app.post("/api/operations/records", authenticate, async (req, res) => {
   }
   const recordPayload = route === "learning-experience-hub"
     ? normalizeLearningExperiencePayload(payload)
-    : payload;
+    : ["competition-center", "experiential-studio", "learning-systems"].includes(route)
+      ? normalizeAdvancedFeaturePayload(route, payload)
+      : payload;
   if (!recordPayload) {
     return res.status(400).json({ error: "This learning experience record type or its details are not supported." });
   }
@@ -4765,6 +5890,11 @@ app.post("/api/operations/records", authenticate, async (req, res) => {
   await audit(req, "operations.record.create", "academy_operation_record", result.rows[0].id, { route, visibility });
   if (route === "learning-experience-hub") {
     broadcast({ type: "learning-experience-updated", tenantId: req.user.tenant_id });
+  } else if ([
+    "adaptive-profile", "ai-assistant-lab", "tutor-agent-hub",
+    "competition-center", "experiential-studio", "learning-systems",
+  ].includes(route)) {
+    broadcast({ type: "advanced-feature-updated", route, tenantId: req.user.tenant_id, userId: req.user.id });
   }
   res.status(201).json({ record: result.rows[0] });
 });
@@ -5602,6 +6732,41 @@ app.get("/api/home-school/family-records/:recordId/files/:uploadId", authenticat
 app.get("/api/family/insights", authenticate, requireRole("parent"), async (req, res) => {
   const result = await pool.query(
     `SELECT learner.id AS learner_id,learner.name AS learner_name,
+            (SELECT COUNT(*)::int FROM learning_enrollments enrollment
+             WHERE enrollment.tenant_id=$1 AND enrollment.learner_id=learner.id
+               AND enrollment.status='active') AS enrolled_courses,
+            (SELECT COUNT(*)::int FROM learning_lesson_progress progress
+             JOIN learning_lessons lesson ON lesson.id=progress.lesson_id
+             JOIN learning_enrollments enrollment
+               ON enrollment.course_id=lesson.course_id AND enrollment.tenant_id=lesson.tenant_id
+              AND enrollment.learner_id=progress.learner_id AND enrollment.status='active'
+             WHERE lesson.tenant_id=$1 AND progress.learner_id=learner.id
+               AND progress.status='completed' AND lesson.status='published') AS completed_lessons,
+            (SELECT COUNT(*)::int FROM learning_lessons lesson
+             JOIN learning_enrollments enrollment
+               ON enrollment.course_id=lesson.course_id AND enrollment.tenant_id=lesson.tenant_id
+             WHERE lesson.tenant_id=$1 AND enrollment.learner_id=learner.id
+               AND enrollment.status='active' AND lesson.status='published') AS available_lessons,
+            (SELECT MAX(activity_at) FROM (
+               SELECT progress.completed_at AS activity_at
+               FROM learning_lesson_progress progress
+               JOIN learning_lessons lesson ON lesson.id=progress.lesson_id
+               JOIN learning_enrollments enrollment
+                 ON enrollment.course_id=lesson.course_id AND enrollment.tenant_id=lesson.tenant_id
+                AND enrollment.learner_id=progress.learner_id AND enrollment.status='active'
+               WHERE lesson.tenant_id=$1 AND progress.learner_id=learner.id
+                 AND progress.status='completed' AND lesson.status='published'
+               UNION ALL
+               SELECT attempt.submitted_at AS activity_at
+               FROM learning_assessment_attempts attempt
+               JOIN learning_assessments assessment
+                 ON assessment.id=attempt.assessment_id AND assessment.tenant_id=attempt.tenant_id
+                AND assessment.status='published'
+               JOIN learning_enrollments enrollment
+                 ON enrollment.course_id=assessment.course_id AND enrollment.tenant_id=assessment.tenant_id
+                AND enrollment.learner_id=attempt.learner_id AND enrollment.status='active'
+               WHERE attempt.tenant_id=$1 AND attempt.learner_id=learner.id
+             ) learning_activity) AS last_learning_activity,
             (SELECT COUNT(*)::int FROM family_planner_goals goal
              WHERE goal.tenant_id=$1 AND goal.user_id=$2 AND goal.learner_id=learner.id
                AND goal.status='active' AND goal.review_date<CURRENT_DATE) AS overdue_goals,
@@ -5642,6 +6807,10 @@ app.get("/api/family/insights", authenticate, requireRole("parent"), async (req,
     learners: result.rows.map((row) => ({
       learnerId: row.learner_id,
       learnerName: row.learner_name,
+      enrolledCourses: Number(row.enrolled_courses),
+      completedLessons: Number(row.completed_lessons),
+      availableLessons: Number(row.available_lessons),
+      lastLearningActivity: row.last_learning_activity,
       overdueGoals: Number(row.overdue_goals),
       activeGoals: Number(row.active_goals),
       sharedRecords: Number(row.shared_records),
@@ -5651,7 +6820,7 @@ app.get("/api/family/insights", authenticate, requireRole("parent"), async (req,
       reviewedAssessments: Number(row.reviewed_assessments),
       assignedSchoolwork: Number(row.assigned_schoolwork),
     })),
-    notice: "This view summarizes saved family goals, submissions, course-assessment attempts, and assigned schoolwork. It does not infer a diagnosis, predict outcomes, or issue official grades.",
+    notice: "This view summarizes linked learners' saved course activity, family goals, submissions, course-assessment attempts, and assigned schoolwork. It does not infer a diagnosis, predict outcomes, or issue official grades.",
   });
 });
 
@@ -6598,7 +7767,9 @@ app.use("/api/live", authenticate);
 
 app.get("/api/live/classes", authenticate, requireRole("student", "parent", "teacher", "tutor", "admin", "system"), async (req, res) => {
   const result = await pool.query(
-    `SELECT c.id,c.title,c.subject,c.scheduled_at,c.duration_minutes,c.status,c.teacher_id,
+    `SELECT c.id,c.title,c.subject,c.description,c.agenda,c.attachments,c.scheduled_at,
+       c.duration_minutes,c.status,c.teacher_id,c.recurrence_series_id,c.recurrence_index,
+       c.recurrence_count,c.room_locked,c.whiteboard_locked,
        c.batch_id,b.name AS batch_name,
        u.name AS teacher_name, (c.teacher_id=$2) AS is_teacher
      FROM live_classes c
@@ -6622,19 +7793,38 @@ app.get("/api/live/classes", authenticate, requireRole("student", "parent", "tea
 app.post("/api/live/classes", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
   const title = String(req.body.title || "").trim();
   const subject = String(req.body.subject || "").trim();
+  const description = String(req.body.description || "").trim();
+  const agenda = String(req.body.agenda || "").trim();
   const scheduledAt = new Date(req.body.scheduledAt);
   const durationMinutes = Number(req.body.durationMinutes);
   const learnerIds = normalizeLearnerIds(req.body.studentIds, MAX_LIVE_CLASS_LEARNERS);
   const batchId = req.body.batchId ? String(req.body.batchId) : null;
+  const recurrence = req.body.recurrence && typeof req.body.recurrence === "object" ? req.body.recurrence : {};
+  const recurrenceFrequency = recurrence.frequency === "weekly" || recurrence.frequency === "biweekly"
+    ? recurrence.frequency : "none";
+  const recurrenceCount = Number(recurrence.count ?? 1);
+  const attachments = Array.isArray(req.body.attachments) ? req.body.attachments : [];
   if (!title || title.length > 120 || !subject || subject.length > 80
+      || description.length > 3000 || agenda.length > 5000
       || Number.isNaN(scheduledAt.getTime()) || scheduledAt.getTime() < Date.now() - 60000
       || scheduledAt.getTime() > Date.now() + 366 * 24 * 60 * 60 * 1000
       || !Number.isInteger(durationMinutes) || durationMinutes < 15 || durationMinutes > 180
+      || !Number.isInteger(recurrenceCount) || recurrenceCount < 1 || recurrenceCount > 12
+      || (recurrenceFrequency === "none" && recurrenceCount !== 1)
+      || attachments.length > 10 || attachments.some((item) =>
+        !item || typeof item.title !== "string" || !item.title.trim() || item.title.trim().length > 120
+        || typeof item.url !== "string" || item.url.length > 2000
+        || !/^https:\/\//i.test(item.url.trim()))
       || learnerIds === null
       || (batchId && !isUuid(batchId))) {
-    return res.status(400).json({ error: "Enter a valid class title, subject, future date, 15–180 minute duration, and up to 99 learners plus the teacher." });
+    return res.status(400).json({ error: "Enter valid class details, a future date, 15–180 minute duration, up to 12 weekly sessions, secure HTTPS materials, and up to 99 learners plus the teacher." });
   }
-  const classId = crypto.randomUUID();
+  const seriesId = recurrenceCount > 1 ? crypto.randomUUID() : null;
+  const classes = Array.from({ length: recurrenceCount }, (_, index) => {
+    const date = new Date(scheduledAt);
+    date.setUTCDate(date.getUTCDate() + index * (recurrenceFrequency === "biweekly" ? 14 : 7));
+    return { id: crypto.randomUUID(), scheduledAt: date, index: index + 1 };
+  });
   const client = await pool.connect();
   let students = [];
   try {
@@ -6672,21 +7862,41 @@ app.post("/api/live/classes", authenticate, requireRole("teacher", "tutor"), asy
       }
       students = roster.rows;
     }
-    await client.query(
-      `INSERT INTO live_classes(id,tenant_id,teacher_id,title,subject,scheduled_at,duration_minutes,batch_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-      [classId, req.user.tenant_id, req.user.id, title, subject, scheduledAt, durationMinutes, batchId],
-    );
-    if (students.length) {
+    for (const liveClass of classes) {
       await client.query(
-        `INSERT INTO live_class_participants(class_id,user_id,invited_by)
-         SELECT $1,selected.student_id,$3 FROM unnest($2::int[]) AS selected(student_id)`,
-        [classId, students.map((student) => student.id), req.user.id],
+        `INSERT INTO live_classes(
+           id,tenant_id,teacher_id,title,subject,description,agenda,attachments,
+           scheduled_at,duration_minutes,batch_id,recurrence_series_id,recurrence_index,recurrence_count,
+           whiteboard_editors
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15)`,
+        [liveClass.id, req.user.tenant_id, req.user.id, title, subject, description, agenda,
+          JSON.stringify(attachments.map((item) => ({ title: item.title.trim(), url: item.url.trim() }))),
+          liveClass.scheduledAt, durationMinutes, batchId, seriesId, liveClass.index, recurrenceCount, learnerIds],
       );
+      if (students.length) {
+        await client.query(
+          `INSERT INTO live_class_participants(class_id,user_id,invited_by)
+           SELECT $1,selected.student_id,$3 FROM unnest($2::int[]) AS selected(student_id)`,
+          [liveClass.id, students.map((student) => student.id), req.user.id],
+        );
+        await client.query(
+          `INSERT INTO notifications(user_id,title,body)
+           SELECT selected.student_id,$2,$3 FROM unnest($1::int[]) AS selected(student_id)`,
+          [students.map((student) => student.id), "Live class scheduled", `${title} · ${liveClass.scheduledAt.toLocaleString()}`],
+        );
+      }
+    }
+    const guardians = students.length ? await client.query(
+      `SELECT DISTINCT link.guardian_id,learner.id AS learner_id,learner.name AS learner_name
+       FROM family_links link JOIN users learner ON learner.id=link.learner_id
+       WHERE link.tenant_id=$1 AND link.learner_id=ANY($2::int[]) AND link.revoked_at IS NULL`,
+      [req.user.tenant_id, students.map((student) => student.id)],
+    ) : { rows: [] };
+    for (const guardian of guardians.rows) {
       await client.query(
         `INSERT INTO notifications(user_id,title,body)
-         SELECT selected.student_id,$2,$3 FROM unnest($1::int[]) AS selected(student_id)`,
-        [students.map((student) => student.id), "Live class scheduled", `${title} · ${scheduledAt.toLocaleString()}`],
+         VALUES ($1,'Learner live class scheduled',$2)`,
+        [guardian.guardian_id, `${guardian.learner_name} · ${title} · ${scheduledAt.toLocaleString()}`],
       );
     }
     await client.query("COMMIT");
@@ -6696,12 +7906,30 @@ app.post("/api/live/classes", authenticate, requireRole("teacher", "tutor"), asy
   } finally {
     client.release();
   }
-  await audit(req, "live_class.create", "live_class", classId, { invitedCount: students.length, batchId });
+  await audit(req, "live_class.create", "live_class_series", seriesId || classes[0].id, {
+    invitedCount: students.length, batchId, recurrenceCount,
+  });
   for (const student of students) {
     broadcast({ type: "notification", userId: student.id, notification: { title: "Live class scheduled", body: title } });
   }
+  const recipients = await pool.query(
+    `SELECT DISTINCT guardian_id AS user_id FROM family_links
+     WHERE tenant_id=$1 AND learner_id=ANY($2::int[]) AND revoked_at IS NULL`,
+    [req.user.tenant_id, students.map((student) => student.id)],
+  );
+  for (const recipient of recipients.rows) {
+    broadcast({ type: "notification", userId: recipient.user_id });
+    broadcast({ type: "live-class-list-updated", userId: recipient.user_id });
+  }
+  for (const student of students) broadcast({ type: "live-class-list-updated", userId: student.id });
   broadcast({ type: "live-class-list-updated", tenantId: req.user.tenant_id });
-  res.status(201).json({ class: { id: classId, title, subject, scheduled_at: scheduledAt, duration_minutes: durationMinutes, status: "scheduled" } });
+  res.status(201).json({
+    classes: classes.map((liveClass) => ({
+      id: liveClass.id, title, subject, scheduled_at: liveClass.scheduledAt,
+      duration_minutes: durationMinutes, status: "scheduled",
+    })),
+    seriesId,
+  });
 });
 
 app.get("/api/live/classes/:classId", authenticate, requireRole("student", "parent", "teacher", "tutor", "admin", "system"), async (req, res) => {
@@ -6709,24 +7937,160 @@ app.get("/api/live/classes/:classId", authenticate, requireRole("student", "pare
   if (!liveClass) return res.status(404).json({ error: "Class not found or you are not invited." });
   const participants = await pool.query(
     `SELECT u.id,u.name,u.role,
-       EXISTS(SELECT 1 FROM live_class_attendance a WHERE a.class_id=$1 AND a.user_id=u.id AND a.left_at IS NULL) AS online
+       CASE WHEN u.id=$2 THEN 'teacher' ELSE COALESCE(admission.status,'invited') END AS room_status,
+       admission.requested_at,
+       attendance.joined_at,attendance.last_seen_at,attendance.left_at,attendance.seconds_attended,
+       EXISTS(SELECT 1 FROM live_class_attendance active
+         WHERE active.class_id=$1 AND active.user_id=u.id AND active.left_at IS NULL) AS online
      FROM (
        SELECT teacher_id AS id FROM live_classes WHERE id=$1
        UNION SELECT user_id AS id FROM live_class_participants WHERE class_id=$1
      ) roster JOIN users u ON u.id=roster.id
-     WHERE $4<>'parent' OR u.id IN (
-       SELECT learner_id FROM family_links
-       WHERE tenant_id=$3 AND guardian_id=$2 AND revoked_at IS NULL
+     LEFT JOIN live_class_participant_admissions admission ON admission.class_id=$1 AND admission.user_id=u.id
+     LEFT JOIN live_class_attendance attendance ON attendance.class_id=$1 AND attendance.user_id=u.id
+     WHERE $4<>'parent' OR EXISTS (
+       SELECT 1 FROM family_links
+       WHERE tenant_id=$3 AND guardian_id=$2 AND learner_id=u.id AND revoked_at IS NULL
      )
      ORDER BY u.name`,
     [liveClass.id, req.user.id, req.user.tenant_id, req.user.role],
   );
-  res.json({ class: liveClass, participants: participants.rows });
+  const [messages, followups] = await Promise.all([
+    pool.query(
+      `SELECT message.id,message.user_id,user.name AS user_name,message.message,message.created_at
+       FROM live_class_messages message JOIN users user ON user.id=message.user_id
+       WHERE message.class_id=$1 ORDER BY message.created_at DESC LIMIT 100`,
+      [liveClass.id],
+    ),
+    pool.query(
+      `SELECT id,title,description,resource_url,due_at,created_at
+       FROM live_class_followups WHERE class_id=$1 ORDER BY created_at DESC`,
+      [liveClass.id],
+    ),
+  ]);
+  const consent = await pool.query(
+    `SELECT recording.id AS recording_id,recording.status,consent.consent
+     FROM live_class_recordings recording
+     JOIN live_class_recording_consents consent ON consent.recording_id=recording.id
+     WHERE recording.class_id=$1 AND recording.status='awaiting_consent'
+       AND consent.user_id=$2 ORDER BY recording.created_at DESC LIMIT 1`,
+    [liveClass.id, req.user.id],
+  );
+  res.json({
+    class: liveClass,
+    participants: participants.rows,
+    messages: messages.rows.reverse(),
+    followups: followups.rows,
+    recordingConsent: consent.rows[0] || null,
+  });
+});
+
+app.put("/api/live/classes/:classId", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  if (!isUuid(req.params.classId)) return res.status(400).json({ error: "A valid class is required." });
+  const title = String(req.body.title || "").trim();
+  const subject = String(req.body.subject || "").trim();
+  const description = String(req.body.description || "").trim();
+  const agenda = String(req.body.agenda || "").trim();
+  const scheduledAt = new Date(req.body.scheduledAt);
+  const durationMinutes = Number(req.body.durationMinutes);
+  const learnerIds = normalizeLearnerIds(req.body.studentIds, MAX_LIVE_CLASS_LEARNERS);
+  const attachments = Array.isArray(req.body.attachments) ? req.body.attachments : [];
+  if (!title || title.length > 120 || !subject || subject.length > 80
+      || description.length > 3000 || agenda.length > 5000
+      || Number.isNaN(scheduledAt.getTime()) || scheduledAt.getTime() < Date.now() - 60000
+      || scheduledAt.getTime() > Date.now() + 366 * 24 * 60 * 60 * 1000
+      || !Number.isInteger(durationMinutes) || durationMinutes < 15 || durationMinutes > 180
+      || learnerIds === null || attachments.length > 10 || attachments.some((item) =>
+        !item || typeof item.title !== "string" || !item.title.trim() || item.title.trim().length > 120
+        || typeof item.url !== "string" || item.url.length > 2000 || !/^https:\/\//i.test(item.url.trim()))) {
+    return res.status(400).json({ error: "Check class details, schedule, duration, learner list, and HTTPS material links." });
+  }
+  const client = await pool.connect();
+  let saved;
+  let recipients = new Set();
+  try {
+    await client.query("BEGIN");
+    const current = await client.query(
+      `SELECT id,title,status FROM live_classes
+       WHERE id=$1 AND tenant_id=$2 AND teacher_id=$3 FOR UPDATE`,
+      [req.params.classId, req.user.tenant_id, req.user.id],
+    );
+    if (!current.rowCount || current.rows[0].status !== "scheduled") {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Only your scheduled classes can be edited." });
+    }
+    if (learnerIds.length) {
+      const roster = await client.query(
+        `SELECT learner_id FROM educator_connection_requests
+         WHERE tenant_id=$1 AND teacher_id=$2 AND status='accepted' AND learner_id=ANY($3::int[])`,
+        [req.user.tenant_id, req.user.id, learnerIds],
+      );
+      if (roster.rowCount !== learnerIds.length) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: "Every invited learner must have an accepted connection to this educator." });
+      }
+    }
+    await client.query(
+      `UPDATE live_classes SET title=$1,subject=$2,description=$3,agenda=$4,attachments=$5::jsonb,
+         scheduled_at=$6,duration_minutes=$7,whiteboard_editors=$8 WHERE id=$9`,
+      [title, subject, description, agenda,
+        JSON.stringify(attachments.map((item) => ({ title: item.title.trim(), url: item.url.trim() }))),
+        scheduledAt, durationMinutes, learnerIds, req.params.classId],
+    );
+    const before = await client.query(
+      "SELECT user_id FROM live_class_participants WHERE class_id=$1",
+      [req.params.classId],
+    );
+    const priorLearners = before.rows.map((row) => Number(row.user_id));
+    await client.query(
+      "DELETE FROM live_class_participants WHERE class_id=$1 AND NOT (user_id=ANY($2::int[]))",
+      [req.params.classId, learnerIds],
+    );
+    await client.query(
+      "DELETE FROM live_class_participant_admissions WHERE class_id=$1 AND NOT (user_id=ANY($2::int[]))",
+      [req.params.classId, learnerIds],
+    );
+    if (learnerIds.length) {
+      await client.query(
+        `INSERT INTO live_class_participants(class_id,user_id,invited_by)
+         SELECT $1,selected.user_id,$3 FROM unnest($2::int[]) AS selected(user_id)
+         ON CONFLICT (class_id,user_id) DO NOTHING`,
+        [req.params.classId, learnerIds, req.user.id],
+      );
+    }
+    const familyRows = await client.query(
+      `SELECT DISTINCT guardian_id AS user_id FROM family_links
+       WHERE tenant_id=$1 AND learner_id=ANY($2::int[]) AND revoked_at IS NULL`,
+      [req.user.tenant_id, [...new Set([...priorLearners, ...learnerIds])]],
+    );
+    recipients = new Set([...priorLearners, ...learnerIds, ...familyRows.rows.map((row) => Number(row.user_id))]);
+    recipients.delete(Number(req.user.id));
+    await client.query(
+      `INSERT INTO notifications(user_id,title,body)
+       SELECT recipient_id,'Live class updated',$2
+       FROM unnest($1::int[]) AS recipients(recipient_id)`,
+      [[...recipients], `${title} · ${scheduledAt.toLocaleString()}`],
+    );
+    saved = { id: req.params.classId, title, subject, scheduledAt, durationMinutes };
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "live_class.update", "live_class", req.params.classId, { invitedCount: learnerIds.length });
+  for (const recipientId of recipients) {
+    broadcast({ type: "notification", userId: recipientId });
+    broadcast({ type: "live-class-list-updated", userId: recipientId });
+  }
+  broadcast({ type: "live-class-list-updated", tenantId: req.user.tenant_id });
+  res.json({ class: saved });
 });
 
 app.post("/api/live/classes/:classId/status", authenticate, requireRole("teacher", "tutor", "admin", "system"), async (req, res) => {
   const nextStatus = String(req.body.status || "");
-  if (!["live", "ended"].includes(nextStatus)) return res.status(400).json({ error: "Class status must be live or ended." });
+  if (!["live", "ended", "cancelled"].includes(nextStatus)) return res.status(400).json({ error: "Choose to start, end, or cancel the class." });
   const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
   if (!liveClass || (!liveClass.is_teacher && !["admin", "system"].includes(req.user.role))) {
     return res.status(404).json({ error: "Class not found or you are not its teacher." });
@@ -6736,6 +8100,9 @@ app.post("/api/live/classes/:classId/status", authenticate, requireRole("teacher
   }
   if (nextStatus === "ended" && liveClass.status !== "live") {
     return res.status(409).json({ error: "Only a live class can be ended." });
+  }
+  if (nextStatus === "cancelled" && liveClass.status !== "scheduled") {
+    return res.status(409).json({ error: "Only a scheduled class can be cancelled." });
   }
   if (nextStatus === "live") await ensureLiveKitRoom(liveClass.id);
   if (nextStatus === "ended") await endLiveKitRoom(liveClass.id);
@@ -6751,6 +8118,25 @@ app.post("/api/live/classes/:classId/status", authenticate, requireRole("teacher
   if (nextStatus === "ended") {
     for (const [socket, session] of clients) {
       if (session.liveRooms?.has(liveClass.id)) await leaveLiveClassSocket(socket, liveClass.id);
+    }
+    if (nextStatus === "cancelled") {
+      const participants = await pool.query(
+        `SELECT participant.user_id,link.guardian_id
+         FROM live_class_participants participant
+         LEFT JOIN family_links link ON link.learner_id=participant.user_id
+           AND link.tenant_id=$2 AND link.revoked_at IS NULL
+         WHERE participant.class_id=$1`,
+        [liveClass.id, req.user.tenant_id],
+      );
+      const recipients = new Set(participants.rows.flatMap((row) =>
+        [Number(row.user_id), row.guardian_id == null ? null : Number(row.guardian_id)]).filter(Boolean));
+      for (const recipientId of recipients) {
+        await pool.query("INSERT INTO notifications(user_id,title,body) VALUES ($1,'Live class cancelled',$2)", [
+          recipientId, `${liveClass.title} has been cancelled.`,
+        ]);
+        broadcast({ type: "notification", userId: recipientId });
+        broadcast({ type: "live-class-list-updated", userId: recipientId });
+      }
     }
   }
   broadcast({ type: "live-class-list-updated", tenantId: req.user.tenant_id });
@@ -6777,6 +8163,402 @@ app.get("/api/live/classes/:classId/attendance", authenticate, requireRole("stud
       : [liveClass.id, req.user.id],
   );
   res.json({ attendance: records.rows });
+});
+
+app.post("/api/live/classes/:classId/messages", authenticate, requireRole("student", "teacher", "tutor"), async (req, res) => {
+  const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
+  const message = typeof req.body.message === "string" ? req.body.message.trim() : "";
+  if (!liveClass || !message || message.length > 1000) {
+    return res.status(400).json({ error: "Enter a message up to 1,000 characters in an accessible class." });
+  }
+  const attendance = await pool.query(
+    `SELECT 1 FROM live_class_attendance
+     WHERE class_id=$1 AND user_id=$2 AND left_at IS NULL`,
+    [liveClass.id, req.user.id],
+  );
+  if (!attendance.rowCount) return res.status(403).json({ error: "Join the class before sending a room message." });
+  const saved = await pool.query(
+    `INSERT INTO live_class_messages(id,class_id,user_id,message)
+     VALUES ($1,$2,$3,$4)
+     RETURNING id,user_id,message,created_at`,
+    [crypto.randomUUID(), liveClass.id, req.user.id, message],
+  );
+  const entry = { ...saved.rows[0], user_name: req.user.name };
+  broadcastLiveClass(liveClass.id, { type: "live-class-chat", classId: liveClass.id, entry });
+  await audit(req, "live_class.message", "live_class", liveClass.id);
+  res.status(201).json({ message: entry });
+});
+
+app.post("/api/live/classes/:classId/recordings", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
+  if (!liveClass || !liveClass.is_teacher || liveClass.status !== "live") {
+    return res.status(404).json({ error: "Only the teacher of a live class can request its recording." });
+  }
+  const client = await pool.connect();
+  let recording;
+  let consentUsers = [];
+  try {
+    await client.query("BEGIN");
+    const active = await client.query(
+      `SELECT user_id FROM live_class_attendance
+       WHERE class_id=$1 AND left_at IS NULL`,
+      [liveClass.id],
+    );
+    const learnerIds = active.rows.map((row) => Number(row.user_id))
+      .filter((userId) => userId !== Number(req.user.id));
+    const guardians = learnerIds.length ? await client.query(
+      `SELECT DISTINCT guardian_id AS user_id FROM family_links
+       WHERE tenant_id=$1 AND learner_id=ANY($2::int[]) AND revoked_at IS NULL`,
+      [req.user.tenant_id, learnerIds],
+    ) : { rows: [] };
+    consentUsers = [...new Set([
+      Number(req.user.id),
+      ...learnerIds,
+      ...guardians.rows.map((row) => Number(row.user_id)),
+    ])];
+    const created = await client.query(
+      `INSERT INTO live_class_recordings(id,tenant_id,class_id,created_by,status)
+       VALUES ($1,$2,$3,$4,'awaiting_consent')
+       RETURNING id,status,retention_expires_at`,
+      [crypto.randomUUID(), req.user.tenant_id, liveClass.id, req.user.id],
+    );
+    recording = created.rows[0];
+    for (const userId of consentUsers) {
+      await client.query(
+        `INSERT INTO live_class_recording_consents(recording_id,user_id,consent,responded_at)
+         VALUES ($1,$2,$3,CASE WHEN $3::boolean THEN NOW() ELSE NULL END)`,
+        [recording.id, userId, userId === Number(req.user.id)],
+      );
+    }
+    const waiting = await client.query(
+      `SELECT COUNT(*)::integer AS count FROM live_class_recording_consents
+       WHERE recording_id=$1 AND consent IS NULL`,
+      [recording.id],
+    );
+    if (!waiting.rows[0].count) {
+      await client.query(
+        `UPDATE live_class_recordings SET status='recording',started_at=NOW(),updated_at=NOW()
+         WHERE id=$1`,
+        [recording.id],
+      );
+      recording.status = "recording";
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "live_class.recording.request", "live_class_recording", recording.id, {
+    requiredConsents: consentUsers.length,
+  });
+  for (const userId of consentUsers) {
+    if (userId === Number(req.user.id)) continue;
+    broadcast({
+      type: "live-class-recording-consent", userId, classId: liveClass.id,
+      recordingId: recording.id, message: "The teacher requests permission to record this class.",
+    });
+  }
+  broadcastLiveClass(liveClass.id, {
+    type: "live-class-recording-state", classId: liveClass.id,
+    recordingId: recording.id, status: recording.status,
+  });
+  res.status(201).json({ recording });
+});
+
+app.post("/api/live/classes/:classId/recordings/:recordingId/consent", authenticate, requireRole("student", "parent", "teacher", "tutor"), async (req, res) => {
+  const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
+  const consent = req.body.consent;
+  if (!liveClass || !isUuid(req.params.recordingId) || typeof consent !== "boolean") {
+    return res.status(404).json({ error: "Recording consent request not found." });
+  }
+  const client = await pool.connect();
+  let state;
+  try {
+    await client.query("BEGIN");
+    const request = await client.query(
+      `SELECT recording.id,recording.status,consent.consent
+       FROM live_class_recordings recording
+       JOIN live_class_recording_consents consent ON consent.recording_id=recording.id
+       WHERE recording.id=$1 AND recording.class_id=$2 AND recording.tenant_id=$3
+         AND consent.user_id=$4 AND recording.status='awaiting_consent'
+       FOR UPDATE OF recording`,
+      [req.params.recordingId, liveClass.id, req.user.tenant_id, req.user.id],
+    );
+    if (!request.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Recording consent request not found for this account." });
+    }
+    if (request.rows[0].consent !== null) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "You already responded to this recording request." });
+    }
+    await client.query(
+      `UPDATE live_class_recording_consents SET consent=$1,responded_at=NOW()
+       WHERE recording_id=$2 AND user_id=$3`,
+      [consent, req.params.recordingId, req.user.id],
+    );
+    const summary = await client.query(
+      `SELECT COUNT(*) FILTER (WHERE consent IS NULL)::integer AS pending,
+         BOOL_OR(consent=FALSE) AS denied
+       FROM live_class_recording_consents WHERE recording_id=$1`,
+      [req.params.recordingId],
+    );
+    if (summary.rows[0].denied) {
+      await client.query(
+        `UPDATE live_class_recordings SET status='denied',ended_at=NOW(),updated_at=NOW()
+         WHERE id=$1`,
+        [req.params.recordingId],
+      );
+      state = "denied";
+    } else if (!summary.rows[0].pending) {
+      await client.query(
+        `UPDATE live_class_recordings SET status='recording',started_at=NOW(),updated_at=NOW()
+         WHERE id=$1`,
+        [req.params.recordingId],
+      );
+      state = "recording";
+    } else {
+      state = "awaiting_consent";
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, `live_class.recording.consent.${consent ? "granted" : "denied"}`, "live_class_recording", req.params.recordingId);
+  broadcastLiveClass(liveClass.id, {
+    type: "live-class-recording-state", classId: liveClass.id,
+    recordingId: req.params.recordingId, status: state,
+  });
+  const record = await pool.query(
+    "SELECT created_by FROM live_class_recordings WHERE id=$1",
+    [req.params.recordingId],
+  );
+  if (record.rowCount) {
+    broadcast({
+      type: state === "recording" ? "live-class-recording-start" : "live-class-recording-state",
+      userId: record.rows[0].created_by, classId: liveClass.id,
+      recordingId: req.params.recordingId, status: state,
+    });
+  }
+  res.json({ status: state });
+});
+
+app.post("/api/live/classes/:classId/recordings/:recordingId/upload", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
+  if (!liveClass || !liveClass.is_teacher || req.headers["content-type"] !== "video/webm") {
+    return res.status(404).json({ error: "Recording upload is unavailable." });
+  }
+  const recordingId = req.params.recordingId;
+  const found = await pool.query(
+    `SELECT id FROM live_class_recordings
+     WHERE id=$1 AND class_id=$2 AND tenant_id=$3 AND created_by=$4 AND status='recording'`,
+    [recordingId, liveClass.id, req.user.tenant_id, req.user.id],
+  );
+  if (!found.rowCount) return res.status(404).json({ error: "Active recording not found." });
+  const storedName = `${crypto.randomUUID()}.webm`;
+  const temporaryPath = path.join(liveRecordingDirectory, `${storedName}.partial`);
+  const destinationPath = path.join(liveRecordingDirectory, storedName);
+  let sizeBytes = 0;
+  const limiter = new Transform({
+    transform(chunk, encoding, callback) {
+      sizeBytes += chunk.length;
+      if (sizeBytes > liveRecordingMaxBytes) {
+        const error = new Error("Recording exceeds the 2 GB maximum.");
+        error.statusCode = 413;
+        callback(error);
+      } else {
+        callback(null, chunk);
+      }
+    },
+  });
+  try {
+    await pipeline(req, limiter, fs.createWriteStream(temporaryPath, { flags: "wx" }));
+    if (!sizeBytes) throw Object.assign(new Error("Recording file is empty."), { statusCode: 400 });
+    await fs.promises.rename(temporaryPath, destinationPath);
+    await pool.query(
+      `UPDATE live_class_recordings SET status='ready',stored_name=$1,mime_type='video/webm',
+         size_bytes=$2,ended_at=NOW(),updated_at=NOW()
+       WHERE id=$3 AND status='recording'`,
+      [storedName, sizeBytes, recordingId],
+    );
+  } catch (error) {
+    await fs.promises.unlink(temporaryPath).catch((cleanupError) => {
+      if (cleanupError.code !== "ENOENT") throw cleanupError;
+    });
+    throw error;
+  }
+  await audit(req, "live_class.recording.upload", "live_class_recording", recordingId, { sizeBytes });
+  broadcastLiveClass(liveClass.id, {
+    type: "live-class-recording-finished", classId: liveClass.id,
+    recordingId, status: "ready",
+  });
+  res.status(201).json({ id: recordingId, sizeBytes, status: "ready" });
+});
+
+app.post("/api/live/classes/:classId/participants/:userId/admission", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const learnerId = Number(req.params.userId);
+  const decision = String(req.body.status || "");
+  const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
+  if (!liveClass || !liveClass.is_teacher || !Number.isSafeInteger(learnerId)
+      || !["admitted", "denied"].includes(decision)) {
+    return res.status(404).json({ error: "Waiting participant not found for this class." });
+  }
+  const updated = await pool.query(
+    `UPDATE live_class_participant_admissions admission
+     SET status=$1,decided_at=NOW(),decided_by=$2
+     FROM live_class_participants participant
+     WHERE admission.class_id=$3 AND admission.user_id=$4 AND admission.status='waiting'
+       AND participant.class_id=admission.class_id AND participant.user_id=admission.user_id
+     RETURNING admission.class_id,admission.user_id`,
+    [decision, req.user.id, liveClass.id, learnerId],
+  );
+  if (!updated.rowCount) return res.status(409).json({ error: "This learner is no longer waiting to join." });
+  await audit(req, `live_class.participant.${decision}`, "live_class", liveClass.id, { learnerId });
+  broadcast({
+    type: decision === "admitted" ? "live-class-admitted" : "live-class-denied",
+    userId: learnerId, classId: liveClass.id, message: decision === "admitted" ? "The teacher admitted you." : "The teacher declined your request to join.",
+  });
+  broadcast({ type: "live-class-waiting-room-updated", userId: req.user.id, classId: liveClass.id });
+  res.json({ userId: learnerId, status: decision });
+});
+
+app.post("/api/live/classes/:classId/room-control", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const action = String(req.body.action || "");
+  const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
+  if (!liveClass || !liveClass.is_teacher || !["lock", "unlock", "mute", "remove", "whiteboard-lock", "whiteboard-unlock"].includes(action)) {
+    return res.status(404).json({ error: "Classroom control is unavailable." });
+  }
+  const targetId = Number(req.body.userId);
+  if (["mute", "remove"].includes(action)
+      && (!Number.isSafeInteger(targetId) || !await pool.query(
+        `SELECT 1 FROM live_class_participants WHERE class_id=$1 AND user_id=$2`,
+        [liveClass.id, targetId],
+      ).then((result) => result.rowCount > 0))) {
+    return res.status(404).json({ error: "Participant not found in this room." });
+  }
+  if (action === "lock" || action === "unlock") {
+    await pool.query("UPDATE live_classes SET room_locked=$1 WHERE id=$2", [action === "lock", liveClass.id]);
+  } else if (action === "whiteboard-lock" || action === "whiteboard-unlock") {
+    await pool.query("UPDATE live_classes SET whiteboard_locked=$1 WHERE id=$2", [action === "whiteboard-lock", liveClass.id]);
+  } else if (action === "remove") {
+    await liveKitRoomService(getLiveKitConfig(), "RemoveParticipant", {
+      room: liveClass.id, identity: String(targetId),
+    });
+    await pool.query(
+      `UPDATE live_class_participant_admissions
+       SET status='removed',decided_at=NOW(),decided_by=$1
+       WHERE class_id=$2 AND user_id=$3`,
+      [req.user.id, liveClass.id, targetId],
+    );
+    await pool.query(
+      `UPDATE live_class_attendance SET left_at=COALESCE(left_at,NOW()),last_seen_at=NOW()
+       WHERE class_id=$1 AND user_id=$2`,
+      [liveClass.id, targetId],
+    );
+    for (const [socket, session] of clients) {
+      if (Number(session.user.id) !== targetId || !session.liveRooms?.has(liveClass.id)) continue;
+      socket.send(JSON.stringify({
+        type: "live-class-removed", classId: liveClass.id,
+        message: "The teacher removed you from this class.",
+      }));
+      await leaveLiveClassSocket(socket, liveClass.id);
+    }
+  } else {
+    const listed = await liveKitRoomService(getLiveKitConfig(), "ListParticipants", { room: liveClass.id });
+    const participant = listed.participants?.find((item) => item.identity === String(targetId));
+    if (!participant) return res.status(404).json({ error: "Participant is not connected to the media room." });
+    const audioTracks = (participant.tracks || []).filter((track) => track.type === 0 || track.type === "AUDIO");
+    for (const track of audioTracks) {
+      await liveKitRoomService(getLiveKitConfig(), "MutePublishedTrack", {
+        room: liveClass.id, identity: String(targetId), track_sid: track.sid, muted: true,
+      });
+    }
+  }
+  await audit(req, `live_class.room_control.${action}`, "live_class", liveClass.id, { targetId: targetId || null });
+  broadcastLiveClass(liveClass.id, { type: "live-class-room-control", classId: liveClass.id, action, userId: targetId || null });
+  res.json({ action, userId: targetId || null });
+});
+
+app.put("/api/live/classes/:classId/whiteboard-permissions", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
+  const learnerIds = normalizeLearnerIds(req.body.userIds, MAX_LIVE_CLASS_LEARNERS);
+  if (!liveClass || !liveClass.is_teacher || learnerIds === null) {
+    return res.status(400).json({ error: "Select valid class participants to allow whiteboard editing." });
+  }
+  if (learnerIds.length) {
+    const participants = await pool.query(
+      `SELECT user_id FROM live_class_participants
+       WHERE class_id=$1 AND user_id=ANY($2::int[])`,
+      [liveClass.id, learnerIds],
+    );
+    if (participants.rowCount !== learnerIds.length) {
+      return res.status(400).json({ error: "Whiteboard editors must be invited class participants." });
+    }
+  }
+  await pool.query(
+    "UPDATE live_classes SET whiteboard_editors=$1 WHERE id=$2",
+    [learnerIds, liveClass.id],
+  );
+  await audit(req, "live_class.whiteboard.permissions", "live_class", liveClass.id, { editorCount: learnerIds.length });
+  broadcastLiveClass(liveClass.id, {
+    type: "live-class-room-control", classId: liveClass.id,
+    action: "whiteboard-permissions", userIds: learnerIds,
+  });
+  res.json({ userIds: learnerIds });
+});
+
+app.post("/api/live/classes/:classId/followups", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
+  const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
+  const description = typeof req.body.description === "string" ? req.body.description.trim() : "";
+  const resourceUrl = typeof req.body.resourceUrl === "string" ? req.body.resourceUrl.trim() : "";
+  const dueAt = req.body.dueAt ? new Date(req.body.dueAt) : null;
+  if (!liveClass || !liveClass.is_teacher || !title || title.length > 120 || description.length > 2000
+      || resourceUrl.length > 2000 || (resourceUrl && !/^https:\/\//i.test(resourceUrl))
+      || (dueAt && Number.isNaN(dueAt.getTime()))) {
+    return res.status(400).json({ error: "Enter a valid follow-up title, description, optional HTTPS resource URL, and due date." });
+  }
+  const saved = await pool.query(
+    `INSERT INTO live_class_followups(id,class_id,tenant_id,created_by,title,description,resource_url,due_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+     RETURNING id,title,description,resource_url,due_at,created_at`,
+    [crypto.randomUUID(), liveClass.id, req.user.tenant_id, req.user.id, title, description, resourceUrl, dueAt],
+  );
+  const learnerIds = await pool.query(
+    "SELECT user_id FROM live_class_participants WHERE class_id=$1",
+    [liveClass.id],
+  );
+  const recipients = new Set(learnerIds.rows.map((row) => Number(row.user_id)));
+  const guardians = await pool.query(
+    `SELECT DISTINCT guardian_id FROM family_links
+     WHERE tenant_id=$1 AND learner_id=ANY($2::int[]) AND revoked_at IS NULL`,
+    [req.user.tenant_id, [...recipients]],
+  );
+  for (const guardian of guardians.rows) recipients.add(Number(guardian.guardian_id));
+  for (const recipientId of recipients) {
+    await pool.query("INSERT INTO notifications(user_id,title,body) VALUES ($1,'Class follow-up shared',$2)", [recipientId, title]);
+    broadcast({ type: "notification", userId: recipientId });
+    broadcast({ type: "live-class-list-updated", userId: recipientId });
+  }
+  await audit(req, "live_class.followup.create", "live_class_followup", saved.rows[0].id);
+  res.status(201).json({ followup: saved.rows[0] });
+});
+
+app.delete("/api/live/classes/:classId/followups/:followupId", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
+  if (!liveClass || !liveClass.is_teacher) return res.status(404).json({ error: "Class follow-up not found." });
+  const removed = await pool.query(
+    "DELETE FROM live_class_followups WHERE id=$1 AND class_id=$2 AND tenant_id=$3 RETURNING id",
+    [req.params.followupId, liveClass.id, req.user.tenant_id],
+  );
+  if (!removed.rowCount) return res.status(404).json({ error: "Class follow-up not found." });
+  await audit(req, "live_class.followup.delete", "live_class_followup", removed.rows[0].id);
+  res.json({ deleted: true });
 });
 
 app.get("/api/live/classes/:classId/resources/:kind", authenticate, requireRole("student", "parent", "teacher", "tutor", "admin", "system"), async (req, res) => {
@@ -6806,7 +8588,7 @@ app.get("/api/live/classes/:classId/recordings", authenticate, requireRole("stud
     `SELECT id,status,size_bytes,started_at,ended_at,created_at
      FROM live_class_recordings
      WHERE class_id=$1 AND tenant_id=$2 AND size_bytes>0
-      AND status IN ('ready','interrupted')
+      AND status IN ('ready','interrupted') AND retention_expires_at>NOW()
      ORDER BY created_at DESC`,
     [liveClass.id, req.user.tenant_id],
   );
@@ -6819,7 +8601,7 @@ app.get("/api/live/classes/:classId/recordings/:recordingId/file", authenticate,
   const result = await pool.query(
     `SELECT id,stored_name,mime_type,size_bytes,status FROM live_class_recordings
      WHERE id=$1 AND class_id=$2 AND tenant_id=$3 AND size_bytes>0
-       AND status IN ('ready','interrupted')`,
+       AND status IN ('ready','interrupted') AND retention_expires_at>NOW()`,
     [req.params.recordingId, liveClass.id, req.user.tenant_id],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Recording not found." });
@@ -7212,7 +8994,8 @@ app.post("/api/learning/courses/:courseId/enroll", authenticate, requireRole("st
     [crypto.randomUUID(), req.user.tenant_id, courseId, req.user.id],
   );
   await audit(req, "learning.course.enroll", "learning_course", courseId);
-  broadcast({ type: "learning-progress-updated", userId: req.user.id });
+  broadcast({ type: "learning-progress-updated", userId: req.user.id, tenantId: req.user.tenant_id });
+  broadcast({ type: "learning-tenant-progress-updated", tenantId: req.user.tenant_id });
   broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
   res.status(201).json({ enrollment: result.rows[0] });
 });
@@ -7246,7 +9029,8 @@ app.post("/api/learning/courses/:courseId/lessons/:lessonId/progress", authentic
     status: result.rows[0].status,
     rewardRecorded,
   });
-  broadcast({ type: "learning-progress-updated", userId: req.user.id });
+  broadcast({ type: "learning-progress-updated", userId: req.user.id, tenantId: req.user.tenant_id });
+  broadcast({ type: "learning-tenant-progress-updated", tenantId: req.user.tenant_id });
   if (rewardRecorded) broadcastStudentRewardChange(req.user);
   res.json({
     progress: result.rows[0],
@@ -7485,6 +9269,70 @@ app.get("/api/learning/roster", authenticate, requireRole("teacher", "tutor", "a
   res.json({ roster: result.rows });
 });
 
+app.post(
+  "/api/learning/guardian-messages",
+  authenticate,
+  requireRole("teacher", "tutor", "admin"),
+  notificationSendLimiter,
+  async (req, res) => {
+    const courseId = req.body.courseId;
+    const learnerId = Number(req.body.learnerId);
+    const rawMessage = typeof req.body.message === "string" ? req.body.message.trim() : "";
+    const message = learningText(rawMessage, 500);
+    if (!isLearningUuid(courseId) || !Number.isInteger(learnerId) || learnerId < 1
+      || !message || rawMessage.length > 500) {
+      return res.status(400).json({ error: "Choose an assigned course and learner, and enter a message of up to 500 characters." });
+    }
+
+    const result = await pool.query(
+      `INSERT INTO notifications(user_id,title,body)
+       SELECT guardian.id,'Message from your educator',$6
+       FROM family_links f
+       JOIN users guardian ON guardian.id=f.guardian_id AND guardian.tenant_id=f.tenant_id
+         AND guardian.role='parent' AND guardian.account_approval_status='approved'
+         AND guardian.is_demo=false
+       JOIN users learner ON learner.id=f.learner_id AND learner.tenant_id=f.tenant_id
+         AND learner.role='student' AND learner.account_approval_status='approved'
+         AND learner.is_demo=false
+       JOIN learning_enrollments enrollment ON enrollment.tenant_id=f.tenant_id
+         AND enrollment.learner_id=learner.id AND enrollment.course_id=$4 AND enrollment.status='active'
+       JOIN learning_courses course ON course.id=enrollment.course_id AND course.tenant_id=f.tenant_id
+         AND course.status='published'
+       WHERE f.tenant_id=$1 AND f.learner_id=$5 AND f.revoked_at IS NULL
+         AND ($2='admin' OR EXISTS (
+           SELECT 1 FROM learning_course_staff staff
+           WHERE staff.course_id=course.id AND staff.staff_user_id=$3
+         ))
+         AND ($2 NOT IN ('teacher','tutor') OR EXISTS (
+           SELECT 1 FROM users educator
+           WHERE educator.id=$3 AND educator.tenant_id=$1 AND educator.role=$2
+             AND educator.account_approval_status='approved'
+             AND educator.educator_approval_status='approved'
+         ))
+       RETURNING id,user_id,title,body,read_at,created_at`,
+      [
+        req.user.tenant_id,
+        req.user.role,
+        req.user.id,
+        courseId,
+        learnerId,
+        `From ${req.user.name} · ${message}`,
+      ],
+    );
+    if (!result.rowCount) {
+      return res.status(404).json({ error: "No active linked guardian was found for this learner in your assigned course." });
+    }
+    await audit(req, "learning.guardian_message.send", "learning_course", courseId, {
+      learnerId,
+      recipientCount: result.rowCount,
+    });
+    for (const notification of result.rows) {
+      broadcast({ type: "notification", userId: notification.user_id, notification });
+    }
+    res.status(201).json({ delivered: true, recipientCount: result.rowCount });
+  },
+);
+
 app.get("/api/academy/operations/overview", authenticate, requireRole("admin", "system"), async (req, res) => {
   const result = await pool.query(
     `SELECT
@@ -7584,7 +9432,8 @@ app.post("/api/academy/operations/enrollments", authenticate, requireRole("admin
   );
   if (!result.rowCount) return res.status(404).json({ error: "Published course or approved same-tenant learner was not found." });
   await audit(req, "academy.enrollment.activate", "learning_enrollment", result.rows[0].id, { courseId, learnerId });
-  broadcast({ type: "learning-progress-updated", userId: learnerId });
+  broadcast({ type: "learning-progress-updated", userId: learnerId, tenantId: req.user.tenant_id });
+  broadcast({ type: "learning-tenant-progress-updated", tenantId: req.user.tenant_id });
   broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
   res.status(201).json({ enrollment: result.rows[0] });
 });
@@ -7609,7 +9458,8 @@ app.patch("/api/academy/operations/enrollments/:enrollmentId", authenticate, req
     courseId: result.rows[0].course_id,
     learnerId: result.rows[0].learner_id,
   });
-  broadcast({ type: "learning-progress-updated", userId: result.rows[0].learner_id });
+  broadcast({ type: "learning-progress-updated", userId: result.rows[0].learner_id, tenantId: req.user.tenant_id });
+  broadcast({ type: "learning-tenant-progress-updated", tenantId: req.user.tenant_id });
   broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
   res.json({ enrollment: result.rows[0] });
 });
@@ -8365,7 +10215,8 @@ app.post("/api/learning/study-plan", authenticate, requireRole("student"), async
     courseId,
     lessonId,
   });
-  broadcast({ type: "learning-study-plan-updated", userId: req.user.id });
+  broadcast({ type: "learning-study-plan-updated", userId: req.user.id, tenantId: req.user.tenant_id });
+  broadcast({ type: "learning-tenant-progress-updated", tenantId: req.user.tenant_id });
   res.status(201).json({ item: result.rows[0] });
 });
 
@@ -8383,7 +10234,8 @@ app.patch("/api/learning/study-plan/:itemId", authenticate, requireRole("student
   );
   if (!result.rowCount) return res.status(404).json({ error: "Study plan item not found." });
   await audit(req, "learning.study_plan.update", "learning_study_plan_item", req.params.itemId, { status });
-  broadcast({ type: "learning-study-plan-updated", userId: req.user.id });
+  broadcast({ type: "learning-study-plan-updated", userId: req.user.id, tenantId: req.user.tenant_id });
+  broadcast({ type: "learning-tenant-progress-updated", tenantId: req.user.tenant_id });
   res.json({ item: result.rows[0] });
 });
 
@@ -8397,7 +10249,8 @@ app.delete("/api/learning/study-plan/:itemId", authenticate, requireRole("studen
   );
   if (!result.rowCount) return res.status(404).json({ error: "Study plan item not found." });
   await audit(req, "learning.study_plan.delete", "learning_study_plan_item", req.params.itemId);
-  broadcast({ type: "learning-study-plan-updated", userId: req.user.id });
+  broadcast({ type: "learning-study-plan-updated", userId: req.user.id, tenantId: req.user.tenant_id });
+  broadcast({ type: "learning-tenant-progress-updated", tenantId: req.user.tenant_id });
   res.json({ deleted: true });
 });
 
@@ -10268,6 +12121,7 @@ app.post("/api/invoices/:id/payment-reference", authenticate, requireRole("paren
   );
   if (!result.rowCount) return res.status(404).json({ error: "Pending plan invoice not found." });
   await audit(req, "invoice.payment_reference", "invoice", String(invoiceId), { submitted: true });
+  broadcast({ type: "invoice-updated", tenantId: req.user.tenant_id, roles: ["finance", "admin", "system"] });
   res.json({ invoice: result.rows[0], message: "Transaction reference sent to Finance for verification." });
 });
 
@@ -10329,41 +12183,203 @@ app.post("/api/invoices/:id/manual-status", authenticate, requireRole("finance",
   res.json({ invoice });
 });
 
-app.post("/api/refunds", authenticate, async (req, res) => {
-  const { invoiceId, reason } = req.body;
-  if (!invoiceId || !String(reason || "").trim()) return res.status(400).json({ error: "Invoice and reason are required." });
-  const invoice = await pool.query("SELECT * FROM invoices WHERE id=$1 AND user_id=$2", [invoiceId, req.user.id]);
-  if (!invoice.rowCount) return res.status(404).json({ error: "Invoice not found." });
-  const requestRef = `REF-${crypto.randomBytes(5).toString("hex").toUpperCase()}`;
+app.get("/api/finance/reconciliation", authenticate, requireRole("finance", "admin", "system"), requireNonDemoAccount, async (req, res) => {
   const result = await pool.query(
-    "INSERT INTO refund_requests(request_ref,invoice_id,user_id,reason) VALUES ($1,$2,$3,$4) RETURNING *",
-    [requestRef, invoiceId, req.user.id, String(reason).trim()],
+    `SELECT i.id,i.invoice_ref,i.plan,i.amount_paisa,i.currency,i.status,
+            i.payment_reference,i.manual_reference,i.created_at,i.updated_at,
+            u.name AS customer_name,
+            review.decision AS reconciliation_decision,
+            review.note AS reconciliation_note,
+            review.created_at AS reconciled_at,
+            reviewer.name AS reviewer_name
+     FROM invoices i
+     JOIN users u ON u.id=i.user_id AND u.tenant_id=i.tenant_id
+     LEFT JOIN LATERAL (
+       SELECT decision,note,reviewer_id,created_at
+       FROM finance_reconciliation_reviews
+       WHERE invoice_id=i.id AND tenant_id=i.tenant_id
+       ORDER BY created_at DESC,id DESC LIMIT 1
+     ) review ON TRUE
+     LEFT JOIN users reviewer ON reviewer.id=review.reviewer_id
+     WHERE i.tenant_id=$1 AND u.is_demo=false
+     ORDER BY i.updated_at DESC,i.id DESC
+     LIMIT 200`,
+    [req.user.tenant_id],
   );
-  await audit(req, "refund.request", "refund_request", String(result.rows[0].id));
-  res.status(201).json({ refund: result.rows[0] });
+  res.json({ invoices: result.rows });
 });
 
-app.post("/api/refunds/:id/decision", authenticate, requireRole("finance", "admin", "system"), async (req, res) => {
-  const status = req.body.status;
-  if (!["approved", "declined"].includes(status)) return res.status(400).json({ error: "Use approved or declined." });
-  const result = await pool.query(
-    `UPDATE refund_requests r SET status=$1,finance_note=$2,updated_at=NOW()
-     FROM invoices i
-     WHERE r.id=$3 AND r.invoice_id=i.id AND i.tenant_id=$4
-     RETURNING r.*`,
-    [status, String(req.body.financeNote || "").trim(), Number(req.params.id), req.user.tenant_id],
+app.post("/api/finance/reconciliation", authenticate, requireRole("finance", "admin", "system"), requireNonDemoAccount, async (req, res) => {
+  const review = normalizeFinanceReconciliation(req.body);
+  if (!review) {
+    return res.status(400).json({ error: "Select a valid invoice and reconciliation outcome, and add a note up to 1,000 characters." });
+  }
+  const invoice = await pool.query(
+    `SELECT i.id FROM invoices i
+     JOIN users u ON u.id=i.user_id AND u.tenant_id=i.tenant_id
+     WHERE i.id=$1 AND i.tenant_id=$2 AND u.is_demo=false`,
+    [review.invoiceId, req.user.tenant_id],
   );
-  if (!result.rowCount) return res.status(404).json({ error: "Refund request not found." });
+  if (!invoice.rowCount) return res.status(404).json({ error: "Invoice not found in this organization." });
+  const result = await pool.query(
+    `INSERT INTO finance_reconciliation_reviews(tenant_id,invoice_id,reviewer_id,decision,note)
+     VALUES ($1,$2,$3,$4,$5)
+     RETURNING id,invoice_id,decision,note,created_at`,
+    [req.user.tenant_id, review.invoiceId, req.user.id, review.decision, review.note],
+  );
+  await audit(req, "finance.reconciliation.review", "invoice", String(review.invoiceId), {
+    decision: review.decision,
+  });
+  broadcast({ type: "finance-reconciliation-updated", tenantId: req.user.tenant_id, roles: ["finance", "admin", "system"] });
+  res.status(201).json({ review: result.rows[0] });
+});
+
+app.get("/api/refunds", authenticate, requireNonDemoAccount, async (req, res) => {
+  if (!["parent", "finance", "admin", "system"].includes(req.user.role)) {
+    return res.status(403).json({ error: "Refund requests are restricted to the requesting family and finance roles." });
+  }
+  const isFinance = ["finance", "admin", "system"].includes(req.user.role);
+  const result = await pool.query(
+    `SELECT r.id,r.request_ref,r.reason,r.status,r.finance_note,r.created_at,r.updated_at,
+            i.id AS invoice_id,i.invoice_ref,i.plan,i.amount_paisa,i.currency,i.status AS invoice_status,
+            u.name AS requester_name,u.email AS requester_email
+     FROM refund_requests r
+     JOIN invoices i ON i.id=r.invoice_id AND i.tenant_id=$1
+     JOIN users u ON u.id=r.user_id AND u.tenant_id=i.tenant_id
+     WHERE i.tenant_id=$1 AND u.is_demo=false AND ($2::boolean OR r.user_id=$3)
+     ORDER BY CASE WHEN r.status='pending' THEN 0 ELSE 1 END,r.created_at DESC,r.id DESC
+     LIMIT 200`,
+    [req.user.tenant_id, isFinance, req.user.id],
+  );
+  res.json({ refunds: result.rows });
+});
+
+app.post("/api/refunds", authenticate, requireRole("parent"), requireNonDemoAccount, async (req, res) => {
+  const invoiceId = Number(req.body?.invoiceId);
+  const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+  if (!Number.isSafeInteger(invoiceId) || invoiceId < 1 || !reason || reason.length > 1000
+      || /[\u0000-\u001f\u007f]/.test(reason)) {
+    return res.status(400).json({ error: "Choose an invoice and provide a refund reason up to 1,000 characters." });
+  }
+  const client = await pool.connect();
+  let refund;
+  const notifications = [];
+  try {
+    await client.query("BEGIN");
+    const invoice = await client.query(
+      `SELECT id,status,plan_code FROM invoices
+       WHERE id=$1 AND user_id=$2 AND tenant_id=$3 AND plan_code IS NOT NULL
+       FOR UPDATE`,
+      [invoiceId, req.user.id, req.user.tenant_id],
+    );
+    if (!invoice.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Plan invoice not found for this account." });
+    }
+    if (!["paid_manual", "paid_online"].includes(invoice.rows[0].status)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "A refund can be requested only for a paid plan invoice." });
+    }
+    const pending = await client.query(
+      "SELECT 1 FROM refund_requests WHERE invoice_id=$1 AND user_id=$2 AND status='pending'",
+      [invoiceId, req.user.id],
+    );
+    if (pending.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "A refund request is already pending for this invoice." });
+    }
+    const approved = await client.query(
+      "SELECT 1 FROM refund_requests WHERE invoice_id=$1 AND user_id=$2 AND status='approved'",
+      [invoiceId, req.user.id],
+    );
+    if (approved.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "A refund request has already been approved for this invoice." });
+    }
+    const requestRef = `REF-${crypto.randomBytes(5).toString("hex").toUpperCase()}`;
+    const saved = await client.query(
+      `INSERT INTO refund_requests(request_ref,invoice_id,user_id,reason)
+       VALUES ($1,$2,$3,$4) RETURNING id,request_ref,invoice_id,status,created_at`,
+      [requestRef, invoiceId, req.user.id, reason],
+    );
+    refund = saved.rows[0];
+    const financeStaff = await client.query(
+      "SELECT id FROM users WHERE tenant_id=$1 AND role IN ('finance','admin','system') AND is_demo=false",
+      [req.user.tenant_id],
+    );
+    for (const staff of financeStaff.rows) {
+      const notice = await client.query(
+        "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+        [staff.id, "New refund request", `${refund.request_ref} is awaiting finance review.`],
+      );
+      notifications.push({ userId: staff.id, notification: notice.rows[0] });
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "refund.request", "refund_request", String(refund.id));
+  for (const item of notifications) {
+    broadcast({ type: "notification", userId: item.userId, notification: item.notification });
+  }
+  broadcast({ type: "refund-updated", tenantId: req.user.tenant_id, roles: ["finance", "admin", "system"] });
+  broadcast({ type: "refund-updated", userId: req.user.id });
+  res.status(201).json({ refund });
+});
+
+app.post("/api/refunds/:id/decision", authenticate, requireRole("finance", "admin", "system"), requireNonDemoAccount, async (req, res) => {
+  const status = req.body.status;
+  const financeNote = String(req.body.financeNote || "").trim();
+  const refundId = Number(req.params.id);
+  if (!["approved", "declined"].includes(status) || !financeNote || financeNote.length > 1000
+      || !Number.isSafeInteger(refundId) || refundId < 1) {
+    return res.status(400).json({ error: "Choose approve or decline and provide a finance note up to 1,000 characters." });
+  }
+  const client = await pool.connect();
+  let refund;
+  let notification;
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(
+      `UPDATE refund_requests r SET status=$1,finance_note=$2,updated_at=NOW()
+       FROM invoices i,users u
+       WHERE r.id=$3 AND r.invoice_id=i.id AND i.tenant_id=$4
+         AND u.id=r.user_id AND u.is_demo=false AND r.status='pending'
+       RETURNING r.*`,
+      [status, financeNote, refundId, req.user.tenant_id],
+    );
+    if (!result.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Pending refund request not found in this organization." });
+    }
+    refund = result.rows[0];
+    notification = await client.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+      [refund.user_id, `Refund request ${status}`, `${refund.request_ref}: ${financeNote}`],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
   await audit(req, "refund.decision", "refund_request", req.params.id, { status });
-  broadcast({ type: "refund-updated", refund: result.rows[0], tenantId: req.user.tenant_id });
-  res.json({ refund: result.rows[0] });
+  broadcast({ type: "notification", userId: refund.user_id, notification: notification.rows[0] });
+  broadcast({ type: "refund-updated", tenantId: req.user.tenant_id, roles: ["finance", "admin", "system"] });
+  broadcast({ type: "refund-updated", userId: refund.user_id });
+  res.json({ refund });
 });
 
 app.get("/api/family/learners", authenticate, requireRole("parent"), async (req, res) => {
   const result = await pool.query(
     `SELECT f.id,f.relationship,f.consent_recorded_at,f.created_at,
        u.id AS learner_id,u.name AS learner_name,u.email AS learner_email,
-       u.account_approval_status,u.email_verified_at,
+       u.account_approval_status,u.email_verified_at,u.is_active,u.is_active,
+       a.id AS application_id,
        (u.profile_photo_upload_id IS NOT NULL) AS has_profile_photo,
        a.profile,
        COALESCE(
@@ -10373,12 +12389,26 @@ app.get("/api/family/learners", authenticate, requireRole("parent"), async (req,
          )) FILTER (WHERE c.id IS NOT NULL),
          '[]'::json
        ) AS certificates
+       ,curriculum.selection AS selected_curriculum
      FROM family_links f
      JOIN users u ON u.id=f.learner_id
      LEFT JOIN family_account_applications a ON a.user_id=u.id AND a.role='student'
      LEFT JOIN student_profile_certificates c ON c.student_id=u.id AND c.tenant_id=f.tenant_id
+     LEFT JOIN LATERAL (
+       SELECT jsonb_build_object(
+         'id',selection.id,'board',selection.board,'curriculum',selection.curriculum,
+         'grade',selection.grade,'academicYear',selection.academic_year,
+         'subjects',selection.subjects,'catalogEntryId',selection.catalog_entry_id,'status',selection.status,
+         'syllabusName',file.original_name
+       ) AS selection
+       FROM family_curriculum_selections selection
+       LEFT JOIN uploads file ON file.id=selection.syllabus_upload_id
+       WHERE selection.tenant_id=f.tenant_id AND selection.learner_id=f.learner_id
+         AND selection.status='active'
+       ORDER BY selection.created_at DESC LIMIT 1
+     ) curriculum ON TRUE
      WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.revoked_at IS NULL AND u.is_demo=false
-     GROUP BY f.id,u.id,a.profile
+     GROUP BY f.id,u.id,a.id,a.profile,curriculum.selection
      ORDER BY f.created_at DESC`,
     [req.user.tenant_id, req.user.id],
   );
@@ -10391,6 +12421,50 @@ app.get("/api/family/learners", authenticate, requireRole("parent"), async (req,
       },
     })),
   });
+});
+
+app.patch("/api/family/learners/:learnerId/status", authenticate, requireRole("parent"), async (req, res) => {
+  const learnerId = Number(req.params.learnerId);
+  const isActive = normalizeAccountActiveInput(req.body.isActive);
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1 || isActive === null) {
+    return res.status(400).json({ error: "Choose a valid linked learner and active status." });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const linked = await client.query(
+      `SELECT u.account_approval_status,u.is_active FROM family_links f
+       JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id
+       WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.learner_id=$3
+         AND f.revoked_at IS NULL AND u.role='student'
+       FOR UPDATE OF u`,
+      [req.user.tenant_id, req.user.id, learnerId],
+    );
+    if (!linked.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Actively linked learner not found." });
+    }
+    if (isActive && linked.rows[0].account_approval_status !== "approved") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "The learner must complete email verification and profile setup before activation." });
+    }
+    await client.query(
+      "UPDATE users SET is_active=$1,deactivated_at=CASE WHEN $1 THEN NULL ELSE NOW() END WHERE id=$2",
+      [isActive, learnerId],
+    );
+    if (!isActive) await client.query("DELETE FROM user_sessions WHERE user_id=$1", [learnerId]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (!isActive) closeUserSockets(learnerId);
+  await audit(req, `family.learner.${isActive ? "activated" : "deactivated"}`, "user", String(learnerId));
+  broadcast({ type: "family-link-updated", userId: req.user.id });
+  broadcast({ type: "family-link-updated", userId: learnerId });
+  res.json({ active: isActive, message: `Student account ${isActive ? "activated" : "deactivated"}.` });
 });
 
 app.post("/api/family/learners", authenticate, requireRole("parent"), async (req, res) => {
@@ -10498,13 +12572,14 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
     );
     await client.query(
       `INSERT INTO family_account_applications(
-         id,user_id,tenant_id,role,guardian_id,relationship,guardian_consent_recorded_at,profile,status
+         id,user_id,tenant_id,role,created_by,guardian_id,relationship,guardian_consent_recorded_at,profile,status
        )
-       VALUES ($1,$2,$3,'student',$4,$5,NOW(),$6::jsonb,'pending_verification')`,
+       VALUES ($1,$2,$3,'student',$4,$5,$6,NOW(),$7::jsonb,'pending_verification')`,
       [
         applicationId,
         learner.rows[0].id,
         req.user.tenant_id,
+        req.user.id,
         req.user.id,
         relationship,
         JSON.stringify(storedProfile),
@@ -10579,6 +12654,171 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
   }
 });
 
+app.patch("/api/family/learners/:learnerId", authenticate, requireRole("parent"), async (req, res) => {
+  const learnerId = Number(req.params.learnerId);
+  const name = String(req.body.name || "").trim();
+  const relationship = String(req.body.relationship || "").trim();
+  const profile = normalizeStudentProfile(req.body);
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1
+      || !name || name.length > 100
+      || !["Parent", "Legal guardian", "Caregiver"].includes(relationship)
+      || !profile) {
+    return res.status(400).json({ error: "Enter valid learner name, relationship, date of birth, and academic details." });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT f.id,a.id AS application_id,a.profile,u.id AS learner_id,u.account_approval_status
+       FROM family_links f
+       JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id
+       JOIN family_account_applications a ON a.user_id=u.id AND a.tenant_id=u.tenant_id
+       WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.learner_id=$3 AND f.revoked_at IS NULL
+       FOR UPDATE OF f,u,a`,
+      [req.user.tenant_id, req.user.id, learnerId],
+    );
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Linked learner not found." });
+    }
+    const existingProfile = found.rows[0].profile && typeof found.rows[0].profile === "object"
+      ? found.rows[0].profile : {};
+    const selectedCurriculum = await client.query(
+      `SELECT board,curriculum,grade,academic_year,subjects,catalog_entry_id
+       FROM family_curriculum_selections
+       WHERE tenant_id=$1 AND learner_id=$2 AND status='active'
+       ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+      [req.user.tenant_id, learnerId],
+    );
+    const academicProfile = selectedCurriculum.rowCount
+      ? {
+        board: selectedCurriculum.rows[0].board,
+        curriculum: selectedCurriculum.rows[0].curriculum,
+        grade: selectedCurriculum.rows[0].grade,
+        academicYear: selectedCurriculum.rows[0].academic_year,
+        subjects: selectedCurriculum.rows[0].subjects,
+        ...(selectedCurriculum.rows[0].catalog_entry_id
+          ? { catalogEntryId: selectedCurriculum.rows[0].catalog_entry_id }
+          : {}),
+        source: selectedCurriculum.rows[0].catalog_entry_id ? "approved-catalog" : "parent-custom-syllabus",
+      }
+      : profile.academicProfile;
+    const updatedProfile = {
+      ...existingProfile,
+      dateOfBirth: profile.dateOfBirth,
+      ...(profile.gender ? { gender: profile.gender } : { gender: null }),
+      academicProfile,
+      leaderboardDisplayName: profile.leaderboardOptIn ? profile.leaderboardDisplayName : "",
+      leaderboardConsentVersion: profile.leaderboardOptIn ? 1 : null,
+    };
+    await client.query("UPDATE users SET name=$1 WHERE id=$2 AND tenant_id=$3", [name, learnerId, req.user.tenant_id]);
+    await client.query(
+      "UPDATE family_links SET relationship=$1 WHERE tenant_id=$2 AND guardian_id=$3 AND learner_id=$4 AND revoked_at IS NULL",
+      [relationship, req.user.tenant_id, req.user.id, learnerId],
+    );
+    await client.query(
+      "UPDATE family_account_applications SET relationship=$1,profile=$2::jsonb,updated_at=NOW() WHERE id=$3",
+      [relationship, JSON.stringify(updatedProfile), found.rows[0].application_id],
+    );
+    if (profile.leaderboardOptIn) {
+      await client.query(
+        `INSERT INTO student_reward_accounts(user_id,tenant_id,leaderboard_opt_in,leaderboard_photo_opt_in,leaderboard_display_name,leaderboard_consent_at)
+         VALUES ($1,$2,true,false,$3,NOW())
+         ON CONFLICT (user_id) DO UPDATE SET leaderboard_opt_in=true,leaderboard_display_name=EXCLUDED.leaderboard_display_name,
+           leaderboard_consent_at=NOW(),updated_at=NOW()`,
+        [learnerId, req.user.tenant_id, profile.leaderboardDisplayName],
+      );
+    } else {
+      await client.query(
+        "UPDATE student_reward_accounts SET leaderboard_opt_in=false,leaderboard_display_name='',leaderboard_consent_at=NULL,updated_at=NOW() WHERE user_id=$1",
+        [learnerId],
+      );
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "family.learner.update", "user", String(learnerId), { relationship });
+  broadcast({ type: "family-link-updated", userId: req.user.id });
+  broadcast({ type: "family-link-updated", userId: learnerId });
+  res.json({ updated: true });
+});
+
+app.post("/api/family/learners/:learnerId/password", authenticate, requireRole("parent"), async (req, res) => {
+  const learnerId = Number(req.params.learnerId);
+  const newPassword = String(req.body.newPassword || "");
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1
+      || Buffer.byteLength(newPassword, "utf8") < 8 || Buffer.byteLength(newPassword, "utf8") > 72) {
+    return res.status(400).json({ error: "Enter a new learner password between 8 and 72 bytes." });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT u.id FROM family_links f
+       JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id
+       WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.learner_id=$3 AND f.revoked_at IS NULL
+       FOR UPDATE OF u`,
+      [req.user.tenant_id, req.user.id, learnerId],
+    );
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Linked learner not found." });
+    }
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await client.query("UPDATE users SET password_hash=$1 WHERE id=$2", [passwordHash, learnerId]);
+    await client.query("DELETE FROM user_sessions WHERE user_id=$1", [learnerId]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  closeUserSockets(learnerId);
+  await audit(req, "family.learner.password.reset", "user", String(learnerId));
+  broadcast({ type: "family-link-updated", userId: req.user.id });
+  res.json({ message: "Learner password reset. All existing learner sessions were signed out." });
+});
+
+app.delete("/api/family/learner-applications/:applicationId", authenticate, requireRole("parent"), async (req, res) => {
+  const applicationId = String(req.params.applicationId || "");
+  if (!isUuid(applicationId)) return res.status(400).json({ error: "A valid learner application is required." });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT a.id,a.user_id,a.status
+       FROM family_account_applications a
+       WHERE a.id=$1 AND a.tenant_id=$2 AND a.guardian_id=$3 AND a.role='student'
+       FOR UPDATE`,
+      [applicationId, req.user.tenant_id, req.user.id],
+    );
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Learner application not found." });
+    }
+    if (!["pending_verification", "profile_incomplete", "pending_phone_verification"].includes(found.rows[0].status)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Only a pending learner application can be cancelled." });
+    }
+    await client.query("UPDATE family_links SET revoked_at=NOW() WHERE tenant_id=$1 AND guardian_id=$2 AND learner_id=$3 AND revoked_at IS NULL", [req.user.tenant_id, req.user.id, found.rows[0].user_id]);
+    await client.query("DELETE FROM users WHERE id=$1 AND tenant_id=$2", [found.rows[0].user_id, req.user.tenant_id]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "family.learner.application.cancel", "family_account_application", applicationId);
+  broadcast({ type: "family-link-updated", userId: req.user.id });
+  res.json({ cancelled: true });
+});
+
 app.get("/api/student/profile", authenticate, requireRole("student"), async (req, res) => {
   const [application, certificates] = await Promise.all([
     pool.query(
@@ -10611,6 +12851,513 @@ app.get("/api/student/profile", authenticate, requireRole("student"), async (req
       downloadUrl: `/api/student-profile-certificates/${certificate.id}`,
     })),
   });
+});
+
+async function updateStudentAcademicProfile(req, res, studentId, tenantId) {
+  const selectedCurriculum = await pool.query(
+    `SELECT board,curriculum,grade,academic_year,subjects,catalog_entry_id
+     FROM family_curriculum_selections
+     WHERE tenant_id=$1 AND learner_id=$2 AND status='active'
+     ORDER BY created_at DESC LIMIT 1`,
+    [tenantId, studentId],
+  );
+  const selectedAcademicProfile = selectedCurriculum.rows[0]
+    ? {
+      board: selectedCurriculum.rows[0].board,
+      curriculum: selectedCurriculum.rows[0].curriculum,
+      grade: selectedCurriculum.rows[0].grade,
+      academicYear: selectedCurriculum.rows[0].academic_year,
+      subjects: selectedCurriculum.rows[0].subjects,
+      ...(selectedCurriculum.rows[0].catalog_entry_id
+        ? { catalogEntryId: selectedCurriculum.rows[0].catalog_entry_id }
+        : {}),
+      source: selectedCurriculum.rows[0].catalog_entry_id ? "approved-catalog" : "parent-custom-syllabus",
+    }
+    : null;
+  const profile = normalizeStudentProfile({
+    dateOfBirth: req.body.dateOfBirth,
+    gender: req.body.gender,
+    board: selectedAcademicProfile?.board || req.body.board,
+    curriculum: selectedAcademicProfile?.curriculum || req.body.curriculum,
+    grade: selectedAcademicProfile?.grade || req.body.grade,
+    academicYear: selectedAcademicProfile?.academicYear || req.body.academicYear,
+    subjects: selectedAcademicProfile?.subjects || req.body.subjects,
+  });
+  if (!profile) {
+    return res.status(400).json({ error: "Enter a valid date of birth, board, curriculum, grade, and at least one subject." });
+  }
+  const updated = await pool.query(
+    `UPDATE family_account_applications a
+     SET profile=jsonb_set(
+       jsonb_set(
+         jsonb_set(COALESCE(a.profile,'{}'::jsonb),'{dateOfBirth}',$1::jsonb,true),
+         '{academicProfile}',$2::jsonb,true
+       ),'{gender}',$3::jsonb,true
+     ),updated_at=NOW()
+     FROM users u
+     WHERE a.user_id=$4 AND a.tenant_id=$5 AND a.role='student'
+       AND u.id=a.user_id AND u.tenant_id=a.tenant_id AND u.is_active=true
+     RETURNING a.profile`,
+    [
+      JSON.stringify(profile.dateOfBirth),
+      JSON.stringify(profile.academicProfile),
+      JSON.stringify(profile.gender || null),
+      studentId,
+      tenantId,
+    ],
+  );
+  if (!updated.rowCount) return res.status(404).json({ error: "Student profile not found." });
+  await audit(req, "student.profile.update", "user", String(studentId));
+  res.json({
+    profile: updated.rows[0].profile,
+    message: selectedAcademicProfile
+      ? "Learner profile updated. Board, grade, and subjects remain controlled by the parent-selected curriculum."
+      : "Learner profile updated.",
+  });
+}
+
+app.put("/api/student/profile", authenticate, requireRole("student"), async (req, res) => {
+  await updateStudentAcademicProfile(req, res, req.user.id, req.user.tenant_id);
+});
+
+app.put("/api/family/learners/:learnerId/profile", authenticate, requireRole("parent"), async (req, res) => {
+  const learnerId = Number(req.params.learnerId);
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1) {
+    return res.status(400).json({ error: "A valid learner account is required." });
+  }
+  const linked = await pool.query(
+    `SELECT 1 FROM family_links
+     WHERE tenant_id=$1 AND guardian_id=$2 AND learner_id=$3 AND revoked_at IS NULL`,
+    [req.user.tenant_id, req.user.id, learnerId],
+  );
+  if (!linked.rowCount) return res.status(404).json({ error: "Actively linked learner not found." });
+  await updateStudentAcademicProfile(req, res, learnerId, req.user.tenant_id);
+});
+
+async function canAccessFamilyLearner(req, learnerId) {
+  if (req.user.role === "student") return Number(req.user.id) === Number(learnerId);
+  if (req.user.role === "parent") {
+    const linked = await pool.query(
+      `SELECT 1 FROM family_links
+       WHERE tenant_id=$1 AND guardian_id=$2 AND learner_id=$3 AND revoked_at IS NULL`,
+      [req.user.tenant_id, req.user.id, learnerId],
+    );
+    return linked.rowCount > 0;
+  }
+  if (["teacher", "tutor"].includes(req.user.role)) {
+    const connected = await pool.query(
+      `SELECT 1 FROM educator_connection_requests
+       WHERE tenant_id=$1 AND teacher_id=$2 AND learner_id=$3 AND status='accepted'`,
+      [req.user.tenant_id, req.user.id, learnerId],
+    );
+    return connected.rowCount > 0;
+  }
+  return false;
+}
+
+async function broadcastFamilyStudyPlanUpdate(tenantId, learnerId) {
+  const [guardians, educators] = await Promise.all([
+    pool.query(
+      `SELECT guardian_id AS id FROM family_links
+       WHERE tenant_id=$1 AND learner_id=$2 AND revoked_at IS NULL`,
+      [tenantId, learnerId],
+    ),
+    pool.query(
+      `SELECT teacher_id AS id FROM educator_connection_requests
+       WHERE tenant_id=$1 AND learner_id=$2 AND status='accepted'`,
+      [tenantId, learnerId],
+    ),
+  ]);
+  const recipients = new Set([Number(learnerId)]);
+  for (const row of [...guardians.rows, ...educators.rows]) recipients.add(Number(row.id));
+  for (const userId of recipients) {
+    broadcast({ type: "learning-study-plan-updated", tenantId, userId, learnerId: Number(learnerId) });
+  }
+}
+
+app.put("/api/family/learners/:learnerId/curriculum-selection", authenticate, requireRole("parent"), async (req, res) => {
+  const learnerId = Number(req.params.learnerId);
+  const catalogEntryId = String(req.body.catalogEntryId || "").trim();
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1) {
+    return res.status(400).json({ error: "Choose a valid linked learner." });
+  }
+  const linked = await pool.query(
+    `SELECT 1 FROM family_links f JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id
+     WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.learner_id=$3
+       AND f.revoked_at IS NULL AND u.role='student' AND u.is_demo=false`,
+    [req.user.tenant_id, req.user.id, learnerId],
+  );
+  if (!linked.rowCount) return res.status(404).json({ error: "Actively linked learner not found." });
+
+  let selection = normalizeFamilyCurriculumSelection(req.body);
+  let catalogId = null;
+  if (catalogEntryId) {
+    if (!isUuid(catalogEntryId)) return res.status(400).json({ error: "Choose a valid approved curriculum entry." });
+    const catalog = await pool.query(
+      `SELECT id,board,curriculum,grade,academic_year,subjects
+       FROM curriculum_catalog_entries WHERE id=$1 AND tenant_id=$2 AND status='approved'`,
+      [catalogEntryId, req.user.tenant_id],
+    );
+    if (!catalog.rowCount) return res.status(404).json({ error: "Approved curriculum entry not found." });
+    const availableSubjects = Array.isArray(catalog.rows[0].subjects)
+      ? catalog.rows[0].subjects.map((subject) =>
+        typeof subject === "string" ? subject : subject?.subject || subject?.name,
+      ).filter(Boolean)
+      : [];
+    const selectedSubjects = [].concat(req.body.selectedSubjects || [])
+      .map((subject) => String(subject).trim()).filter(Boolean);
+    if (!selectedSubjects.length || selectedSubjects.some((subject) => !availableSubjects.includes(subject))) {
+      return res.status(400).json({ error: "Select at least one subject offered by this approved curriculum." });
+    }
+    catalogId = catalog.rows[0].id;
+    selection = normalizeFamilyCurriculumSelection({
+      board: catalog.rows[0].board,
+      curriculum: catalog.rows[0].curriculum,
+      grade: catalog.rows[0].grade,
+      academicYear: catalog.rows[0].academic_year,
+      subjects: selectedSubjects,
+    });
+  }
+  if (!selection) {
+    return res.status(400).json({ error: "Enter a valid board, curriculum, grade, academic year, and at least one subject." });
+  }
+
+  const client = await pool.connect();
+  let saved;
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT id FROM users WHERE id=$1 AND tenant_id=$2 FOR UPDATE", [learnerId, req.user.tenant_id]);
+    await client.query(
+      `UPDATE family_curriculum_selections
+       SET status='archived',archived_at=NOW(),updated_at=NOW()
+       WHERE tenant_id=$1 AND learner_id=$2 AND status='active'`,
+      [req.user.tenant_id, learnerId],
+    );
+    const inserted = await client.query(
+      `INSERT INTO family_curriculum_selections(
+         id,tenant_id,parent_id,learner_id,catalog_entry_id,board,curriculum,grade,academic_year,subjects
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)
+       RETURNING id,board,curriculum,grade,academic_year AS "academicYear",subjects,status,created_at AS "createdAt"`,
+      [crypto.randomUUID(), req.user.tenant_id, req.user.id, learnerId, catalogId, selection.board,
+        selection.curriculum, selection.grade, selection.academicYear, JSON.stringify(selection.subjects)],
+    );
+    saved = inserted.rows[0];
+    await client.query(
+      `UPDATE family_account_applications
+       SET profile=jsonb_set(COALESCE(profile,'{}'::jsonb),'{academicProfile}',$1::jsonb,true),updated_at=NOW()
+       WHERE user_id=$2 AND tenant_id=$3 AND role='student'`,
+      [JSON.stringify({
+        ...selection,
+        ...(catalogId ? { catalogEntryId: catalogId } : {}),
+        source: catalogId ? "approved-catalog" : "parent-custom-syllabus",
+      }), learnerId, req.user.tenant_id],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "family.curriculum.select", "family_curriculum_selection", saved.id, {
+    learnerId, board: selection.board, grade: selection.grade, custom: !catalogId,
+  });
+  await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, learnerId);
+  res.status(201).json({ selection: saved, message: "Curriculum selected and shared with the linked learner and connected educators." });
+});
+
+app.delete("/api/family/curriculum-selections/:selectionId", authenticate, requireRole("parent"), async (req, res) => {
+  if (!isUuid(req.params.selectionId)) return res.status(400).json({ error: "A valid curriculum selection is required." });
+  const result = await pool.query(
+    `UPDATE family_curriculum_selections selection
+     SET status='archived',archived_at=NOW(),updated_at=NOW()
+     WHERE selection.id=$1 AND selection.tenant_id=$2 AND selection.status='active'
+       AND EXISTS (
+         SELECT 1 FROM family_links link
+         WHERE link.tenant_id=selection.tenant_id AND link.guardian_id=$3
+           AND link.learner_id=selection.learner_id AND link.revoked_at IS NULL
+       )
+     RETURNING selection.id,selection.learner_id`,
+    [req.params.selectionId, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Active curriculum selection not found." });
+  await audit(req, "family.curriculum.archive", "family_curriculum_selection", req.params.selectionId);
+  await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, result.rows[0].learner_id);
+  res.json({ archived: true, message: "Curriculum archived. Existing study plans and syllabus history are retained." });
+});
+
+app.post("/api/family/curriculum-selections/:selectionId/syllabus", authenticate, requireRole("parent"), syllabusUploadLimiter, async (req, res, next) => {
+  if (!isUuid(req.params.selectionId)) return res.status(400).json({ error: "A valid curriculum selection is required." });
+  const selection = await pool.query(
+    `SELECT selection.id,selection.learner_id
+     FROM family_curriculum_selections selection
+     WHERE selection.id=$1 AND selection.tenant_id=$2 AND selection.status='active'
+       AND EXISTS (
+         SELECT 1 FROM family_links link
+         WHERE link.tenant_id=selection.tenant_id AND link.guardian_id=$3
+           AND link.learner_id=selection.learner_id AND link.revoked_at IS NULL
+       )`,
+    [req.params.selectionId, req.user.tenant_id, req.user.id],
+  );
+  if (!selection.rowCount) return res.status(404).json({ error: "Active linked curriculum selection not found." });
+  if (String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() !== "application/pdf") {
+    return res.status(415).json({ error: "Upload the syllabus as a PDF document." });
+  }
+  let originalName;
+  try {
+    originalName = decodeURIComponent(String(req.headers["x-original-name"] || ""));
+  } catch {
+    return res.status(400).json({ error: "The PDF filename is invalid." });
+  }
+  originalName = originalName.replace(/\\/g, "/").split("/").pop()
+    .replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (!originalName || originalName.length > 180 || !/\.pdf$/i.test(originalName)) {
+    return res.status(400).json({ error: "Choose a PDF file with a filename ending in .pdf." });
+  }
+
+  const storedName = crypto.randomBytes(16).toString("hex");
+  const storedPath = path.join(uploadDirectory, storedName);
+  let prefix = Buffer.alloc(0);
+  let sizeBytes = 0n;
+  let invalidHeader = false;
+  const validator = new Transform({
+    transform(chunk, encoding, callback) {
+      sizeBytes += BigInt(chunk.length);
+      if (prefix.length < 1024) prefix = Buffer.concat([prefix, chunk.subarray(0, 1024 - prefix.length)]);
+      if (prefix.length === 1024 && prefix.indexOf("%PDF-") < 0) invalidHeader = true;
+      if (invalidHeader) {
+        callback();
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
+  try {
+    await pipeline(req, validator, fs.createWriteStream(storedPath, { flags: "wx", mode: 0o600 }));
+    if (sizeBytes === 0n || invalidHeader || prefix.indexOf("%PDF-") < 0) {
+      await fs.promises.unlink(storedPath);
+      return res.status(415).json({ error: "The uploaded file does not have a valid PDF header." });
+    }
+    if (sizeBytes > 9223372036854775807n) {
+      await fs.promises.unlink(storedPath);
+      return res.status(413).json({ error: "The PDF exceeds the maximum size supported by persistent storage." });
+    }
+    const client = await pool.connect();
+    let upload;
+    try {
+      await client.query("BEGIN");
+      const saved = await client.query(
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+         VALUES ($1,$2,$3,$4,'application/pdf',$5,'unscanned') RETURNING id`,
+        [req.user.id, req.user.tenant_id, originalName, storedName, sizeBytes.toString()],
+      );
+      upload = saved.rows[0];
+      const attached = await client.query(
+        `UPDATE family_curriculum_selections SET syllabus_upload_id=$1,updated_at=NOW()
+         WHERE id=$2 AND tenant_id=$3 AND status='active' RETURNING id`,
+        [upload.id, req.params.selectionId, req.user.tenant_id],
+      );
+      if (!attached.rowCount) {
+        const error = new Error("The curriculum selection was archived before the PDF could be attached.");
+        error.code = "SYLLABUS_SELECTION_INACTIVE";
+        throw error;
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    await audit(req, "family.curriculum.syllabus_upload", "family_curriculum_selection", req.params.selectionId, {
+      sizeBytes: sizeBytes.toString(),
+    });
+    await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, selection.rows[0].learner_id);
+    res.status(201).json({ uploadId: upload.id, fileName: originalName, sizeBytes: sizeBytes.toString() });
+  } catch (error) {
+    try {
+      await fs.promises.unlink(storedPath);
+    } catch (cleanupError) {
+      if (cleanupError.code !== "ENOENT") console.error(`[syllabus-upload] temporary file cleanup failed: ${cleanupError.message}`);
+    }
+    if (error.code === "SYLLABUS_SELECTION_INACTIVE") {
+      return res.status(409).json({ error: error.message });
+    }
+    if (error.code === "ECONNRESET" || error.code === "ERR_STREAM_PREMATURE_CLOSE") {
+      return res.status(400).json({ error: "The PDF upload was interrupted. Try again." });
+    }
+    return next(error);
+  }
+});
+
+app.get("/api/family/curriculum-selections/:selectionId/syllabus", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res, next) => {
+  if (!isUuid(req.params.selectionId)) return res.status(400).json({ error: "A valid curriculum selection is required." });
+  const result = await pool.query(
+    `SELECT selection.learner_id,file.stored_name,file.original_name
+     FROM family_curriculum_selections selection
+     JOIN uploads file ON file.id=selection.syllabus_upload_id
+     WHERE selection.id=$1 AND selection.tenant_id=$2
+       AND file.tenant_id=selection.tenant_id AND file.scan_status IN ('clean','unscanned')`,
+    [req.params.selectionId, req.user.tenant_id],
+  );
+  if (!result.rowCount || !await canAccessFamilyLearner(req, result.rows[0].learner_id)) {
+    return res.status(404).json({ error: "Syllabus PDF not found for an accessible learner." });
+  }
+  res.set({
+    "Cache-Control": "private, no-store",
+    "Content-Type": "application/pdf",
+    "Content-Security-Policy": "sandbox",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.download(path.join(uploadDirectory, result.rows[0].stored_name), result.rows[0].original_name, (error) => {
+    if (error && !res.headersSent) next(error);
+  });
+});
+
+app.get("/api/learning/study-plans", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  let learnerId = req.query.learnerId == null || req.query.learnerId === "" ? null : Number(req.query.learnerId);
+  if (req.user.role === "student") learnerId = Number(req.user.id);
+  if (learnerId !== null && (!Number.isSafeInteger(learnerId) || learnerId < 1)) {
+    return res.status(400).json({ error: "Choose a valid learner." });
+  }
+  if (learnerId === null) {
+    const learners = req.user.role === "parent"
+      ? await pool.query(
+        `SELECT learner.id,learner.name FROM family_links link
+         JOIN users learner ON learner.id=link.learner_id AND learner.tenant_id=link.tenant_id
+         WHERE link.tenant_id=$1 AND link.guardian_id=$2 AND link.revoked_at IS NULL AND learner.role='student'
+         ORDER BY learner.name`,
+        [req.user.tenant_id, req.user.id],
+      )
+      : await pool.query(
+        `SELECT learner.id,learner.name FROM educator_connection_requests connection
+         JOIN users learner ON learner.id=connection.learner_id AND learner.tenant_id=connection.tenant_id
+         WHERE connection.tenant_id=$1 AND connection.teacher_id=$2 AND connection.status='accepted'
+         ORDER BY learner.name`,
+        [req.user.tenant_id, req.user.id],
+      );
+    res.set("Cache-Control", "no-store");
+    return res.json({ learners: learners.rows, selection: null, plans: [] });
+  }
+  if (!await canAccessFamilyLearner(req, learnerId)) {
+    return res.status(404).json({ error: "Learner is not linked to your account." });
+  }
+  const [selection, plans] = await Promise.all([
+    pool.query(
+      `SELECT selection.id,selection.board,selection.curriculum,selection.grade,
+         selection.academic_year AS "academicYear",selection.subjects,selection.status,
+         file.original_name AS "syllabusName",
+         CASE WHEN file.id IS NULL THEN NULL ELSE
+           '/api/family/curriculum-selections/'||selection.id||'/syllabus' END AS "syllabusUrl"
+       FROM family_curriculum_selections selection
+       LEFT JOIN uploads file ON file.id=selection.syllabus_upload_id
+       WHERE selection.tenant_id=$1 AND selection.learner_id=$2 AND selection.status='active'
+       ORDER BY selection.created_at DESC LIMIT 1`,
+      [req.user.tenant_id, learnerId],
+    ),
+    pool.query(
+      `SELECT plan.id,plan.curriculum_selection_id AS "curriculumSelectionId",
+         plan.title,plan.subject,plan.topic,plan.study_date AS "studyDate",
+         plan.duration_minutes AS "durationMinutes",plan.notes,plan.status,
+         plan.created_by AS "createdBy",creator.name AS "createdByName",
+         plan.updated_at AS "updatedAt",
+         selection.board,selection.curriculum,selection.grade,selection.subjects AS "selectionSubjects"
+       FROM family_study_plans plan
+       JOIN users creator ON creator.id=plan.created_by
+       LEFT JOIN family_curriculum_selections selection ON selection.id=plan.curriculum_selection_id
+       WHERE plan.tenant_id=$1 AND plan.learner_id=$2
+       ORDER BY plan.study_date,plan.created_at DESC`,
+      [req.user.tenant_id, learnerId],
+    ),
+  ]);
+  res.set("Cache-Control", "no-store");
+  res.json({ learners: [], learnerId, selection: selection.rows[0] || null, plans: plans.rows });
+});
+
+app.post("/api/learning/study-plans", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const learnerId = req.user.role === "student" ? Number(req.user.id) : Number(req.body.learnerId);
+  const plan = normalizeStudyPlanItem(req.body);
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1 || !plan) {
+    return res.status(400).json({ error: "Enter a valid learner, title, subject, topic, study date, duration, and status." });
+  }
+  if (!await canAccessFamilyLearner(req, learnerId)) {
+    return res.status(404).json({ error: "Learner is not linked to your account." });
+  }
+  const curriculum = await pool.query(
+    `SELECT id,subjects FROM family_curriculum_selections
+     WHERE tenant_id=$1 AND learner_id=$2 AND status='active'
+     ORDER BY created_at DESC LIMIT 1`,
+    [req.user.tenant_id, learnerId],
+  );
+  if (!curriculum.rowCount) return res.status(409).json({ error: "The parent must select a curriculum before study plans can be created." });
+  const subjects = Array.isArray(curriculum.rows[0].subjects) ? curriculum.rows[0].subjects : [];
+  if (!subjects.includes(plan.subject)) return res.status(400).json({ error: "Choose a subject from the learner's selected curriculum." });
+  const created = await pool.query(
+    `INSERT INTO family_study_plans(
+       id,tenant_id,learner_id,curriculum_selection_id,created_by,updated_by,title,subject,topic,
+       study_date,duration_minutes,notes,status
+     ) VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8,$9,$10,$11,$12)
+     RETURNING id,title,subject,topic,study_date AS "studyDate",duration_minutes AS "durationMinutes",
+       notes,status,created_at AS "createdAt",updated_at AS "updatedAt"`,
+    [crypto.randomUUID(), req.user.tenant_id, learnerId, curriculum.rows[0].id, req.user.id,
+      plan.title, plan.subject, plan.topic, plan.studyDate, plan.durationMinutes, plan.notes, plan.status],
+  );
+  await audit(req, "family.study_plan.create", "family_study_plan", created.rows[0].id, { learnerId, subject: plan.subject });
+  await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, learnerId);
+  res.status(201).json({ plan: created.rows[0] });
+});
+
+app.patch("/api/learning/study-plans/:planId", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  if (!isUuid(req.params.planId)) return res.status(400).json({ error: "A valid study-plan item is required." });
+  const plan = normalizeStudyPlanItem(req.body);
+  if (!plan) return res.status(400).json({ error: "Enter valid study-plan details and status." });
+  const existing = await pool.query(
+    `SELECT learner_id,curriculum_selection_id FROM family_study_plans
+     WHERE id=$1 AND tenant_id=$2`,
+    [req.params.planId, req.user.tenant_id],
+  );
+  if (!existing.rowCount || !await canAccessFamilyLearner(req, existing.rows[0].learner_id)) {
+    return res.status(404).json({ error: "Study-plan item not found for an accessible learner." });
+  }
+  const allowed = await pool.query(
+    `SELECT subjects FROM family_curriculum_selections
+     WHERE id=$1 AND tenant_id=$2`,
+    [existing.rows[0].curriculum_selection_id, req.user.tenant_id],
+  );
+  if (!allowed.rowCount || !Array.isArray(allowed.rows[0].subjects) || !allowed.rows[0].subjects.includes(plan.subject)) {
+    return res.status(400).json({ error: "Choose a subject from the syllabus linked to this study-plan item." });
+  }
+  const updated = await pool.query(
+    `UPDATE family_study_plans
+     SET title=$1,subject=$2,topic=$3,study_date=$4,duration_minutes=$5,notes=$6,status=$7,updated_by=$8,updated_at=NOW()
+     WHERE id=$9 AND tenant_id=$10
+     RETURNING id,title,subject,topic,study_date AS "studyDate",duration_minutes AS "durationMinutes",
+       notes,status,updated_at AS "updatedAt"`,
+    [plan.title, plan.subject, plan.topic, plan.studyDate, plan.durationMinutes, plan.notes, plan.status,
+      req.user.id, req.params.planId, req.user.tenant_id],
+  );
+  await audit(req, "family.study_plan.update", "family_study_plan", req.params.planId, {
+    learnerId: existing.rows[0].learner_id, status: plan.status,
+  });
+  await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, existing.rows[0].learner_id);
+  res.json({ plan: updated.rows[0] });
+});
+
+app.delete("/api/learning/study-plans/:planId", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  if (!isUuid(req.params.planId)) return res.status(400).json({ error: "A valid study-plan item is required." });
+  const existing = await pool.query(
+    `SELECT learner_id FROM family_study_plans WHERE id=$1 AND tenant_id=$2`,
+    [req.params.planId, req.user.tenant_id],
+  );
+  if (!existing.rowCount || !await canAccessFamilyLearner(req, existing.rows[0].learner_id)) {
+    return res.status(404).json({ error: "Study-plan item not found for an accessible learner." });
+  }
+  await pool.query("DELETE FROM family_study_plans WHERE id=$1 AND tenant_id=$2", [req.params.planId, req.user.tenant_id]);
+  await audit(req, "family.study_plan.delete", "family_study_plan", req.params.planId, {
+    learnerId: existing.rows[0].learner_id,
+  });
+  await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, existing.rows[0].learner_id);
+  res.json({ deleted: true });
 });
 
 app.get("/api/student/profile/photo", authenticate, requireRole("student"), async (req, res, next) => {
@@ -10715,7 +13462,7 @@ app.post("/api/auth/family-applications/:applicationId/profile", authenticate, a
   try {
     await client.query("BEGIN");
     const found = await client.query(
-      `SELECT a.id,a.user_id,a.tenant_id,a.role,a.status,a.guardian_id,a.profile,u.email
+      `SELECT a.id,a.user_id,a.tenant_id,a.role,a.status,a.created_by,a.guardian_id,a.profile,u.email
        FROM family_account_applications a JOIN users u ON u.id=a.user_id
        WHERE a.id=$1 AND a.user_id=$2 FOR UPDATE OF a`,
       [applicationId, req.user.id],
@@ -10725,11 +13472,11 @@ app.post("/api/auth/family-applications/:applicationId/profile", authenticate, a
       return res.status(404).json({ error: "Family account application not found." });
     }
     application = found.rows[0];
-    if (application.status !== "profile_incomplete") {
+    if (!["profile_incomplete", "approved"].includes(application.status)) {
       await client.query("ROLLBACK");
-      return res.status(409).json({ error: "This account is no longer waiting for profile details." });
+      return res.status(409).json({ error: "This account is not eligible for profile changes right now." });
     }
-    if (application.role === "student" && !application.guardian_id) {
+    if (application.role === "student" && !application.guardian_id && !application.created_by) {
       await client.query("ROLLBACK");
       return res.status(409).json({ error: "A parent or guardian must create and consent to this student account." });
     }
@@ -10749,8 +13496,8 @@ app.post("/api/auth/family-applications/:applicationId/profile", authenticate, a
       [JSON.stringify(profile), applicationId],
     );
     await client.query(
-      "UPDATE users SET account_approval_status='approved' WHERE id=$1",
-      [req.user.id],
+      "UPDATE users SET name=$1,account_approval_status='approved' WHERE id=$2",
+      [displayName, req.user.id],
     );
     await client.query("COMMIT");
   } catch (error) {
@@ -10762,7 +13509,9 @@ app.post("/api/auth/family-applications/:applicationId/profile", authenticate, a
   await audit(req, "family_account.profile.submit", "family_account_application", applicationId, { role: application.role });
   res.status(201).json({
     status: "approved",
-    message: "Your profile is complete and your account is active.",
+    message: application.status === "approved"
+      ? "Your profile was updated."
+      : "Your profile is complete and your account is active.",
   });
 });
 
@@ -11075,6 +13824,114 @@ app.patch("/api/support/requests/:requestId", authenticate, requireRole("admin",
   } finally {
     client.release();
   }
+});
+
+app.get("/api/safety/cases", authenticate, async (req, res) => {
+  const isReviewer = req.user.role === "system" && !req.user.is_demo;
+  const result = await pool.query(
+    `SELECT c.id,c.reporter_id,c.category,c.details,c.people_involved,c.priority,c.status,
+            CASE WHEN $2::boolean THEN c.reviewer_note ELSE '' END AS reviewer_note,
+            c.created_at,c.updated_at,reporter.name AS reporter_name,
+            reviewer.name AS reviewer_name,
+            CASE WHEN $2::boolean THEN COALESCE((
+              SELECT jsonb_agg(jsonb_build_object(
+                'status',event.status,'note',event.note,'reviewerName',author.name,'createdAt',event.created_at
+              ) ORDER BY event.created_at,event.id)
+              FROM safety_case_reviews event
+              JOIN users author ON author.id=event.reviewer_id
+              WHERE event.case_id=c.id AND event.tenant_id=c.tenant_id
+            ),'[]'::jsonb) ELSE '[]'::jsonb END AS history
+     FROM safety_cases c
+     JOIN users reporter ON reporter.id=c.reporter_id
+     LEFT JOIN users reviewer ON reviewer.id=c.reviewer_id
+     WHERE c.tenant_id=$1 AND ($2::boolean OR c.reporter_id=$3)
+     ORDER BY CASE WHEN c.status IN ('open','in_review','referred') THEN 0 ELSE 1 END,
+              c.priority='urgent' DESC,c.updated_at DESC,c.id DESC
+     LIMIT 200`,
+    [req.user.tenant_id, isReviewer, req.user.id],
+  );
+  res.json({ cases: result.rows, canReview: isReviewer });
+});
+
+app.post("/api/safety/cases", authenticate, requireNonDemoAccount, async (req, res) => {
+  const report = normalizeSafetyReport(req.body);
+  if (!report) {
+    return res.status(400).json({ error: "Choose a report category and priority, and provide details up to 2,000 characters." });
+  }
+  const result = await pool.query(
+    `INSERT INTO safety_cases
+       (tenant_id,reporter_id,category,details,people_involved,priority)
+     VALUES ($1,$2,$3,$4,$5,$6)
+     RETURNING id,status,priority,created_at`,
+    [req.user.tenant_id, req.user.id, report.category, report.details, report.peopleInvolved, report.priority],
+  );
+  const staff = await pool.query(
+    "SELECT id FROM users WHERE tenant_id=$1 AND role='system' AND is_demo=false",
+    [req.user.tenant_id],
+  );
+  const notifications = [];
+  for (const reviewer of staff.rows) {
+    const notification = await pool.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+      [reviewer.id, "Safety report submitted", `Case #${result.rows[0].id} is awaiting authorized human review.`],
+    );
+    notifications.push({ userId: reviewer.id, notification: notification.rows[0] });
+  }
+  await audit(req, "safety.case.create", "safety_case", String(result.rows[0].id), {
+    category: report.category,
+    priority: report.priority,
+  });
+  for (const item of notifications) {
+    broadcast({ type: "notification", userId: item.userId, notification: item.notification });
+  }
+  broadcast({ type: "safety-case-reporter-updated", userId: req.user.id });
+  broadcast({ type: "safety-case-updated", tenantId: req.user.tenant_id, roles: ["system"] });
+  res.status(201).json({ safetyCase: result.rows[0] });
+});
+
+app.patch("/api/safety/cases/:caseId", authenticate, requireRole("system"), requireRealSuperAdmin, async (req, res) => {
+  const caseId = Number(req.params.caseId);
+  const decision = normalizeSafetyCaseDecision(req.body);
+  if (!Number.isSafeInteger(caseId) || caseId < 1 || !decision) {
+    return res.status(400).json({ error: "Choose a valid case status and provide a reviewer note up to 2,000 characters." });
+  }
+  const client = await pool.connect();
+  let safetyCase;
+  let notification;
+  try {
+    await client.query("BEGIN");
+    const updated = await client.query(
+      `UPDATE safety_cases SET status=$1,reviewer_note=$2,reviewer_id=$3,updated_at=NOW()
+       WHERE id=$4 AND tenant_id=$5
+       RETURNING id,reporter_id,status,updated_at`,
+      [decision.status, decision.reviewerNote, req.user.id, caseId, req.user.tenant_id],
+    );
+    if (!updated.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Safety case not found in this organization." });
+    }
+    safetyCase = updated.rows[0];
+    await client.query(
+      `INSERT INTO safety_case_reviews(case_id,tenant_id,reviewer_id,status,note)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [caseId, req.user.tenant_id, req.user.id, decision.status, decision.reviewerNote],
+    );
+    notification = await client.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+      [safetyCase.reporter_id, "Safety report status updated", `Case #${caseId} is now ${decision.status.replaceAll("_", " ")}.`],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "safety.case.review", "safety_case", String(caseId), { status: decision.status });
+  broadcast({ type: "notification", userId: safetyCase.reporter_id, notification: notification.rows[0] });
+  broadcast({ type: "safety-case-reporter-updated", userId: safetyCase.reporter_id });
+  broadcast({ type: "safety-case-updated", tenantId: req.user.tenant_id, roles: ["system"] });
+  res.json({ safetyCase });
 });
 
 app.get("/api/notifications", authenticate, async (req, res) => {
@@ -11769,18 +14626,36 @@ wss.on("connection", (socket, request) => {
         if (session.liveRooms.has(classId)) return;
         const client = await pool.connect();
         let joinError = "";
+        let waiting = false;
         try {
           await client.query("BEGIN");
           const access = await client.query(
-            `SELECT c.id,c.status
+            `SELECT c.id,c.status,c.room_locked,(c.teacher_id=$3) AS is_teacher,
+               admission.status AS admission_status
              FROM live_classes c
              LEFT JOIN live_class_participants p ON p.class_id=c.id AND p.user_id=$3
+             LEFT JOIN live_class_participant_admissions admission
+               ON admission.class_id=c.id AND admission.user_id=$3
              WHERE c.id=$1 AND c.tenant_id=$2 AND (c.teacher_id=$3 OR p.user_id IS NOT NULL)
              FOR UPDATE OF c`,
             [classId, user.tenant_id, user.id],
           );
           if (!access.rowCount || access.rows[0].status !== "live") {
             joinError = "The class is not live or you are not invited.";
+          } else if (!access.rows[0].is_teacher
+              && access.rows[0].admission_status !== "admitted"
+              && access.rows[0].room_locked) {
+            joinError = "The teacher has locked the classroom.";
+          } else if (!access.rows[0].is_teacher && access.rows[0].admission_status !== "admitted") {
+            await client.query(
+              `INSERT INTO live_class_participant_admissions(class_id,user_id,status)
+               VALUES ($1,$2,'waiting')
+               ON CONFLICT (class_id,user_id) DO UPDATE SET
+                 status='waiting',requested_at=NOW(),decided_at=NULL,decided_by=NULL
+               WHERE live_class_participant_admissions.status IN ('invited','denied','removed')`,
+              [classId, user.id],
+            );
+            waiting = true;
           } else {
             const joined = await client.query(
               "SELECT DISTINCT user_id FROM live_class_attendance WHERE class_id=$1 AND left_at IS NULL",
@@ -11811,6 +14686,18 @@ wss.on("connection", (socket, request) => {
         }
         if (joinError) {
           socket.send(JSON.stringify({ type: "live-class-error", classId, message: joinError }));
+          return;
+        }
+        if (waiting) {
+          socket.send(JSON.stringify({ type: "live-class-waiting", classId, message: "Waiting for the teacher to admit you." }));
+          const teacher = await pool.query(
+            "SELECT teacher_id FROM live_classes WHERE id=$1 AND tenant_id=$2",
+            [classId, user.tenant_id],
+          );
+          broadcast({
+            type: "live-class-waiting-room-updated", userId: teacher.rows[0]?.teacher_id,
+            classId, participant: { id: user.id, name: user.name },
+          });
           return;
         }
         session.liveRooms.add(classId);
@@ -11846,6 +14733,23 @@ wss.on("connection", (socket, request) => {
           return;
         }
         if (kind === "whiteboard") {
+          const controls = await pool.query(
+            `SELECT whiteboard_locked,whiteboard_editors,teacher_id
+             FROM live_classes WHERE id=$1 AND tenant_id=$2`,
+            [classId, user.tenant_id],
+          );
+          const whiteboard = controls.rows[0];
+          if (!whiteboard) return;
+          if (whiteboard.whiteboard_locked && Number(whiteboard.teacher_id) !== Number(user.id)) {
+            socket.send(JSON.stringify({ type: "live-class-error", classId, message: "The teacher locked whiteboard editing." }));
+            return;
+          }
+          if (whiteboard.whiteboard_editors.length
+              && !whiteboard.whiteboard_editors.includes(Number(user.id))
+              && Number(whiteboard.teacher_id) !== Number(user.id)) {
+            socket.send(JSON.stringify({ type: "live-class-error", classId, message: "You do not have permission to edit this whiteboard." }));
+            return;
+          }
           if (payload.action === "clear") {
             await pool.query(
               `INSERT INTO live_class_resources(class_id,kind,content,updated_by)
@@ -11854,7 +14758,26 @@ wss.on("connection", (socket, request) => {
                DO UPDATE SET content='{"strokes":[]}'::jsonb,updated_by=EXCLUDED.updated_by,updated_at=NOW()`,
               [classId, user.id],
             );
+          } else if (payload.action === "clear-page" && Number.isInteger(payload.page) && payload.page >= 1 && payload.page <= 100) {
+            await pool.query(
+              `INSERT INTO live_class_resources(class_id,kind,content,updated_by)
+               VALUES ($1,'whiteboard',jsonb_build_object('strokes','[]'::jsonb),$2)
+               ON CONFLICT (class_id,kind,(COALESCE(user_id,0)))
+               DO UPDATE SET content=jsonb_set(
+                 live_class_resources.content,'{strokes}',
+                 (SELECT COALESCE(jsonb_agg(stroke), '[]'::jsonb)
+                  FROM jsonb_array_elements(COALESCE(live_class_resources.content->'strokes','[]'::jsonb)) AS strokes(stroke)
+                  WHERE COALESCE((stroke->>'page')::integer,1)<>$3),
+                 true
+               ),updated_by=EXCLUDED.updated_by,updated_at=NOW()`,
+              [classId, user.id, payload.page],
+            );
           } else if (payload.stroke && Array.isArray(payload.stroke.points)
+              && ["pen", "eraser", "rectangle", "text"].includes(payload.stroke.tool || "pen")
+              && Number.isFinite(Number(payload.stroke.width)) && Number(payload.stroke.width) >= 1 && Number(payload.stroke.width) <= 30
+              && Number.isInteger(payload.stroke.page || 1) && (payload.stroke.page || 1) >= 1 && (payload.stroke.page || 1) <= 100
+              && typeof payload.stroke.color === "string" && /^#[0-9a-f]{6}$/i.test(payload.stroke.color)
+              && (payload.stroke.tool !== "text" || (typeof payload.stroke.text === "string" && payload.stroke.text.length <= 200))
               && payload.stroke.points.length <= 400
               && payload.stroke.points.every((point) => Array.isArray(point) && point.length === 2
                 && point.every((coordinate) => Number.isFinite(coordinate) && coordinate >= 0 && coordinate <= 1000))) {
@@ -11882,6 +14805,27 @@ wss.on("connection", (socket, request) => {
           userId: user.id,
           payload,
         }, socket);
+      } else if (["live-class-hand", "live-class-reaction"].includes(message.type)) {
+        const classId = String(message.classId || "");
+        if (!session.liveRooms.has(classId)) {
+          socket.send(JSON.stringify({ type: "live-class-error", classId, message: "Join the class before using live participation controls." }));
+          return;
+        }
+        if (message.type === "live-class-hand") {
+          broadcastLiveClass(classId, {
+            type: "live-class-hand", classId, userId: user.id, name: user.name,
+            raised: message.raised === true,
+          });
+        } else {
+          const reaction = String(message.reaction || "");
+          if (!["👍", "👏", "❤️", "😂", "🎉"].includes(reaction)) {
+            socket.send(JSON.stringify({ type: "live-class-error", classId, message: "Unsupported classroom reaction." }));
+            return;
+          }
+          broadcastLiveClass(classId, {
+            type: "live-class-reaction", classId, userId: user.id, name: user.name, reaction,
+          });
+        }
       }
     } catch (error) {
       console.error("Unable to process a live-class WebSocket message:", error.message);
@@ -11941,6 +14885,20 @@ const staleLiveAttendanceTimer = setInterval(async () => {
         type: "live-class-recording-denied", classId: recording.class_id,
         recordingId: recording.id, message: "The recording consent request expired.",
       });
+    }
+    const expiredRecordings = await pool.query(
+      `SELECT id,stored_name FROM live_class_recordings
+       WHERE retention_expires_at<=NOW() AND status IN ('ready','interrupted','denied','failed')`,
+    );
+    for (const recording of expiredRecordings.rows) {
+      if (recording.stored_name) {
+        try {
+          await fs.promises.unlink(path.join(liveRecordingDirectory, recording.stored_name));
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+      }
+      await pool.query("DELETE FROM live_class_recordings WHERE id=$1", [recording.id]);
     }
   } catch (error) {
     console.error("Unable to expire stale live-class attendance:", error.message);
