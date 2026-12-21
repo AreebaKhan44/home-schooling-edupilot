@@ -305,11 +305,22 @@ app.use("/api/auth", rateLimit({
     || (req.path === "/my-profile/details" && req.method === "DELETE")
     || req.path === "/profile/photo",
 }));
+function isAiProviderRequest(req) {
+  if (req.method === "POST") {
+    return ["/assistant", "/agents"].includes(req.path)
+      || /^\/conversations(\/[^/]+\/(messages|regenerate))?$/.test(req.path);
+  }
+  return req.method === "PATCH" && /^\/conversations\/[^/]+\/messages\/[^/]+$/.test(req.path);
+}
 app.use("/api/ai", rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 30,
   standardHeaders: "draft-7",
   legacyHeaders: false,
+  // Only requests that call the AI provider count. Loading the AI status,
+  // saved answers and chats, and renaming, pinning or deleting chats is not
+  // throttled here.
+  skip: (req) => !isAiProviderRequest(req),
 }));
 app.use("/api/tutor/messages", rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -855,6 +866,34 @@ CREATE TABLE IF NOT EXISTS ai_interactions (
 );
 CREATE INDEX IF NOT EXISTS idx_ai_interactions_user_feature
   ON ai_interactions(tenant_id,user_id,feature,created_at DESC);
+CREATE TABLE IF NOT EXISTS ai_conversations (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  course_id UUID,
+  lesson_id UUID,
+  pinned BOOLEAN NOT NULL DEFAULT FALSE,
+  legacy_key TEXT UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ai_conversations_user
+  ON ai_conversations(tenant_id,user_id,pinned DESC,updated_at DESC);
+CREATE TABLE IF NOT EXISTS ai_conversation_messages (
+  id BIGSERIAL PRIMARY KEY,
+  conversation_id UUID NOT NULL REFERENCES ai_conversations(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user','model')),
+  content TEXT NOT NULL,
+  model TEXT,
+  rating SMALLINT CHECK (rating IN (-1,1)),
+  edited_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ai_conversation_messages_conversation
+  ON ai_conversation_messages(conversation_id,id);
 CREATE TABLE IF NOT EXISTS notifications (
   id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1842,6 +1881,8 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
   `);
   await seedPublicCurriculumReferences();
   await seedDefaultPlans();
+  await backfillLearningQuestionIds();
+  await importLegacyAiHistory();
   // Profile details became optional (2026-12-21): accounts that already
   // verified their email but stopped at a profile or phone step are activated.
   await pool.query(`
@@ -1865,10 +1906,6 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
   await pool.query(
     "UPDATE users SET role='system' WHERE role IN ('admin','finance','content') AND is_demo=false",
   );
-  if (!isProduction) {
-    await seedUsers();
-    await seedLearningResources();
-  }
   await pool.query(`
     DELETE FROM tenant_memberships m USING users u
     WHERE m.user_id=u.id AND m.tenant_id<>u.tenant_id;
@@ -1877,25 +1914,6 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
     ON CONFLICT (tenant_id,user_id) DO UPDATE SET role=EXCLUDED.role
       WHERE tenant_memberships.role IS DISTINCT FROM EXCLUDED.role
   `);
-}
-
-async function seedUsers() {
-  const seed = [
-    ["Student", "ayaan@student.demo", "Learn123!", "student"],
-    ["Parent / Guardian", "guardian@family.demo", "Family123!", "parent"],
-    ["Ahmed Teacher", "ahmed@teacher.demo", "Teach123!", "teacher"],
-    ["Sara Tutor", "sara@tutor.demo", "Tutor123!", "tutor"],
-    ["Super Admin", "system@academy.demo", "System123!", "system"],
-  ];
-  for (const [name, email, password, role] of seed) {
-    const hash = await bcrypt.hash(password, 10);
-    await pool.query(
-      `INSERT INTO users(name,email,password_hash,role,is_demo)
-       VALUES ($1,$2,$3,$4,false)
-       ON CONFLICT (email) DO UPDATE SET name=EXCLUDED.name, role=EXCLUDED.role, is_demo=false`,
-      [name, email, hash, role],
-    );
-  }
 }
 
 async function seedPublicCurriculumReferences() {
@@ -2076,139 +2094,6 @@ async function seedPublicCurriculumReferences() {
   }
 }
 
-async function seedLearningResources() {
-  const users = await pool.query(
-    "SELECT id, tenant_id, role FROM users WHERE email = ANY($1::text[])",
-    [["content@academy.demo", "ahmed@teacher.demo", "sara@tutor.demo"]],
-  );
-  const contentAuthor = users.rows.find((user) => user.role === "content");
-  if (!contentAuthor) return;
-
-  const courseId = "a39b10c7-2042-47a1-bdb8-8ff3f64cf610";
-  const courseResult = await pool.query(
-    `INSERT INTO learning_courses
-       (id, tenant_id, course_code, title, subject, grade, curriculum, description,
-        content_origin, alignment_status, status, created_by)
-     VALUES ($1,$2,'MATH-G9-LINEAR-001','Grade 9 Mathematics: Linear Equations',
-       'Mathematics','Grade 9','Sindh Board · Grade 9',
-       'An original learning sequence about equivalent equations and one-variable linear equations.',
-       'Original EduPilot instructional content','unverified','published',$3)
-     ON CONFLICT (tenant_id, course_code) DO NOTHING
-     RETURNING id`,
-    [courseId, contentAuthor.tenant_id, contentAuthor.id],
-  );
-  const course = courseResult.rows[0] ?? (await pool.query(
-    "SELECT id FROM learning_courses WHERE tenant_id=$1 AND course_code='MATH-G9-LINEAR-001'",
-    [contentAuthor.tenant_id],
-  )).rows[0];
-  if (!course) return;
-
-  const lessons = [
-    {
-      id: "c2dbe3eb-06ce-4090-a0af-835605d2fcb1",
-      sequence: 1,
-      title: "Keep both sides balanced",
-      summary: "Use inverse operations while preserving equality.",
-      content: [
-        "An equation says that two expressions have the same value. Think of the equals sign as a balance: changing one side requires the same change on the other.",
-        "To solve x + 4 = 11, subtract 4 from both sides. This gives x = 7. Check the result in the original equation: 7 + 4 = 11.",
-        "Try the same idea with 3x = 18. Divide both sides by 3 to get x = 6, then substitute 6 into the original equation to check it.",
-      ].join("\n\n"),
-      objectives: ["Explain why the same operation must be applied to both sides", "Solve a one-step linear equation", "Check a solution by substitution"],
-      minutes: 12,
-    },
-    {
-      id: "20ad09ec-8d35-4d4e-9f22-3a4b3046695a",
-      sequence: 2,
-      title: "Solve equations with variables on both sides",
-      summary: "Collect variable terms and constants without changing equality.",
-      content: [
-        "When a variable appears on both sides, use inverse operations to collect variable terms on one side and constants on the other.",
-        "For 3x + 5 = 2x + 12, subtract 2x from both sides to get x + 5 = 12. Subtract 5 from both sides, so x = 7.",
-        "Check both sides using x = 7: 3(7) + 5 = 26 and 2(7) + 12 = 26. The values match, so the solution works.",
-      ].join("\n\n"),
-      objectives: ["Collect variable terms using equivalent operations", "Solve a linear equation with variables on both sides", "Verify a solution in the original equation"],
-      minutes: 15,
-    },
-    {
-      id: "34558ba6-c24b-494d-a4ba-8d9872bc465f",
-      sequence: 3,
-      title: "Translate a statement into an equation",
-      summary: "Represent an unknown quantity and solve a simple word statement.",
-      content: [
-        "Choose a variable for the unknown quantity. Translate the relationships in the statement into operations, then write an equation.",
-        "A number doubled and increased by 3 is 15. Let the number be n. The statement becomes 2n + 3 = 15.",
-        "Subtract 3 from both sides to get 2n = 12, then divide both sides by 2. The number is 6. Check: 2(6) + 3 = 15.",
-      ].join("\n\n"),
-      objectives: ["Represent an unknown with a variable", "Translate a short statement into an equation", "Solve and check the resulting equation"],
-      minutes: 15,
-    },
-  ];
-  for (const lesson of lessons) {
-    await pool.query(
-      `INSERT INTO learning_lessons
-         (id, course_id, tenant_id, sequence_number, title, summary, content, objectives, estimated_minutes, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,'published')
-       ON CONFLICT (id) DO NOTHING`,
-      [
-        lesson.id, course.id, contentAuthor.tenant_id, lesson.sequence, lesson.title,
-        lesson.summary, lesson.content, JSON.stringify(lesson.objectives), lesson.minutes,
-      ],
-    );
-  }
-
-  const assessments = [
-    {
-      id: "aa194af1-1b4e-481e-b855-01525018a7d0",
-      title: "Starting check: equations",
-      kind: "diagnostic",
-      lessonId: null,
-      questions: [
-        { id: "d1", prompt: "Solve x + 4 = 11.", choices: ["5", "7", "15", "44"], answerIndex: 1, explanation: "Subtract 4 from both sides: x = 7.", objective: "Solve a one-step equation" },
-        { id: "d2", prompt: "Which operation keeps 3x = 18 equivalent while isolating x?", choices: ["Add 3 to both sides", "Subtract 3 from both sides", "Divide both sides by 3", "Multiply both sides by 3"], answerIndex: 2, explanation: "Dividing both sides by 3 gives x = 6.", objective: "Choose an inverse operation" },
-        { id: "d3", prompt: "Solve 3x + 5 = 2x + 12.", choices: ["5", "7", "12", "17"], answerIndex: 1, explanation: "Subtract 2x and then 5 from both sides: x = 7.", objective: "Solve a variable-on-both-sides equation" },
-        { id: "d4", prompt: "How can you check a proposed solution?", choices: ["Substitute it into the original equation", "Change only one side", "Ignore the original equation", "Always divide by 2"], answerIndex: 0, explanation: "Substitution checks whether both sides have equal values.", objective: "Verify a solution" },
-        { id: "d5", prompt: "A number doubled and increased by 3 is 15. Which equation represents the statement?", choices: ["2n - 3 = 15", "2(n + 3) = 15", "2n + 3 = 15", "n + 2 = 15"], answerIndex: 2, explanation: "Doubling n gives 2n, then increasing by 3 gives 2n + 3.", objective: "Translate a statement into an equation" },
-      ],
-    },
-    {
-      id: "b091ead6-fb69-4594-9fda-604439efb65c",
-      title: "Practice: equivalent equations",
-      kind: "practice",
-      lessonId: lessons[0].id,
-      questions: [
-        { id: "p1", prompt: "Solve x - 6 = 9.", choices: ["3", "9", "15", "54"], answerIndex: 2, explanation: "Add 6 to both sides to get x = 15.", objective: "Solve a one-step equation" },
-        { id: "p2", prompt: "Solve 4x = 28.", choices: ["7", "24", "32", "112"], answerIndex: 0, explanation: "Divide both sides by 4 to get x = 7.", objective: "Solve a one-step equation" },
-        { id: "p3", prompt: "Solve 2x + 3 = x + 10.", choices: ["3", "7", "10", "13"], answerIndex: 1, explanation: "Subtract x and then 3 from both sides: x = 7.", objective: "Solve a variable-on-both-sides equation" },
-        { id: "p4", prompt: "If x = 5, what is the value of 2x + 1?", choices: ["6", "10", "11", "15"], answerIndex: 2, explanation: "Substitute 5: 2(5) + 1 = 11.", objective: "Evaluate an expression" },
-        { id: "p5", prompt: "Which value solves 2n + 3 = 15?", choices: ["5", "6", "9", "12"], answerIndex: 1, explanation: "Subtract 3, then divide by 2: n = 6.", objective: "Translate and solve a statement" },
-      ],
-    },
-  ];
-  for (const assessment of assessments) {
-    await pool.query(
-      `INSERT INTO learning_assessments
-         (id, course_id, lesson_id, tenant_id, title, kind, questions, status, created_by, published_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,'published',$8,NOW())
-       ON CONFLICT (id) DO NOTHING`,
-      [
-        assessment.id, course.id, assessment.lessonId, contentAuthor.tenant_id,
-        assessment.title, assessment.kind, JSON.stringify(assessment.questions), contentAuthor.id,
-      ],
-    );
-  }
-
-  for (const staff of users.rows.filter((user) => ["teacher", "tutor"].includes(user.role))) {
-    await pool.query(
-      `INSERT INTO learning_course_staff(course_id, staff_user_id, assigned_by)
-       VALUES ($1,$2,$3) ON CONFLICT (course_id, staff_user_id) DO NOTHING`,
-      [course.id, staff.id, contentAuthor.id],
-    );
-  }
-}
-
-// "Keep me signed in" sessions last 30 days; other sessions last 12 hours and
-// use a browser-session cookie that is cleared when the browser closes.
 const sessionHours = 12;
 const rememberedSessionHours = 30 * 24;
 
@@ -3242,6 +3127,8 @@ class AIProviderError extends Error {
   constructor(message, status = 502) {
     super(message);
     this.status = status;
+    // The message is written for users ("The AI service is busy…"), so it may be shown.
+    this.expose = true;
   }
 }
 
@@ -5238,7 +5125,7 @@ app.post("/api/auth/login", async (req, res) => {
     });
   }
   user.primary_role = user.role;
-  if (!loginOtpEnabled) {
+  if (!loginOtpEnabled || await isParentManagedLearner(user.id, user.tenant_id, user.primary_role)) {
     delete user.password_hash;
     delete user.is_demo;
     user.role = activeRole;
@@ -5681,6 +5568,55 @@ function normalizePersonalProfile(input) {
   return profile;
 }
 
+// One view of a person's personal details, shared by My profile and the
+// parent's Child access card. Until the account saves My profile once, the
+// details collected at sign-up (the family or educator record) are shown.
+// Date of birth and gender are stored in both places; the family record is
+// the fallback so the two portals never disagree.
+function resolvePersonalProfile(saved, familyProfile = {}, professional = {}) {
+  const base = saved && saved.updatedAt ? saved : {
+    city: familyProfile.city || professional.city || "",
+    timezone: familyProfile.timezone || professional.timezone || "",
+    preferredLanguage: familyProfile.preferredLanguage || "",
+    bio: professional.bio || "",
+  };
+  const personal = {};
+  for (const key of [...Object.keys(personalProfileFields), "dateOfBirth", "gender", "preferredLanguage"]) {
+    personal[key] = String(base[key] ?? "");
+  }
+  if (!personal.dateOfBirth) personal.dateOfBirth = String(familyProfile.dateOfBirth || "");
+  if (!personal.gender) personal.gender = String(familyProfile.gender || "");
+  if (!personalProfileGenders.has(personal.gender)) personal.gender = "";
+  if (!personalProfileLanguages.has(personal.preferredLanguage)) personal.preferredLanguage = "";
+  return personal;
+}
+
+// Writes a learner's personal details (merged over what is stored) and keeps
+// the family record's date of birth and gender in step with them.
+async function saveLearnerPersonalProfile(db, learnerId, tenantId, changes) {
+  const current = await db.query(
+    `SELECT u.personal_profile,a.profile
+     FROM users u LEFT JOIN family_account_applications a ON a.user_id=u.id AND a.tenant_id=u.tenant_id AND a.role='student'
+     WHERE u.id=$1 AND u.tenant_id=$2`,
+    [learnerId, tenantId],
+  );
+  if (!current.rowCount) return null;
+  const personal = normalizePersonalProfile({
+    ...resolvePersonalProfile(current.rows[0].personal_profile, current.rows[0].profile || {}),
+    ...changes,
+  });
+  if (!personal) return null;
+  personal.updatedAt = new Date().toISOString();
+  await db.query("UPDATE users SET personal_profile=$1::jsonb WHERE id=$2 AND tenant_id=$3", [JSON.stringify(personal), learnerId, tenantId]);
+  await db.query(
+    `UPDATE family_account_applications
+     SET profile=COALESCE(profile,'{}'::jsonb) || jsonb_build_object('dateOfBirth',$1::text,'gender',$2::text),updated_at=NOW()
+     WHERE user_id=$3 AND tenant_id=$4 AND role='student'`,
+    [personal.dateOfBirth || null, personal.gender || null, learnerId, tenantId],
+  );
+  return personal;
+}
+
 app.get("/api/auth/my-profile", authenticate, async (req, res) => {
   const [userResult, familyResult, educatorResult, preferencesResult, emailChangeResult] = await Promise.all([
     pool.query(
@@ -5704,19 +5640,7 @@ app.get("/api/auth/my-profile", authenticate, async (req, res) => {
   const familyProfile = familyResult.rows[0]?.profile || {};
   const educator = educatorResult.rows[0] || null;
   const professional = educator?.professional_profile || {};
-  const saved = user.personal_profile || {};
-  // Until the person saves My profile once, show details collected by older onboarding steps.
-  const personal = saved.updatedAt ? saved : {
-    phone: "",
-    dateOfBirth: familyProfile.dateOfBirth || "",
-    gender: familyProfile.gender || "",
-    city: familyProfile.city || professional.city || "",
-    country: "",
-    timezone: familyProfile.timezone || professional.timezone || "",
-    address: "",
-    preferredLanguage: familyProfile.preferredLanguage || "",
-    bio: professional.bio || "",
-  };
+  const personal = resolvePersonalProfile(user.personal_profile, familyProfile, professional);
   let linkedLearners = [];
   let guardians = [];
   if (user.primary_role === "parent") {
@@ -5785,7 +5709,7 @@ app.put("/api/auth/my-profile", authenticate, async (req, res) => {
       `UPDATE family_account_applications
        SET profile=COALESCE(profile,'{}'::jsonb) || jsonb_build_object('dateOfBirth',$1::text,'gender',$2::text),updated_at=NOW()
        WHERE user_id=$3 AND tenant_id=$4 AND role='student'`,
-      [personal.dateOfBirth || null, ["female", "male"].includes(personal.gender) ? personal.gender : null, req.user.id, req.user.tenant_id],
+      [personal.dateOfBirth || null, personal.gender || null, req.user.id, req.user.tenant_id],
     );
   }
   await audit(req, "account.my_profile.update", "user", String(req.user.id));
@@ -5795,12 +5719,29 @@ app.put("/api/auth/my-profile", authenticate, async (req, res) => {
 // Clears the optional details. Name, email and password are kept.
 app.delete("/api/auth/my-profile/details", authenticate, async (req, res) => {
   const cleared = { updatedAt: new Date().toISOString() };
+  if (req.user.primary_role === "student") {
+    // Date of birth and gender are shared with the parent's record, so they stay.
+    const kept = await pool.query(
+      `SELECT u.personal_profile,a.profile FROM users u
+       LEFT JOIN family_account_applications a ON a.user_id=u.id AND a.tenant_id=u.tenant_id AND a.role='student'
+       WHERE u.id=$1 AND u.tenant_id=$2`,
+      [req.user.id, req.user.tenant_id],
+    );
+    const current = resolvePersonalProfile(kept.rows[0]?.personal_profile, kept.rows[0]?.profile || {});
+    cleared.dateOfBirth = current.dateOfBirth;
+    cleared.gender = current.gender;
+  }
   await pool.query(
     "UPDATE users SET personal_profile=$1::jsonb WHERE id=$2 AND tenant_id=$3",
     [JSON.stringify(cleared), req.user.id, req.user.tenant_id],
   );
   await audit(req, "account.my_profile.clear", "user", String(req.user.id));
-  res.json({ personal: cleared, message: "Optional profile details cleared." });
+  res.json({
+    personal: cleared,
+    message: req.user.primary_role === "student"
+      ? "Optional details cleared. Your date of birth and gender are kept because your parent's record uses them."
+      : "Optional profile details cleared.",
+  });
 });
 
 const profilePhotoMaxBytes = 2 * 1024 * 1024;
@@ -6011,7 +5952,21 @@ function hashEmailChangeCode(userId, newEmail, code) {
 }
 
 // Step 1: send a 6-digit code to the new address.
+// A learner linked to a parent is verified through that parent: the child is
+// never sent a sign-in or email-change code, and the parent changes the email.
+async function isParentManagedLearner(userId, tenantId, role) {
+  if (role !== "student") return false;
+  const link = await pool.query(
+    "SELECT 1 FROM family_links WHERE learner_id=$1 AND tenant_id=$2 AND revoked_at IS NULL LIMIT 1",
+    [userId, tenantId],
+  );
+  return link.rowCount > 0;
+}
+
 app.post("/api/auth/email-change", authenticate, async (req, res) => {
+  if (await isParentManagedLearner(req.user.id, req.user.tenant_id, req.user.primary_role)) {
+    return res.status(403).json({ error: "Your parent or guardian manages your sign-in email. Ask them to change it in Child access." });
+  }
   const newEmail = String(req.body.newEmail || "").trim().toLowerCase();
   if (!emailPattern.test(newEmail) || newEmail.length > 254) return res.status(400).json({ error: "Enter a valid new email address." });
   if (newEmail === String(req.user.email).toLowerCase()) return res.status(400).json({ error: "That is already your account email." });
@@ -6060,6 +6015,9 @@ app.post("/api/auth/email-change/resend", authenticate, async (req, res) => {
 
 // Step 2: the code from the new address confirms the change.
 app.post("/api/auth/email-change/verify", authenticate, async (req, res) => {
+  if (await isParentManagedLearner(req.user.id, req.user.tenant_id, req.user.primary_role)) {
+    return res.status(403).json({ error: "Your parent or guardian manages your sign-in email." });
+  }
   const code = String(req.body.code || "").trim();
   if (!/^[0-9]{6}$/.test(code)) return res.status(400).json({ error: "Enter the 6-digit code." });
   const client = await pool.connect();
@@ -6211,21 +6169,13 @@ function normalizeLearningExperiencePayload(payload) {
   const kind = String(payload.kind || "");
   if (kind === "preferences") {
     if (!["English", "Urdu", "Arabic", "Other"].includes(payload.language)
-      || !["Online", "Download for offline · preview", "Text-first", "Project-based"].includes(payload.learningMode)) return null;
-  } else if (kind === "offline-pack") {
-    if (!["Mathematics · linear equations", "Reading · short stories", "Science · observation journal"].includes(payload.title)) return null;
+      || !["Online", "Text-first", "Project-based"].includes(payload.learningMode)) return null;
   } else if (kind === "flashcard") {
     if (typeof payload.front !== "string" || !payload.front.trim() || payload.front.length > 100
       || typeof payload.back !== "string" || !payload.back.trim() || payload.back.length > 300) return null;
   } else if (kind === "discussion-post") {
     if (!["Study tips", "Project reflection", "Question for a teacher"].includes(payload.topic)
       || typeof payload.message !== "string" || !payload.message.trim() || payload.message.length > 300) return null;
-  } else if (kind === "virtual-lab") {
-    if (!Number.isInteger(payload.trialA) || payload.trialA < 0 || payload.trialA > 10000
-      || !Number.isInteger(payload.trialB) || payload.trialB < 0 || payload.trialB > 10000
-      || typeof payload.observation !== "string" || payload.observation.length > 150) return null;
-    normalized.summary = `Mean distance ${((payload.trialA + payload.trialB) / 2).toFixed(1)} cm; difference ${Math.abs(payload.trialA - payload.trialB)} cm${payload.observation ? `; note: ${payload.observation}` : ""}`;
-    normalized.title = "Paper-airplane distance comparison";
   } else {
     return null;
   }
@@ -6662,6 +6612,7 @@ const homeFamilyRecordKinds = new Set([
   "profile", "academic_plan", "material", "reward", "library", "portfolio_activity", "tutor_request",
   "competition_entry", "experiential_project",
 ]);
+const studentFamilyRecordKinds = new Set(["competition_entry", "experiential_project", "library"]);
 
 async function canReadHomeFamilyRecord(req, recordId, client = pool, lock = false) {
   const result = await client.query(
@@ -6876,7 +6827,7 @@ app.post(
       ? null
       : Number(req.body.assignedTo);
     if (!homeFamilyRecordKinds.has(kind)
-        || (req.user.role === "student" && !["competition_entry", "experiential_project"].includes(kind))
+        || (req.user.role === "student" && !studentFamilyRecordKinds.has(kind))
         || !title || title.length > 180
         || !Number.isInteger(learnerId) || learnerId < 1 || !details
         || Buffer.byteLength(JSON.stringify(details), "utf8") > 10000
@@ -7014,7 +6965,7 @@ app.patch("/api/home-school/family-records/:recordId", authenticate, requireRole
     await client.query("BEGIN");
     const record = await canReadHomeFamilyRecord(req, req.params.recordId, client, true);
     if (!record || record.created_by !== req.user.id
-        || (req.user.role === "student" && !["competition_entry", "experiential_project"].includes(record.kind))
+        || (req.user.role === "student" && !studentFamilyRecordKinds.has(record.kind))
         || !["draft", "revision_requested"].includes(record.status)
         || record.kind !== req.body.kind) {
       await client.query("ROLLBACK");
@@ -7075,7 +7026,7 @@ app.delete("/api/home-school/family-records/:recordId", authenticate, requireRol
     await client.query("BEGIN");
     const record = await canReadHomeFamilyRecord(req, req.params.recordId, client, true);
     if (!record || record.created_by !== req.user.id
-        || (req.user.role === "student" && !["competition_entry", "experiential_project"].includes(record.kind))
+        || (req.user.role === "student" && !studentFamilyRecordKinds.has(record.kind))
         || !["draft", "revision_requested"].includes(record.status)) {
       await client.query("ROLLBACK");
       return res.status(404).json({ error: "Deletable draft not found in your authorized workspace." });
@@ -7322,6 +7273,8 @@ app.get("/api/family/insights", authenticate, requireRole("parent"), async (req,
              WHERE record.tenant_id=$1 AND record.guardian_id=$2 AND record.learner_id=learner.id
                AND record.deleted_at IS NULL AND record.kind IN ('material','library') AND record.status<>'draft') AS learning_resources,
             (SELECT COUNT(*)::int FROM learning_assessment_attempts attempt
+             JOIN learning_assessments assessment ON assessment.id=attempt.assessment_id
+               AND assessment.tenant_id=attempt.tenant_id AND assessment.kind<>'diagnostic'
              WHERE attempt.tenant_id=$1 AND attempt.learner_id=learner.id
                AND attempt.status='pending_review') AS pending_assessments,
             (SELECT COUNT(*)::int FROM learning_assessment_attempts attempt
@@ -9255,6 +9208,90 @@ function validateLearningQuestions(questions) {
   );
 }
 
+function assignLearningQuestionIds(questions) {
+  const isValidId = (id) => typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id);
+  const used = new Set();
+  const kept = questions.map((question) => {
+    if (isValidId(question.id) && !used.has(question.id)) {
+      used.add(question.id);
+      return question.id;
+    }
+    return null;
+  });
+  let next = 1;
+  return questions.map((question, index) => {
+    let id = kept[index];
+    if (!id) {
+      while (used.has(`q${next}`)) next += 1;
+      id = `q${next}`;
+      used.add(id);
+    }
+    return { ...question, id };
+  });
+}
+
+async function importLegacyAiHistory() {
+  const tutorUsers = await pool.query(
+    `SELECT DISTINCT m.user_id,u.tenant_id FROM tutor_messages m JOIN users u ON u.id=m.user_id
+     WHERE m.source='ai' AND NOT EXISTS (SELECT 1 FROM ai_conversations c WHERE c.legacy_key='tutor:'||m.user_id)`,
+  );
+  for (const { user_id: userId, tenant_id: tenantId } of tutorUsers.rows) {
+    const messages = (await pool.query(
+      "SELECT sender,message,created_at FROM tutor_messages WHERE user_id=$1 AND source='ai' ORDER BY created_at,id",
+      [userId],
+    )).rows;
+    if (!messages.length) continue;
+    const id = crypto.randomUUID();
+    const first = messages.find((entry) => entry.sender === "learner")?.message || "AI tutor chat";
+    await pool.query(
+      `INSERT INTO ai_conversations(id,tenant_id,user_id,title,agent,subject,legacy_key,created_at,updated_at)
+       VALUES ($1,$2,$3,$4,'personal_tutor','General learning',$5,$6,$7) ON CONFLICT (legacy_key) DO NOTHING`,
+      [id, tenantId, userId, aiChatTitle(first), `tutor:${userId}`, messages[0].created_at, messages[messages.length - 1].created_at],
+    );
+    for (const entry of messages) {
+      await pool.query(
+        "INSERT INTO ai_conversation_messages(conversation_id,role,content,created_at) VALUES ($1,$2,$3,$4)",
+        [id, entry.sender === "tutor" ? "model" : "user", entry.message, entry.created_at],
+      );
+    }
+  }
+  const interactions = await pool.query(
+    `SELECT i.* FROM ai_interactions i
+     WHERE i.feature IN ('assistant','agent')
+       AND NOT EXISTS (SELECT 1 FROM ai_conversations c WHERE c.legacy_key='interaction:'||i.id)`,
+  );
+  for (const item of interactions.rows) {
+    const id = crypto.randomUUID();
+    const subject = aiChatSubjects.find((value) => value.toLowerCase() === String(item.subject || "").toLowerCase()) || "General learning";
+    await pool.query(
+      `INSERT INTO ai_conversations(id,tenant_id,user_id,title,agent,subject,legacy_key,created_at,updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8) ON CONFLICT (legacy_key) DO NOTHING`,
+      [id, item.tenant_id, item.user_id, aiChatTitle(item.prompt),
+        Object.hasOwn(aiAgentInstructions, item.agent) ? item.agent : "homework_assistant", subject,
+        `interaction:${item.id}`, item.created_at],
+    );
+    await pool.query(
+      `INSERT INTO ai_conversation_messages(conversation_id,role,content,model,created_at)
+       VALUES ($1,'user',$2,NULL,$4),($1,'model',$3,$5,$4)`,
+      [id, item.prompt, item.response, item.created_at, item.model],
+    );
+  }
+}
+
+async function backfillLearningQuestionIds() {
+  const result = await pool.query(
+    `SELECT id,questions FROM learning_assessments
+     WHERE jsonb_typeof(questions)='array' AND EXISTS (
+       SELECT 1 FROM jsonb_array_elements(questions) AS question(value)
+       WHERE COALESCE(question.value->>'id','')=''
+     )`,
+  );
+  for (const row of result.rows) {
+    await pool.query("UPDATE learning_assessments SET questions=$2::jsonb WHERE id=$1",
+      [row.id, JSON.stringify(assignLearningQuestionIds(row.questions))]);
+  }
+}
+
 const editablePublicPageSlugs = new Set(["public-about", "public-pricing", "public-contact"]);
 const publicInquiryTopics = new Set(["Programs", "Curriculum", "Family learning", "Educator workspace"]);
 const publicInquiryLimiter = rateLimit({
@@ -9661,7 +9698,7 @@ app.post("/api/learning/courses/:courseId/assessments", authenticate, requireRol
        (id,course_id,lesson_id,tenant_id,title,kind,questions,created_by)
      VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)
      RETURNING id,title,kind,status,lesson_id`,
-    [crypto.randomUUID(), courseId, lessonId, req.user.tenant_id, title, kind, JSON.stringify(questions), req.user.id],
+    [crypto.randomUUID(), courseId, lessonId, req.user.tenant_id, title, kind, JSON.stringify(assignLearningQuestionIds(questions)), req.user.id],
   );
   await audit(req, "learning.assessment.create", "learning_course", courseId, { assessmentId: result.rows[0].id });
   res.status(201).json({ assessment: result.rows[0] });
@@ -10955,7 +10992,7 @@ app.get("/api/learning/assessment-intelligence", authenticate, requireRole("stud
   );
   const attempts = result.rows.map((row) => ({
     attemptId: row.attempt_id,
-    status: row.status,
+    status: row.kind === "diagnostic" ? "not_graded" : row.status,
     provisionalScore: Number(row.auto_score),
     finalScore: row.final_score === null ? null : Number(row.final_score),
     feedback: row.review_feedback,
@@ -10971,6 +11008,7 @@ app.get("/api/learning/assessment-intelligence", authenticate, requireRole("stud
     counts: {
       total: attempts.length,
       pending: attempts.filter((item) => item.status === "pending_review").length,
+      notGraded: attempts.filter((item) => item.status === "not_graded").length,
       needsRevision: attempts.filter((item) => item.status === "needs_revision").length,
       reviewed: attempts.filter((item) => item.status === "teacher_reviewed").length,
     },
@@ -11083,6 +11121,7 @@ app.post("/api/learning/attempts/:attemptId/review", authenticate, requireRole("
   });
   const learner = await pool.query("SELECT learner_id FROM learning_assessment_attempts WHERE id=$1", [attemptId]);
   broadcast({ type: "learning-attempt-updated", userId: learner.rows[0].learner_id, tenantId: req.user.tenant_id });
+  broadcast({ type: "learning-tenant-attempt-updated", tenantId: req.user.tenant_id });
   broadcast({ type: "learning-review-queue-updated", tenantId: req.user.tenant_id });
   res.json({ attempt: reviewedAttempt.rows[0] });
 });
@@ -11996,11 +12035,39 @@ app.get("/api/schoolwork/submissions/:submissionId/files/:uploadId", authenticat
 
 app.get("/api/schoolwork/reports", authenticate, async (req, res) => {
   const result = await querySchoolworkRecords(req, null, true);
+  const courseTests = await pool.query(
+    `SELECT a.id,CASE WHEN s.kind='practice' THEN 'practice check' ELSE 'course test' END AS kind,
+            s.title,c.id AS course_id,c.title AS course_title,c.subject,c.grade,
+            a.learner_id,learner.name AS learner_name,a.final_score AS score,100 AS max_score,
+            a.review_feedback AS feedback,a.submitted_at,a.reviewed_at
+     FROM learning_assessment_attempts a
+     JOIN learning_assessments s ON s.id=a.assessment_id AND s.tenant_id=a.tenant_id
+     JOIN learning_courses c ON c.id=s.course_id AND c.tenant_id=s.tenant_id
+     JOIN users learner ON learner.id=a.learner_id AND learner.tenant_id=a.tenant_id
+     WHERE a.tenant_id=$1 AND s.kind<>'diagnostic' AND a.status='teacher_reviewed'
+       AND a.final_score IS NOT NULL AND learner.is_demo=false
+       AND (
+         ($2='student' AND a.learner_id=$3)
+         OR ($2='parent' AND learner.account_approval_status='approved' AND EXISTS (
+           SELECT 1 FROM family_links f
+           WHERE f.tenant_id=a.tenant_id AND f.guardian_id=$3
+             AND f.learner_id=a.learner_id AND f.revoked_at IS NULL
+         ))
+         OR ($2 IN ('teacher','tutor') AND EXISTS (
+           SELECT 1 FROM learning_course_staff staff
+           WHERE staff.course_id=c.id AND staff.staff_user_id=$3
+         ))
+         OR $2 IN ('admin','system')
+       )`,
+    [req.user.tenant_id, req.user.role, req.user.id],
+  );
+  const rows = [...result.rows, ...courseTests.rows]
+    .sort((left, right) => new Date(right.reviewed_at) - new Date(left.reviewed_at));
   res.json({
     generatedAt: new Date().toISOString(),
     unofficial: true,
-    rows: result.rows,
-    notice: "Only educator-reviewed marks are included. No weighted aggregate or official grade is calculated.",
+    rows,
+    notice: "Only educator-reviewed marks are included, from schoolwork and teacher-reviewed course tests. No weighted aggregate or official grade is calculated.",
   });
 });
 
@@ -12062,6 +12129,249 @@ async function storeAiInteraction(req, feature, agent, subject, prompt, response
   );
   return result.rows[0];
 }
+
+const aiChatSubjects = [
+  "General learning", "Mathematics", "General Science", "English", "Computer Science", "Coding",
+  "Creative project", "Parent support",
+];
+
+function aiChatAgentsFor(role) {
+  const agents = Object.keys(aiAgentInstructions);
+  return role === "parent" ? agents.filter((agent) => agent === "parent_assistant") : agents;
+}
+
+function aiChatTitle(text) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  return clean.length > 60 ? `${clean.slice(0, 57).trimEnd()}…` : clean || "New chat";
+}
+
+async function aiLessonContext(req, courseId, lessonId) {
+  if (!courseId && !lessonId) return "";
+  if (!isLearningUuid(courseId) || !isLearningUuid(lessonId)) {
+    throw Object.assign(new Error("Provide both a valid course and lesson when requesting lesson context."), { status: 400 });
+  }
+  const lesson = await pool.query(
+    `SELECT l.content,c.created_by,
+       EXISTS(SELECT 1 FROM learning_enrollments e
+              WHERE e.course_id=c.id AND e.learner_id=$3 AND e.status='active') AS enrolled,
+       EXISTS(SELECT 1 FROM learning_course_staff s
+              WHERE s.course_id=c.id AND s.staff_user_id=$3) AS assigned
+     FROM learning_lessons l
+     JOIN learning_courses c ON c.id=l.course_id
+     WHERE c.id=$1 AND l.id=$2 AND c.tenant_id=$4 AND l.status='published'`,
+    [courseId, lessonId, req.user.id, req.user.tenant_id],
+  );
+  const row = lesson.rows[0];
+  if (!row || (!row.enrolled && !row.assigned && row.created_by !== req.user.id
+      && !["admin", "system"].includes(req.user.role))) {
+    throw Object.assign(new Error("Published lesson not found or not accessible."), { status: 404 });
+  }
+  return row.content || "";
+}
+
+async function findAiConversation(req, conversationId) {
+  if (!isUuid(conversationId)) return null;
+  const result = await pool.query(
+    `SELECT id,title,agent,subject,course_id,lesson_id,pinned,created_at,updated_at
+     FROM ai_conversations WHERE id=$1 AND tenant_id=$2 AND user_id=$3`,
+    [conversationId, req.user.tenant_id, req.user.id],
+  );
+  return result.rows[0] || null;
+}
+
+async function aiConversationMessages(conversationId) {
+  const result = await pool.query(
+    `SELECT id,role,content,model,rating,edited_at,created_at
+     FROM ai_conversation_messages WHERE conversation_id=$1 ORDER BY id`,
+    [conversationId],
+  );
+  return result.rows;
+}
+
+// Sends the chat so far (ending with the user's latest message) to the provider.
+async function aiChatReply(req, conversation, history) {
+  const lessonContext = await aiLessonContext(req, conversation.course_id, conversation.lesson_id);
+  const turns = history.slice(-20).map((entry) => ({
+    role: entry.role === "model" ? "assistant" : "user",
+    content: String(entry.content).slice(0, 4000),
+  }));
+  return providers.tutor.respond(turns, conversation.agent, conversation.subject, lessonContext);
+}
+
+function announceAiConversations(req, conversationId = null) {
+  broadcast({ type: "ai-conversations-updated", userId: req.user.id, conversationId });
+}
+
+app.get("/api/ai/conversations", authenticate, async (req, res) => {
+  const search = learningText(req.query.q, 120);
+  const result = await pool.query(
+    `SELECT c.id,c.title,c.agent,c.subject,c.pinned,c.created_at,c.updated_at,
+            (SELECT COUNT(*)::int FROM ai_conversation_messages m WHERE m.conversation_id=c.id) AS message_count
+     FROM ai_conversations c
+     WHERE c.tenant_id=$1 AND c.user_id=$2
+       AND ($3::text = '' OR c.title ILIKE '%'||$3||'%' OR EXISTS (
+         SELECT 1 FROM ai_conversation_messages m
+         WHERE m.conversation_id=c.id AND m.content ILIKE '%'||$3||'%'
+       ))
+     ORDER BY c.pinned DESC,c.updated_at DESC
+     LIMIT 200`,
+    [req.user.tenant_id, req.user.id, search.replace(/[%_\\]/g, "\\$&")],
+  );
+  res.json({
+    conversations: result.rows,
+    agents: aiChatAgentsFor(req.user.role),
+    subjects: aiChatSubjects,
+    ai: getAiConfiguration().configured ? { configured: true, model: aiModel } : { configured: false },
+  });
+});
+
+app.get("/api/ai/conversations/:conversationId", authenticate, async (req, res) => {
+  const conversation = await findAiConversation(req, req.params.conversationId);
+  if (!conversation) return res.status(404).json({ error: "Chat not found." });
+  res.json({ conversation, messages: await aiConversationMessages(conversation.id) });
+});
+
+// Create a chat with its first message; the AI reply is saved with it.
+app.post("/api/ai/conversations", authenticate, async (req, res) => {
+  const message = learningText(req.body.message, 4000);
+  const agent = learningText(req.body.agent, 40) || (req.user.role === "parent" ? "parent_assistant" : "personal_tutor");
+  const subject = learningText(req.body.subject, 80) || (req.user.role === "parent" ? "Parent support" : "General learning");
+  if (!message) return res.status(400).json({ error: "Type a message to start a chat." });
+  if (!aiChatAgentsFor(req.user.role).includes(agent)) return res.status(400).json({ error: "Choose a supported assistant." });
+  if (!aiChatSubjects.includes(subject)) return res.status(400).json({ error: "Choose a supported subject." });
+  const conversation = {
+    id: crypto.randomUUID(), title: aiChatTitle(message), agent, subject,
+    course_id: req.body.courseId || null, lesson_id: req.body.lessonId || null,
+  };
+  const reply = await aiChatReply(req, conversation, [{ role: "user", content: message }]);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO ai_conversations(id,tenant_id,user_id,title,agent,subject,course_id,lesson_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [conversation.id, req.user.tenant_id, req.user.id, conversation.title, agent, subject,
+        conversation.course_id, conversation.lesson_id],
+    );
+    await client.query("INSERT INTO ai_conversation_messages(conversation_id,role,content) VALUES ($1,'user',$2)", [conversation.id, message]);
+    await client.query("INSERT INTO ai_conversation_messages(conversation_id,role,content,model) VALUES ($1,'model',$2,$3)", [conversation.id, reply, aiModel]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "ai.conversation.create", "ai_conversation", conversation.id, { agent, subject });
+  announceAiConversations(req, conversation.id);
+  res.status(201).json({ conversation: await findAiConversation(req, conversation.id), messages: await aiConversationMessages(conversation.id) });
+});
+
+// Rename, pin or unpin, or change the assistant or subject.
+app.patch("/api/ai/conversations/:conversationId", authenticate, async (req, res) => {
+  const conversation = await findAiConversation(req, req.params.conversationId);
+  if (!conversation) return res.status(404).json({ error: "Chat not found." });
+  const title = req.body.title === undefined ? conversation.title : learningText(req.body.title, 120);
+  const pinned = req.body.pinned === undefined ? conversation.pinned : req.body.pinned === true;
+  const agent = req.body.agent === undefined ? conversation.agent : learningText(req.body.agent, 40);
+  const subject = req.body.subject === undefined ? conversation.subject : learningText(req.body.subject, 80);
+  if (!title) return res.status(400).json({ error: "Enter a chat name." });
+  if (!aiChatAgentsFor(req.user.role).includes(agent)) return res.status(400).json({ error: "Choose a supported assistant." });
+  if (!aiChatSubjects.includes(subject)) return res.status(400).json({ error: "Choose a supported subject." });
+  const touch = req.body.title !== undefined || req.body.agent !== undefined || req.body.subject !== undefined;
+  await pool.query(
+    `UPDATE ai_conversations SET title=$2,pinned=$3,agent=$4,subject=$5${touch ? ",updated_at=NOW()" : ""}
+     WHERE id=$1`,
+    [conversation.id, title, pinned, agent, subject],
+  );
+  announceAiConversations(req, conversation.id);
+  res.json({ conversation: await findAiConversation(req, conversation.id) });
+});
+
+app.delete("/api/ai/conversations/:conversationId", authenticate, async (req, res) => {
+  const conversation = await findAiConversation(req, req.params.conversationId);
+  if (!conversation) return res.status(404).json({ error: "Chat not found." });
+  await pool.query("DELETE FROM ai_conversations WHERE id=$1", [conversation.id]);
+  await audit(req, "ai.conversation.delete", "ai_conversation", conversation.id, {});
+  announceAiConversations(req, conversation.id);
+  res.status(204).end();
+});
+
+app.post("/api/ai/conversations/:conversationId/messages", authenticate, async (req, res) => {
+  const conversation = await findAiConversation(req, req.params.conversationId);
+  if (!conversation) return res.status(404).json({ error: "Chat not found." });
+  const message = learningText(req.body.message, 4000);
+  if (!message) return res.status(400).json({ error: "Type a message." });
+  const history = await aiConversationMessages(conversation.id);
+  const reply = await aiChatReply(req, conversation, [...history, { role: "user", content: message }]);
+  await pool.query("INSERT INTO ai_conversation_messages(conversation_id,role,content) VALUES ($1,'user',$2)", [conversation.id, message]);
+  await pool.query("INSERT INTO ai_conversation_messages(conversation_id,role,content,model) VALUES ($1,'model',$2,$3)", [conversation.id, reply, aiModel]);
+  await pool.query("UPDATE ai_conversations SET updated_at=NOW() WHERE id=$1", [conversation.id]);
+  announceAiConversations(req, conversation.id);
+  res.status(201).json({ conversation: await findAiConversation(req, conversation.id), messages: await aiConversationMessages(conversation.id) });
+});
+
+// Replace the last AI reply with a new one.
+app.post("/api/ai/conversations/:conversationId/regenerate", authenticate, async (req, res) => {
+  const conversation = await findAiConversation(req, req.params.conversationId);
+  if (!conversation) return res.status(404).json({ error: "Chat not found." });
+  const history = await aiConversationMessages(conversation.id);
+  const last = history[history.length - 1];
+  const prompt = last?.role === "model" ? history.slice(0, -1) : history;
+  if (!prompt.length || prompt[prompt.length - 1].role !== "user") return res.status(409).json({ error: "There is no message to answer again." });
+  const reply = await aiChatReply(req, conversation, prompt);
+  if (last?.role === "model") await pool.query("DELETE FROM ai_conversation_messages WHERE id=$1", [last.id]);
+  await pool.query("INSERT INTO ai_conversation_messages(conversation_id,role,content,model) VALUES ($1,'model',$2,$3)", [conversation.id, reply, aiModel]);
+  await pool.query("UPDATE ai_conversations SET updated_at=NOW() WHERE id=$1", [conversation.id]);
+  announceAiConversations(req, conversation.id);
+  res.json({ conversation: await findAiConversation(req, conversation.id), messages: await aiConversationMessages(conversation.id) });
+});
+
+// Edit one of your messages: later messages are removed and the AI answers the edited text.
+app.patch("/api/ai/conversations/:conversationId/messages/:messageId", authenticate, async (req, res) => {
+  const conversation = await findAiConversation(req, req.params.conversationId);
+  if (!conversation) return res.status(404).json({ error: "Chat not found." });
+  const message = learningText(req.body.message, 4000);
+  if (!message) return res.status(400).json({ error: "Type a message." });
+  const history = await aiConversationMessages(conversation.id);
+  const index = history.findIndex((entry) => String(entry.id) === String(req.params.messageId) && entry.role === "user");
+  if (index < 0) return res.status(404).json({ error: "Message not found." });
+  const target = history[index];
+  const reply = await aiChatReply(req, conversation, [...history.slice(0, index), { role: "user", content: message }]);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("DELETE FROM ai_conversation_messages WHERE conversation_id=$1 AND id>$2", [conversation.id, target.id]);
+    await client.query("UPDATE ai_conversation_messages SET content=$2,edited_at=NOW(),rating=NULL WHERE id=$1", [target.id, message]);
+    await client.query("INSERT INTO ai_conversation_messages(conversation_id,role,content,model) VALUES ($1,'model',$2,$3)", [conversation.id, reply, aiModel]);
+    if (index === 0) await client.query("UPDATE ai_conversations SET title=$2 WHERE id=$1 AND title=$3", [conversation.id, aiChatTitle(message), aiChatTitle(target.content)]);
+    await client.query("UPDATE ai_conversations SET updated_at=NOW() WHERE id=$1", [conversation.id]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  announceAiConversations(req, conversation.id);
+  res.json({ conversation: await findAiConversation(req, conversation.id), messages: await aiConversationMessages(conversation.id) });
+});
+
+// Thumbs up (1), thumbs down (-1) or clear (0) on an AI reply.
+app.put("/api/ai/conversations/:conversationId/messages/:messageId/rating", authenticate, async (req, res) => {
+  const conversation = await findAiConversation(req, req.params.conversationId);
+  if (!conversation) return res.status(404).json({ error: "Chat not found." });
+  const rating = Number(req.body.rating);
+  if (![1, -1, 0].includes(rating)) return res.status(400).json({ error: "Rating must be 1, -1 or 0." });
+  const result = await pool.query(
+    `UPDATE ai_conversation_messages SET rating=$3
+     WHERE id::text=$2 AND conversation_id=$1 AND role='model' RETURNING id,rating`,
+    [conversation.id, String(req.params.messageId), rating || null],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Reply not found." });
+  announceAiConversations(req, conversation.id);
+  res.json({ message: result.rows[0] });
+});
 
 app.post("/api/ai/assistant", authenticate, async (req, res) => {
   const prompt = learningText(req.body.prompt, 2000);
@@ -12786,6 +13096,7 @@ app.get("/api/family/learners", authenticate, requireRole("parent"), async (req,
        u.account_approval_status,u.email_verified_at,u.is_active,u.is_active,
        a.id AS application_id,
        (u.profile_photo_upload_id IS NOT NULL) AS has_profile_photo,
+       u.personal_profile,
        a.profile,
        COALESCE(
          json_agg(json_build_object(
@@ -12818,13 +13129,19 @@ app.get("/api/family/learners", authenticate, requireRole("parent"), async (req,
     [req.user.tenant_id, req.user.id],
   );
   res.json({
-    learners: result.rows.map((learner) => ({
-      ...learner,
-      profile: learner.profile && {
-        ...learner.profile,
-        age: calculateAge(learner.profile.dateOfBirth),
-      },
-    })),
+    learners: result.rows.map(({ personal_profile: savedPersonal, ...learner }) => {
+      const personal = resolvePersonalProfile(savedPersonal, learner.profile || {});
+      return {
+        ...learner,
+        personal,
+        profile: learner.profile && {
+          ...learner.profile,
+          dateOfBirth: personal.dateOfBirth,
+          gender: personal.gender,
+          age: calculateAge(personal.dateOfBirth),
+        },
+      };
+    }),
   });
 });
 
@@ -13058,6 +13375,25 @@ app.patch("/api/family/learners/:learnerId", authenticate, requireRole("parent")
       || !profile) {
     return res.status(400).json({ error: "Enter valid learner name, relationship, date of birth, and academic details." });
   }
+  // The rest of My profile (phone, city, address, ...) is optional and shared with the learner.
+  const personalChanges = req.body.personal && typeof req.body.personal === "object" && !Array.isArray(req.body.personal)
+    ? Object.fromEntries(["phone", "city", "country", "timezone", "address", "bio", "preferredLanguage"]
+      .filter((key) => req.body.personal[key] !== undefined)
+      .map((key) => [key, req.body.personal[key]]))
+    : {};
+  if (!normalizePersonalProfile({ ...personalChanges, dateOfBirth: profile.dateOfBirth, gender: profile.gender || "" })) {
+    return res.status(400).json({ error: "Check the phone number, language and the length of each detail." });
+  }
+  // The parent manages the learner's sign-in email; no code is sent to the child.
+  const newEmail = req.body.email === undefined ? null : String(req.body.email).trim().toLowerCase();
+  if (newEmail !== null) {
+    if (!emailPattern.test(newEmail) || newEmail.length > 254) {
+      return res.status(400).json({ error: "Enter a valid sign-in email for the learner." });
+    }
+    const taken = await pool.query("SELECT 1 FROM users WHERE lower(email)=$1 AND id<>$2", [newEmail, learnerId]);
+    if (taken.rowCount) return res.status(409).json({ error: "Another account already uses that email address." });
+  }
+  let emailChanged = false;
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -13112,6 +13448,16 @@ app.patch("/api/family/learners/:learnerId", authenticate, requireRole("parent")
         : {}),
     };
     await client.query("UPDATE users SET name=$1 WHERE id=$2 AND tenant_id=$3", [name, learnerId, req.user.tenant_id]);
+    const previousEmail = await client.query("SELECT email FROM users WHERE id=$1", [learnerId]);
+    if (newEmail !== null && newEmail !== String(previousEmail.rows[0].email).toLowerCase()) {
+      await client.query("UPDATE users SET email=$1 WHERE id=$2 AND tenant_id=$3", [newEmail, learnerId, req.user.tenant_id]);
+      await client.query("DELETE FROM email_change_requests WHERE user_id=$1", [learnerId]);
+      await client.query(
+        "INSERT INTO notifications(user_id,title,body) VALUES ($1,'Sign-in email changed',$2)",
+        [learnerId, `Your parent or guardian changed your sign-in email to ${newEmail}. Use it the next time you sign in.`],
+      );
+      emailChanged = true;
+    }
     await client.query(
       "UPDATE family_links SET relationship=$1 WHERE tenant_id=$2 AND guardian_id=$3 AND learner_id=$4 AND revoked_at IS NULL",
       [relationship, req.user.tenant_id, req.user.id, learnerId],
@@ -13120,6 +13466,11 @@ app.patch("/api/family/learners/:learnerId", authenticate, requireRole("parent")
       "UPDATE family_account_applications SET relationship=$1,profile=$2::jsonb,updated_at=NOW() WHERE id=$3",
       [relationship, JSON.stringify(updatedProfile), found.rows[0].application_id],
     );
+    await saveLearnerPersonalProfile(client, learnerId, req.user.tenant_id, {
+      ...personalChanges,
+      dateOfBirth: profile.dateOfBirth,
+      gender: profile.gender || "",
+    });
     if (leaderboardChange && profile.leaderboardOptIn) {
       await client.query(
         `INSERT INTO student_reward_accounts(user_id,tenant_id,leaderboard_opt_in,leaderboard_photo_opt_in,leaderboard_display_name,leaderboard_consent_at)
@@ -13137,11 +13488,12 @@ app.patch("/api/family/learners/:learnerId", authenticate, requireRole("parent")
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
+    if (error.code === "23505") return res.status(409).json({ error: "Another account already uses that email address." });
     throw error;
   } finally {
     client.release();
   }
-  await audit(req, "family.learner.update", "user", String(learnerId), { relationship });
+  await audit(req, "family.learner.update", "user", String(learnerId), { relationship, emailChanged });
   broadcast({ type: "family-link-updated", userId: req.user.id });
   broadcast({ type: "family-link-updated", userId: learnerId });
   res.json({ updated: true });
@@ -13309,6 +13661,10 @@ async function updateStudentAcademicProfile(req, res, studentId, tenantId) {
     ],
   );
   if (!updated.rowCount) return res.status(404).json({ error: "Student profile not found." });
+  await saveLearnerPersonalProfile(pool, studentId, tenantId, {
+    dateOfBirth: profile.dateOfBirth || "",
+    gender: profile.gender || "",
+  });
   await audit(req, "student.profile.update", "user", String(studentId));
   res.json({
     profile: updated.rows[0].profile,
@@ -13320,6 +13676,25 @@ async function updateStudentAcademicProfile(req, res, studentId, tenantId) {
 
 app.put("/api/student/profile", authenticate, requireRole("student"), async (req, res) => {
   await updateStudentAcademicProfile(req, res, req.user.id, req.user.tenant_id);
+});
+
+app.delete("/api/family/learners/:learnerId/personal-details", authenticate, requireRole("parent"), async (req, res) => {
+  const learnerId = Number(req.params.learnerId);
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1) {
+    return res.status(400).json({ error: "A valid learner account is required." });
+  }
+  const linked = await pool.query(
+    "SELECT 1 FROM family_links WHERE tenant_id=$1 AND guardian_id=$2 AND learner_id=$3 AND revoked_at IS NULL",
+    [req.user.tenant_id, req.user.id, learnerId],
+  );
+  if (!linked.rowCount) return res.status(404).json({ error: "Actively linked learner not found." });
+  const cleared = Object.fromEntries(["phone", "city", "country", "timezone", "address", "bio", "preferredLanguage"].map((key) => [key, ""]));
+  const personal = await saveLearnerPersonalProfile(pool, learnerId, req.user.tenant_id, cleared);
+  if (!personal) return res.status(404).json({ error: "Learner profile not found." });
+  await audit(req, "family.learner.personal_details.clear", "user", String(learnerId));
+  broadcast({ type: "family-link-updated", userId: req.user.id });
+  broadcast({ type: "family-link-updated", userId: learnerId });
+  res.json({ personal, message: "Optional details cleared. Name, date of birth, gender and school details are kept." });
 });
 
 app.put("/api/family/learners/:learnerId/profile", authenticate, requireRole("parent"), async (req, res) => {
@@ -14877,7 +15252,10 @@ app.get("/api/analytics/summary", authenticate, async (req, res) => {
     ),
     pool.query(
       `SELECT COUNT(*)::int attempts,
-              COUNT(*) FILTER (WHERE a.status='teacher_reviewed')::int reviewed
+              COUNT(*) FILTER (WHERE a.status='teacher_reviewed')::int reviewed,
+              COUNT(*) FILTER (WHERE s.kind<>'diagnostic')::int graded,
+              COUNT(a.final_score) FILTER (WHERE s.kind<>'diagnostic' AND a.status='teacher_reviewed')::int scored,
+              COALESCE(SUM(a.final_score) FILTER (WHERE s.kind<>'diagnostic' AND a.status='teacher_reviewed'),0)::int score_total
        FROM learning_assessment_attempts a
        JOIN learning_assessments s ON s.id=a.assessment_id AND s.tenant_id=a.tenant_id
        JOIN learning_courses c ON c.id=s.course_id AND c.tenant_id=s.tenant_id
@@ -14899,13 +15277,17 @@ app.get("/api/analytics/summary", authenticate, async (req, res) => {
     ),
   ]);
   const avgScore = Number(evidence.rows[0].avg_score);
-  const examScore = Number(attempts.rows[0].avg_exam_score);
+  const timedExamCount = Number(attempts.rows[0].exam_count);
+  const courseTests = learningAttempts.rows[0];
+  const scoredCount = timedExamCount + courseTests.scored;
+  const scoreTotal = Number(attempts.rows[0].avg_exam_score) * timedExamCount + courseTests.score_total;
   res.json({
     scope: "account",
     evidenceCount: Number(evidence.rows[0].evidence_count),
-    examCount: Number(attempts.rows[0].exam_count),
+    examCount: timedExamCount + courseTests.graded,
+    examScoredCount: scoredCount,
     practiceAverage: Math.round(avgScore),
-    examAverage: Math.round(examScore),
+    examAverage: scoredCount ? Math.round(scoreTotal / scoredCount) : 0,
     practiceMinutes: Number(evidence.rows[0].total_minutes),
     enrolledLearningCourses: learning.rows[0].courses,
     completedCourseLessons: learning.rows[0].completed_lessons,
@@ -15086,8 +15468,9 @@ app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
   const status = Number(error.statusCode || error.status);
   const clientError = status >= 400 && status < 500;
-  res.status(clientError ? status : 500).json({
-    error: clientError ? error.message : "Internal server error.",
+  const exposed = error instanceof AIProviderError;
+  res.status(clientError || exposed ? status : 500).json({
+    error: clientError || exposed ? error.message : "Internal server error.",
   });
 });
 

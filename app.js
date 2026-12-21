@@ -1,6 +1,6 @@
 import { icon, escapeHtml } from "./client/utils.js";
 import {
-  epAvatar, epBadge, epMetaChips, epNotice, epEmptyState, epLoadingState, epPage, epRecord, epStat,
+  epAvatar, epBadge, epIconBadge, epMetaChips, epNotice, epEmptyState, epLoadingState, epPage, epRecord, epStat,
 } from "./client/components/ui-kit.js";
 import { publicPageLinks } from "./client/components/site-shell.js";
 import { renderPortalTopbar } from "./client/components/portal-header.js";
@@ -19,12 +19,13 @@ import {
 import {
   readLearningDemoState, writeLearningDemoState, awardDemoReward, getStudentChallenges,
   renderSignedInStudentLeaderboard, renderLearningExperienceService, saveLearningExperienceRecord,
-  offlinePackDocument, renderAssessmentIntelligenceService,
-  renderExperientialStudio, renderLearningSystemsHub,
+  renderAssessmentIntelligenceService,
+  renderLearningSystemsHub,
   renderLearningPage, learningServiceRoutes, renderLearningService, handleLearningServiceClick,
   handleLearningServiceForm, aiServiceRoutes, renderAIServicePage, handleAiServiceForm,
   renderPrivateStudentProfile, advancedRecommendationTypes, learningServiceError,
 } from "./client/pages/student.js";
+import { aiChatRoutes, renderAiChatPage, handleAiChatRealtime } from "./client/pages/ai-chat.js";
 import {
   readHomeschoolState, writeHomeschoolState, readHomeOperationsState, writeHomeOperationsState,
   homeOperationsId, homeOperationsProfile, homeOperationsAudit, homeOperationsFormValues,
@@ -279,6 +280,10 @@ function connectRealtime() {
       try {
         const message = JSON.parse(event.data);
         const learningRoute = window.location.hash.slice(1);
+        if (message.type === "ai-conversations-updated") {
+          void handleAiChatRealtime(message);
+          return;
+        }
         if (message.type === "connected") {
           if (realtimeSocket === socket) {
             realtimeSocketAuthenticated = true;
@@ -407,6 +412,9 @@ function connectRealtime() {
         if (message.type === "learning-tenant-attempt-updated"
             && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)) {
           if (learningRoute === "assessment-intelligence") void renderAssessmentIntelligenceService();
+          if (learningRoute === "exams-reports" && ["student", "parent"].includes(currentApiUser()?.role)) void renderSchoolworkPage(learningRoute);
+          if (learningRoute === "analytics-studio" && ["student", "parent"].includes(currentApiUser()?.role)) void renderOperationsAnalyticsPage(learningRoute);
+          if (learningRoute === "parent-report" && currentApiUser()?.role === "parent") void renderLearningService(learningRoute);
           if (learningRoute === "family-insights" && currentApiUser()?.role === "parent") void renderFamilyInsightsService();
           if (["parent-dashboard", "home-parent-dashboard"].includes(learningRoute)
               && currentApiUser()?.role === "parent") {
@@ -656,7 +664,7 @@ async function initializeApp() {
       return;
     }
     const app = document.querySelector("#app");
-    app.innerHTML = `<section class="panel"><h1>Workspace could not load</h1><p>${escapeHtml(error.message)}</p><button class="button button-primary" type="button" data-action="reload-workspace">Try again</button></section>`;
+    app.innerHTML = `<main class="ep-portal ep-fullpage-state"><section class="ep-card ep-gate">${epIconBadge("info", "orange")}<h1>Workspace could not load</h1><p role="alert">${escapeHtml(error.message)}</p><button class="ep-button ep-button-primary" type="button" data-action="reload-workspace">Try again</button></section></main>`;
   }
 }
 
@@ -713,6 +721,8 @@ window.addEventListener("storage", (event) => {
   }
 });
 
+const learnerGenderLabels = { female: "Female", male: "Male", other: "Other", prefer_not_to_say: "Prefer not to say" };
+
 const navigation = [
   { label: "Overview", icon: "grid", route: "dashboard" },
   { label: "Course catalog", icon: "book", route: "courses" },
@@ -743,7 +753,6 @@ const navigation = [
 const workspaceScreenAreas = {
   "Student learning": ["Student learning", "Assessment", "Live learning", "Shared communication", "Identity"],
   "Parent portal": ["Parent portal"],
-  "Home School learner": [],
   "Tutor portal": ["Tutor portal", "Live learning", "Shared communication", "Identity"],
   "Content operations": ["Content operations", "Shared communication", "Identity", "Academy operations"],
   "Academy operations": ["Academy operations"],
@@ -764,7 +773,6 @@ const workspaceExtraRoutes = {
 const workspaceHomeRoutes = {
   "Student learning": "dashboard",
   "Parent portal": "parent-dashboard",
-  "Home School learner": "home-today",
   "Tutor portal": "tutor-dashboard",
   "Content operations": "curriculum-catalog",
   "Academy operations": "academy-overview",
@@ -972,7 +980,7 @@ const academyWorkflowLinks = {
   "assessment-studio": ["question-bank", "assessment-blueprint", "educator-studio", "assessments", "audit-integrations"],
   "adaptive-profile": ["study-plan", "progress", "tutor", "parent-report"],
   "ai-assistant-lab": ["tutor", "source-viewer", "support", "ai-monitoring"],
-  "learning-experience-hub": ["lesson", "home-projects", "live-classes", "support"],
+  "learning-experience-hub": ["lesson", "experiential-studio", "live-classes", "support"],
   "family-planner": ["home-calendar", "home-ilp", "home-reports", "support"],
   "educator-studio": ["tutor-roster", "tutor-scheduling", "marking-queue", "assessment-studio"],
   "gamification-admin": ["challenges", "rewards", "leaderboard", "parent-report"],
@@ -2181,7 +2189,7 @@ async function renderOperationsAnalyticsPage(route = "analytics-overview") {
         [data.evidenceCount ? `${data.practiceAverage}%` : "–", "Average reviewed practice score"],
         [data.practiceMinutes, "Recorded practice minutes"],
         [data.examCount, "Assessment attempts"],
-        [data.examCount ? `${data.examAverage}%` : "–", "Average attempt score"],
+        [data.examScoredCount ? `${data.examAverage}%` : "–", "Average attempt score"],
         [data.enrolledLearningCourses, "Enrolled learning courses"],
         [data.completedCourseLessons, "Completed course lessons"],
         [data.courseAssessmentAttempts, "Course assessment attempts"],
@@ -2610,11 +2618,8 @@ function renderShell(content, title, subtitle = "Your learning space") {
   const activeScreen = specScreenByRoute[activeRoute];
   const workspaceAreas = Object.keys(workspaceScreenAreas);
   const roleWorkspace = account ? workspaceForRole(role) : null;
-  const homeSchoolArea = activeRoute.startsWith("home-")
-    ? activeRoute.startsWith("home-parent") || ["home-onboarding", "home-consents", "home-baseline", "home-ilp", "home-calendar", "home-portfolio", "home-reports", "home-mentor", "home-exams"].includes(activeRoute)
-      ? "Parent portal"
-      : "Home School learner"
-    : null;
+  // Home School screens are parent screens; the child-facing ones were removed.
+  const homeSchoolArea = activeRoute.startsWith("home-") ? "Parent portal" : null;
   if (!roleWorkspace && activeScreen?.area && workspaceAreas.includes(activeScreen.area)) {
     lastWorkspaceArea = activeScreen.area;
     sessionStorage.setItem("edupilotWorkspace", lastWorkspaceArea);
@@ -2628,7 +2633,6 @@ function renderShell(content, title, subtitle = "Your learning space") {
   if (activeRoute === "family-setup" && !roleWorkspace) navArea = "Parent portal";
   if (activeRoute === "homeschool-admin" && account?.role === "system") navArea = "System operations";
   const workspace = navArea.startsWith("Parent") ? "Parent & family workspace"
-    : navArea === "Home School learner" ? "Home School · Learner"
     : navArea.startsWith("Tutor") ? `${isTeacher ? "Teacher" : "Tutor"} workspace`
       : navArea.startsWith("Content") ? "Content review"
         : navArea.startsWith("Finance") ? "Finance operations"
@@ -2658,11 +2662,6 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Rewards", "sparkles", "rewards"], ["Leaderboard", "chart", "leaderboard"],
       ["My profile", "user-round", "my-profile"], ["Support", "help", "support"],
     ],
-    "Home School learner": [
-      ["My day", "grid", "home-today"], ["Today's lesson", "book", "home-lesson"],
-      ["Projects & activities", "sparkles", "home-projects"], ["My portfolio", "file", "home-child-portfolio"],
-      ["Ask for help", "help", "home-child-help"], ["My profile", "user-round", "my-profile"],
-    ],
     "Parent portal": [
       ["Parent & family overview", "grid", "parent-dashboard"], ["Child report", "chart", "parent-report"],
       ["Live classes", "video", "live-classes"],
@@ -2673,7 +2672,8 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Home learning plan", "calendar", "home-ilp"], ["Home weekly calendar", "calendar", "home-calendar"],
       ["Home portfolio", "file", "home-portfolio"], ["Home family reports", "chart", "home-reports"],
       ["Home mentor support", "help", "home-mentor"], ["Exam pathways", "book", "home-exams"],
-      ["Family planning", "calendar", "family-planner"], ["My profile", "user-round", "my-profile"],
+      ["Family planning", "calendar", "family-planner"], ["AI parent assistant", "sparkles", "tutor-agent-hub"],
+      ["My profile", "user-round", "my-profile"],
     ],
     "Tutor portal": [
       [`${isTeacher ? "Teacher" : "Tutor"} dashboard`, "grid", "tutor-dashboard"], ["My learners", "users", "tutor-roster"],
@@ -2810,7 +2810,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
     "development-roadmap", "homeschool-admin", "screen-index", "my-profile",
   ];
   return `
-    <div class="app-shell ${cosmeticClass} ${["family-setup", "account-profile", "family-onboarding", "educator-profile", "educator-pending", "admin-applications"].includes(activeRoute) ? "identity-design-shell" : ""} ${studentDesignRoutes.includes(activeRoute) ? "student-design-shell" : ""} ${portalDesignRoutes.includes(activeRoute) || activeRoute.startsWith("home-") ? "portal-design-shell" : ""}">
+    <div class="app-shell ${cosmeticClass} ${["Student learning", "Parent portal"].includes(navArea) ? "ep-soft-portal" : ""} ${["family-setup", "account-profile", "family-onboarding", "educator-profile", "educator-pending", "admin-applications"].includes(activeRoute) ? "identity-design-shell" : ""} ${studentDesignRoutes.includes(activeRoute) ? "student-design-shell" : ""} ${portalDesignRoutes.includes(activeRoute) || activeRoute.startsWith("home-") ? "portal-design-shell" : ""}">
       <div class="sidebar-backdrop" data-action="close-menu"></div>
       <aside class="sidebar" id="sidebar" aria-label="Main navigation">
         <a class="brand" href="#dashboard" aria-label="EduPilot Academy home">
@@ -3348,7 +3348,7 @@ const specPageData = {
     fields: [["Preferred interface language", "select", "English|Urdu|Arabic|Other"], ["Learning mode", "select", "Online|Download for offline · preview|Text-first|Project-based"], ["Save this preference", "checkbox", "Remember this choice in the demo session"]],
     items: [["Digital library", "Browse sample lesson notes, worksheets, and source references.", "Preview", "source-viewer"], ["Class discussion", "Save a local demo post and flag it for moderator review.", "Interactive demo", "support"], ["Offline learning pack", "Prepare and download text-only sample activities; no licensed curriculum is included.", "Downloadable demo"], ["Project-based learning", "Plan an offline activity and add reflections to the family portfolio.", "Preview", "home-projects"], ["Virtual lab", "Run a simulated science activity with safety notes and a reflection step.", "Simulated", "home-projects"], ["Live learning", "See the sample timetable; there is no video provider connected.", "Preview", "live-classes"]],
     action: "Save experience preferences",
-    links: [["Open Home School projects", "home-projects"], ["View live classes", "live-classes"], ["Read source details", "source-viewer"]],
+    links: [["Open Project studio", "experiential-studio"], ["View live classes", "live-classes"], ["Read source details", "source-viewer"]],
   },
   "family-planner": {
     description: "Plan family routines, goals, activities and expenses for your linked learners. Entries are saved to your family account.",
@@ -3942,6 +3942,9 @@ async function renderAccountServicePage(route) {
           ? academicProfile.subjects.join(", ")
           : String(academicProfile?.subjects || "Not provided");
         const certificates = Array.isArray(learner.certificates) ? learner.certificates : [];
+        // The same details the learner sees and edits in My profile.
+        const personal = learner.personal || {};
+        const shown = (value) => escapeHtml(value || "Not provided");
         const selectedCurriculum = learner.selected_curriculum;
         const selectedCurriculumSubjects = Array.isArray(selectedCurriculum?.subjects)
           ? selectedCurriculum.subjects
@@ -4002,12 +4005,20 @@ async function renderAccountServicePage(route) {
               <div class="learner-private-profile">
                 ${learner.has_profile_photo ? `<img src="/api/family/learners/${encodeURIComponent(learner.learner_id)}/profile-photo" alt="${escapeHtml(learner.learner_name)} profile photo">` : ""}
                 <dl class="ep-detail-grid">
-                  <div><dt>Date of birth</dt><dd>${escapeHtml(studentProfile?.dateOfBirth || "Not provided")}</dd></div>
+                  <div class="ep-detail-wide"><dt>Email</dt><dd>${shown(learner.learner_email)}</dd></div>
+                  <div><dt>Date of birth</dt><dd>${shown(personal.dateOfBirth)}</dd></div>
                   <div><dt>Age</dt><dd>${studentProfile?.age == null ? "Not provided" : escapeHtml(String(studentProfile.age))}</dd></div>
-                  <div><dt>Gender</dt><dd>${escapeHtml(studentProfile?.gender ? studentProfile.gender[0].toUpperCase() + studentProfile.gender.slice(1) : "Not provided")}</dd></div>
-                  <div><dt>Board and class</dt><dd>${academicProfile ? `${escapeHtml(academicProfile.board)} · ${escapeHtml(academicProfile.curriculum)} · ${escapeHtml(classLabel(academicProfile.grade))}` : "Not provided"}</dd></div>
-                  <div><dt>Subjects</dt><dd>${escapeHtml(academicProfile ? academicSubjects : "Not provided")}</dd></div>
-                  <div><dt>Certificate files</dt><dd>${certificates.map((certificate) => `<a href="${escapeHtml(certificate.downloadUrl)}">${escapeHtml(certificate.title)}</a> · ${escapeHtml(certificate.issuingOrganization || "Issuer not listed")} · ${escapeHtml(certificate.issueDate || "Issue date not listed")}`).join("<br>") || "None"}</dd></div>
+                  <div><dt>Gender</dt><dd>${shown(learnerGenderLabels[personal.gender])}</dd></div>
+                  <div><dt>Phone</dt><dd>${shown(personal.phone)}</dd></div>
+                  <div><dt>City</dt><dd>${shown(personal.city)}</dd></div>
+                  <div><dt>Country</dt><dd>${shown(personal.country)}</dd></div>
+                  <div><dt>Timezone</dt><dd>${shown(personal.timezone)}</dd></div>
+                  <div><dt>Preferred language</dt><dd>${shown(personal.preferredLanguage)}</dd></div>
+                  <div class="ep-detail-wide"><dt>Address</dt><dd>${shown(personal.address)}</dd></div>
+                  <div class="ep-detail-wide"><dt>About</dt><dd>${shown(personal.bio)}</dd></div>
+                  <div class="ep-detail-wide"><dt>Board and class</dt><dd>${academicProfile ? `${escapeHtml(academicProfile.board)} · ${escapeHtml(academicProfile.curriculum)} · ${escapeHtml(classLabel(academicProfile.grade))}` : "Not provided"}</dd></div>
+                  <div class="ep-detail-wide"><dt>Subjects</dt><dd>${escapeHtml(academicProfile ? academicSubjects : "Not provided")}</dd></div>
+                  <div class="ep-detail-wide"><dt>Certificate files</dt><dd>${certificates.map((certificate) => `<a href="${escapeHtml(certificate.downloadUrl)}">${escapeHtml(certificate.title)}</a> · ${escapeHtml(certificate.issuingOrganization || "Issuer not listed")} · ${escapeHtml(certificate.issueDate || "Issue date not listed")}`).join("<br>") || "None"}</dd></div>
                 </dl>
               </div>
             </section>
@@ -4020,16 +4031,25 @@ async function renderAccountServicePage(route) {
             ${selectedCurriculum ? '<p class="ep-caption">Board, curriculum, grade, and subjects are governed by the selected syllabus above. Update those in the curriculum section.</p>' : ""}
             <div class="ep-fields">
               <label class="ep-field"><span>Learner name</span><input name="name" maxlength="100" value="${escapeHtml(learner.learner_name)}" required></label>
+              <label class="ep-field"><span>Sign-in email</span><input name="email" type="email" maxlength="254" autocomplete="off" value="${escapeHtml(learner.learner_email || "")}" required><small>Changes straight away. No code is sent to your child.</small></label>
               <label class="ep-field"><span>Your relationship</span><select name="relationship" required>${["Parent", "Legal guardian", "Caregiver"].map((item) => `<option ${learner.relationship === item ? "selected" : ""}>${item}</option>`).join("")}</select></label>
-              <label class="ep-field"><span>Date of birth</span><input name="dateOfBirth" type="date" max="${new Date().toISOString().slice(0, 10)}" value="${escapeHtml(studentProfile?.dateOfBirth || "")}" required></label>
-              <label class="ep-field"><span>Gender</span><select name="gender"><option value="">Not provided</option><option value="female" ${studentProfile?.gender === "female" ? "selected" : ""}>Female</option><option value="male" ${studentProfile?.gender === "male" ? "selected" : ""}>Male</option></select></label>
+              <label class="ep-field"><span>Date of birth</span><input name="dateOfBirth" type="date" max="${new Date().toISOString().slice(0, 10)}" value="${escapeHtml(personal.dateOfBirth || "")}" required></label>
+              <label class="ep-field"><span>Gender</span><select name="gender"><option value="">Not provided</option>${Object.entries(learnerGenderLabels).map(([value, label]) => `<option value="${value}" ${personal.gender === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+              <label class="ep-field"><span>Phone (optional)</span><input name="phone" type="tel" maxlength="30" value="${escapeHtml(personal.phone || "")}"></label>
+              <label class="ep-field"><span>City (optional)</span><input name="city" maxlength="120" value="${escapeHtml(personal.city || "")}"></label>
+              <label class="ep-field"><span>Country (optional)</span><input name="country" maxlength="80" value="${escapeHtml(personal.country || "")}"></label>
+              <label class="ep-field"><span>Timezone (optional)</span><input name="timezone" maxlength="80" value="${escapeHtml(personal.timezone || "")}"></label>
+              <label class="ep-field"><span>Preferred language (optional)</span><select name="preferredLanguage"><option value="">Not provided</option>${["English", "Urdu"].map((language) => `<option ${personal.preferredLanguage === language ? "selected" : ""}>${language}</option>`).join("")}</select></label>
+              <label class="ep-field"><span>Address (optional)</span><input name="address" maxlength="240" value="${escapeHtml(personal.address || "")}"></label>
+              <label class="ep-field"><span>About (optional)</span><textarea name="bio" maxlength="1500" rows="2">${escapeHtml(personal.bio || "")}</textarea></label>
               <label class="ep-field"><span>Board / pathway</span><input name="board" maxlength="120" value="${escapeHtml(academicProfile?.board || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
               <label class="ep-field"><span>Curriculum / stream</span><input name="curriculum" maxlength="120" value="${escapeHtml(academicProfile?.curriculum || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
               <label class="ep-field"><span>Grade / class</span><input name="grade" maxlength="40" value="${escapeHtml(academicProfile?.grade || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
               <label class="ep-field"><span>Academic year (optional)</span><input name="academicYear" maxlength="20" value="${escapeHtml(academicProfile?.academicYear || "")}" ${selectedCurriculum ? "readonly" : ""}></label>
               <label class="ep-field"><span>Subjects (comma-separated)</span><textarea name="subjects" maxlength="1600" rows="3" ${selectedCurriculum ? "readonly" : ""} required>${escapeHtml(academicSubjects === "Not provided" ? "" : academicSubjects)}</textarea></label>
             </div>
-            <div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-secondary" type="submit">Save learner details</button></div>
+            <p class="ep-caption">Your child sees and can edit these same details in their My profile.</p>
+            <div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-ghost" type="button" data-action="clear-family-learner-details" data-learner-id="${escapeHtml(learner.learner_id)}">Clear optional details</button><button class="ep-button ep-button-secondary" type="submit">Save learner details</button></div>
           </form>
           <form class="ep-form" data-form="family-learner-password" data-learner-id="${escapeHtml(learner.learner_id)}">
             <div class="ep-fields">
@@ -4038,17 +4058,6 @@ async function renderAccountServicePage(route) {
             </div>
             <div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-secondary" type="submit">Reset learner password</button></div>
           </form>
-          <details class="ep-disclosure"><summary>Edit learner academic profile</summary>
-            <form class="ep-form" data-form="student-academic-profile" data-learner-id="${escapeHtml(learner.learner_id)}">${selectedCurriculum ? '<p class="ep-caption">The selected syllabus is authoritative for board, curriculum, grade, and subjects. Use the curriculum section above to change them.</p>' : ""}<div class="ep-fields">
-              <label class="ep-field"><span>Date of birth</span><input name="dateOfBirth" type="date" max="${new Date().toISOString().slice(0, 10)}" value="${escapeHtml(studentProfile?.dateOfBirth || "")}" required></label>
-              <label class="ep-field"><span>Gender (optional)</span><select name="gender"><option value="">Not provided</option><option value="female" ${studentProfile?.gender === "female" ? "selected" : ""}>Female</option><option value="male" ${studentProfile?.gender === "male" ? "selected" : ""}>Male</option></select></label>
-              <label class="ep-field"><span>Board / pathway</span><input name="board" maxlength="120" value="${escapeHtml(academicProfile?.board || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
-              <label class="ep-field"><span>Curriculum / stream</span><input name="curriculum" maxlength="120" value="${escapeHtml(academicProfile?.curriculum || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
-              <label class="ep-field"><span>Grade / class</span><input name="grade" maxlength="40" value="${escapeHtml(academicProfile?.grade || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
-              <label class="ep-field"><span>Academic year</span><input name="academicYear" maxlength="20" value="${escapeHtml(academicProfile?.academicYear || "")}" ${selectedCurriculum ? "readonly" : ""}></label>
-              <label class="ep-field"><span>Subjects (comma-separated)</span><textarea name="subjects" maxlength="1600" rows="2" ${selectedCurriculum ? "readonly" : ""} required>${escapeHtml(academicSubjects === "Not provided" ? "" : academicSubjects)}</textarea></label>
-            </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-secondary" type="submit">Save learner profile</button></div></form>
-          </details>
                 </div>
               </details>
             </div>
@@ -4067,7 +4076,7 @@ async function renderAccountServicePage(route) {
           <label class="ep-field"><span>Learner email / sign-in</span><input name="email" type="email" maxlength="254" autocomplete="email" required></label>
           <label class="ep-field"><span>Initial password</span><span class="password-input-wrap"><input name="password" type="password" data-password-input minlength="8" autocomplete="new-password" required><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label>
           <label class="ep-field"><span>Your relationship</span><select name="relationship" required><option value="">Choose relationship</option><option>Parent</option><option>Legal guardian</option><option>Caregiver</option></select></label>
-          <label class="ep-field"><span>Gender</span><select name="gender" required><option value="">Choose</option><option value="female">Female</option><option value="male">Male</option></select></label>
+          <label class="ep-field"><span>Gender</span><select name="gender" required><option value="">Choose</option>${Object.entries(learnerGenderLabels).map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}</select></label>
           <label class="ep-field"><span>Date of birth</span><input name="dateOfBirth" type="date" max="${new Date().toISOString().slice(0, 10)}" required><small>Age is calculated automatically and is never manually entered.</small></label>
           </div></section>
           <section class="family-link-section"><h3>Learning pathway</h3><div class="ep-fields">${academicSetupFields}</div></section>
@@ -4322,6 +4331,7 @@ async function handleAccountServiceForm(form) {
         method: "PATCH",
         body: JSON.stringify({
           name: String(values.get("name") || "").trim(),
+          email: String(values.get("email") || "").trim(),
           relationship: String(values.get("relationship") || ""),
           dateOfBirth: String(values.get("dateOfBirth") || ""),
           gender: String(values.get("gender") || ""),
@@ -4330,6 +4340,8 @@ async function handleAccountServiceForm(form) {
           grade: String(values.get("grade") || "").trim(),
           academicYear: String(values.get("academicYear") || "").trim(),
           subjects: String(values.get("subjects") || "").trim(),
+          personal: Object.fromEntries(["phone", "city", "country", "timezone", "address", "bio", "preferredLanguage"]
+            .map((key) => [key, String(values.get(key) || "").trim()])),
         }),
       });
       if (feedback) feedback.textContent = "Learner details updated.";
@@ -5386,14 +5398,9 @@ function render() {
     "home-baseline": "Baseline learning check",
     "home-ilp": "Individual Learning Plan",
     "home-calendar": "Family learning calendar",
-    "home-today": "My learning day",
-    "home-lesson": "Guided home lesson",
-    "home-projects": "Offline projects and activities",
     "home-portfolio": "Family learning portfolio",
-    "home-child-portfolio": "My learning portfolio",
     "home-reports": "Weekly family report",
     "home-mentor": "Request mentor support",
-    "home-child-help": "Ask for help",
     "home-exams": "External exam pathways",
     "family-records": "Family and learner records",
     "academic-year": "Curriculum and academic year",
@@ -5420,6 +5427,10 @@ function render() {
     "analytics-studio": "Advanced learning analytics",
     "learning-systems": "Digital twin and learning passport",
   };
+  if (aiChatRoutes.has(route)) {
+    void renderAiChatPage(route);
+    return;
+  }
   if (aiServiceRoutes.has(route)) {
     void renderAIServicePage(route);
     return;
@@ -5444,7 +5455,7 @@ function render() {
     if (account?.role !== "parent") {
       const title = route === "home-calendar" ? "Home learning calendar" : "Family planner";
       app.innerHTML = renderShell(
-        `<section class="panel home-gate">${icon("lock")}<h2>Parent account required</h2><p>Sign in with an approved parent account to manage family planner records.</p><a class="button button-primary" href="#parent-login">Parent sign in ${icon("arrow")}</a></section>`,
+        epPage(`<section class="ep-card ep-gate">${epIconBadge("lock")}<h2>Parent account required</h2><p>Sign in with an approved parent account to manage family planner records.</p><a class="ep-button ep-button-primary" href="#parent-login">Parent sign in ${icon("arrow")}</a></section>`),
         title,
         "PARENT-MANAGED FAMILY RECORDS",
       );
@@ -5509,7 +5520,6 @@ function render() {
     return;
   }
   const advancedPages = {
-    "experiential-studio": renderExperientialStudio,
     "learning-systems": renderLearningSystemsHub,
   };
   if (advancedPages[route]) {
@@ -5528,7 +5538,7 @@ function render() {
   const page = renderParentPortalPage(route) ?? renderLiveLearningPage(route) ?? renderLearningPage(route);
   const specPage = page ? null : renderSpecPage(route);
   app.innerHTML = renderShell(
-    page?.content ?? specPage ?? `<section class="placeholder-card"><div class="placeholder-icon">${icon("grid")}</div><h2>Screen not found</h2><p>Use the screen index to open a documented Academy view.</p><a class="button button-primary" href="#screen-index">Open screen index ${icon("arrow")}</a></section>`,
+    page?.content ?? specPage ?? epPage(`<section class="ep-card ep-gate">${epIconBadge("grid")}<h2>Screen not found</h2><p>Use the screen index to open a documented Academy view.</p><a class="ep-button ep-button-primary" href="#screen-index">Open screen index ${icon("arrow")}</a></section>`),
     pageTitles[route] ?? specScreenByRoute[route]?.title ?? "Overview",
     page?.subtitle,
   );
@@ -5966,16 +5976,6 @@ document.addEventListener("click", async (event) => {
     }
     return;
   }
-  if (action === "download-offline-pack") {
-    const title = actionButton.dataset.packTitle || "";
-    if (!["Mathematics · linear equations", "Reading · short stories", "Science · observation journal"].includes(title)) {
-      showDemoToast("That sample pack is no longer available.");
-      return;
-    }
-    downloadDemoJson("edupilot-offline-demo-pack.json", offlinePackDocument(title));
-    showDemoToast("Original text-only sample pack downloaded to this device.");
-    return;
-  }
   if (action === "schedule-retention-review") {
     const topic = String(actionButton.dataset.topic ?? "").trim();
     if (!topic) return;
@@ -6177,19 +6177,6 @@ document.addEventListener("click", async (event) => {
       screens: screenCatalog.map(([id, area, title, route, audience]) => ({ id, area, title, route, audience })),
     });
     showDemoToast("Screen directory downloaded.");
-    return;
-  }
-  if (action === "export-learning-passport") {
-    const learning = readLearningDemoState();
-    const advanced = readAdvancedFeatureState();
-    downloadDemoJson("edupilot-sample-learning-passport.json", {
-      generatedAt: new Date().toISOString(),
-      notice: "Fictional account-saved demo data; no skills or awards are verified.",
-      evidence: learning.learningEvidence,
-      projects: advanced.projects,
-      certificates: learning.rewards.certificates,
-    });
-    showDemoToast("Sample learning passport downloaded; it contains no verified credentials.");
     return;
   }
   if (homeOpsAction) {
@@ -6618,6 +6605,18 @@ document.addEventListener("click", async (event) => {
       showDemoToast("Pending learner account cancelled.");
     } catch (error) {
       showDemoToast(error.message);
+    }
+    return;
+  }
+  if (action === "clear-family-learner-details") {
+    const learnerId = String(actionButton.dataset.learnerId || "");
+    if (!learnerId || !window.confirm("Clear your child's phone, city, country, timezone, language, address and about? Name, date of birth, gender and school details are kept.")) return;
+    try {
+      const { message } = await edupilotApi.request(`/api/family/learners/${encodeURIComponent(learnerId)}/personal-details`, { method: "DELETE" });
+      showDemoToast(message);
+      render();
+    } catch (error) {
+      showDemoToast(`Details could not be cleared: ${error.message}`);
     }
     return;
   }
@@ -8768,8 +8767,8 @@ document.addEventListener("submit", async (event) => {
     const learningMode = String(values.get("learningMode") ?? "");
     const feedback = form.querySelector(".mock-feedback");
     if (!["English", "Urdu", "Arabic", "Other"].includes(language)
-      || !["Online", "Download for offline · preview", "Text-first", "Project-based"].includes(learningMode)) {
-      if (feedback) feedback.textContent = "Choose one of the sample language and learning mode options.";
+      || !["Online", "Text-first", "Project-based"].includes(learningMode)) {
+      if (feedback) feedback.textContent = "Choose one of the listed language and learning mode options.";
       return;
     }
     try {
@@ -8780,23 +8779,6 @@ document.addEventListener("submit", async (event) => {
         form.dataset.recordId,
       );
       showDemoToast("Preferences saved to your account. Lesson text is unchanged.");
-    } catch (error) {
-      if (feedback) feedback.textContent = error.message;
-    }
-    return;
-  }
-  if (form.dataset.form === "offline-pack") {
-    const pack = String(new FormData(form).get("pack") ?? "");
-    const allowed = ["Mathematics · linear equations", "Reading · short stories", "Science · observation journal"];
-    if (!allowed.includes(pack)) return;
-    const feedback = form.querySelector(".mock-feedback");
-    try {
-      await saveLearningExperienceRecord("offline-pack", "Text-only sample learning pack prepared", {
-        title: pack,
-        size: pack.startsWith("Mathematics") ? 4 : 3,
-        status: "Ready · download available",
-      });
-      showDemoToast("Sample pack record saved. Download the text-only activity file from the list.");
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
     }
@@ -8839,28 +8821,6 @@ document.addEventListener("submit", async (event) => {
     }
     return;
   }
-  if (form.dataset.form === "virtual-lab") {
-    const values = new FormData(form);
-    const trialA = Number(values.get("trialA"));
-    const trialB = Number(values.get("trialB"));
-    const observation = String(values.get("observation") ?? "").trim().slice(0, 150);
-    const feedback = form.querySelector(".mock-feedback");
-    if (!Number.isInteger(trialA) || trialA < 0 || trialA > 10000
-      || !Number.isInteger(trialB) || trialB < 0 || trialB > 10000) {
-      if (feedback) feedback.textContent = "Enter whole-number distances between 0 and 10,000 cm.";
-      return;
-    }
-    const summary = `Mean distance ${((trialA + trialB) / 2).toFixed(1)} cm; difference ${Math.abs(trialA - trialB)} cm${observation ? `; note: ${observation}` : ""}`;
-    try {
-      await saveLearningExperienceRecord("virtual-lab", "Paper-airplane distance comparison", {
-        title: "Paper-airplane distance comparison", summary, trialA, trialB, observation,
-      });
-      showDemoToast("Arithmetic comparison saved to your account. It is not a scientific measurement.");
-    } catch (error) {
-      if (feedback) feedback.textContent = error.message;
-    }
-    return;
-  }
   if (form.dataset.form === "learning-experience-update") {
     const values = new FormData(form);
     const kind = form.dataset.kind;
@@ -8872,22 +8832,12 @@ document.addEventListener("submit", async (event) => {
     if (kind === "preferences") {
       data = { language: String(values.get("language") || ""), learningMode: String(values.get("learningMode") || "") };
       summary = "Learning experience preferences updated";
-    } else if (kind === "offline-pack") {
-      data = { title: String(values.get("title") || ""), size: 3, status: "Ready · download available" };
-      summary = "Text-only sample learning pack prepared";
     } else if (kind === "flashcard") {
       data = { front: String(values.get("front") || "").trim(), back: String(values.get("back") || "").trim() };
       summary = "Flashcard updated in your account deck";
     } else if (kind === "discussion-post") {
       data = { topic: String(values.get("topic") || ""), message: String(values.get("message") || "").trim() };
       summary = "Tenant discussion post updated";
-    } else if (kind === "virtual-lab") {
-      data = {
-        trialA: Number(values.get("trialA")),
-        trialB: Number(values.get("trialB")),
-        observation: String(values.get("observation") || "").trim(),
-      };
-      summary = "Paper-airplane distance comparison";
     } else {
       if (feedback) feedback.textContent = "This learning-experience record type cannot be edited.";
       return;
@@ -9450,7 +9400,7 @@ document.addEventListener("submit", async (event) => {
         createdAt: new Date().toLocaleDateString(),
         status: "Awaiting parent review",
       });
-      if (feedback) feedback.textContent = "Activity added to the account-saved demo portfolio.";
+      if (feedback) feedback.textContent = "Activity added to the portfolio. Verify it once you have reviewed it together.";
     } else if (form.dataset.homeFlow === "mentor") {
       state.mentorRequests.push({
         topic: String(formData.get("topic") ?? "Check-in"),

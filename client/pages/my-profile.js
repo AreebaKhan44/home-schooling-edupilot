@@ -130,6 +130,11 @@ function renderPersonalForm(data) {
 
 function renderEmailPanel(data) {
   const { user, pendingEmailChange } = data;
+  // A learner linked to a parent is verified through that parent: no badge, no codes.
+  if (user.primaryRole === "student" && data.guardians?.length) {
+    return panel("Email Address", "mail", `<div class="ep-profile-email-current">${icon("mail")}<div><strong>${escapeHtml(user.email)}</strong><small>Used to sign in</small></div>${epBadge("Managed by your parent", "blue", "users")}</div>
+      <p class="ep-caption">Your parent or guardian set up this account and manages your sign-in email. Ask them to change it in Child access.</p>`);
+  }
   const current = `<div class="ep-profile-email-current">${icon("mail")}<div><strong>${escapeHtml(user.email)}</strong><small>Used to sign in and to receive codes</small></div>${user.emailVerifiedAt ? epBadge("Verified", "green", "circle-check") : epBadge("Not verified", "orange")}</div>`;
   const body = pendingEmailChange
     ? `${current}<form class="ep-form" data-form="my-profile-email-verify">
@@ -327,7 +332,7 @@ async function handleProfileForm(form) {
         method: "PUT",
         body: JSON.stringify({
           dateOfBirth: personal.dateOfBirth || "",
-          gender: ["female", "male"].includes(personal.gender) ? personal.gender : "",
+          gender: personal.gender || "",
           board: text(values, "board"),
           curriculum: text(values, "curriculum"),
           grade: text(values, "grade"),

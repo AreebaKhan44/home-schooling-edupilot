@@ -327,19 +327,13 @@ export function renderLearningExperienceEditForm(item) {
   let fields = "";
   if (item.kind === "preferences") {
     fields = field("Preferred interface language", "language", item.language, { choices: ["English", "Urdu", "Arabic", "Other"] })
-      + field("Learning mode", "learningMode", item.learningMode, { choices: ["Online", "Download for offline · preview", "Text-first", "Project-based"] });
-  } else if (item.kind === "offline-pack") {
-    fields = field("Sample pack", "title", item.title, { choices: ["Mathematics · linear equations", "Reading · short stories", "Science · observation journal"] });
+      + field("Learning mode", "learningMode", item.learningMode, { choices: ["Online", "Text-first", "Project-based"] });
   } else if (item.kind === "flashcard") {
     fields = field("Prompt", "front", item.front, { maxLength: 100 })
       + field("Answer", "back", item.back, { type: "textarea", maxLength: 300 });
   } else if (item.kind === "discussion-post") {
     fields = field("Topic", "topic", item.topic, { choices: ["Study tips", "Project reflection", "Question for a teacher"] })
       + field("Post", "message", item.message, { type: "textarea", maxLength: 300 });
-  } else if (item.kind === "virtual-lab") {
-    fields = field("Trial A · centimeters", "trialA", item.trialA, { type: "number", maxLength: 5 })
-      + field("Trial B · centimeters", "trialB", item.trialB, { type: "number", maxLength: 5 })
-      + field("Observation note · optional", "observation", item.observation, { required: false, maxLength: 150 });
   }
   if (!fields) return "";
   const editButtons = isDiscussionPost
@@ -361,16 +355,8 @@ export function renderLearningExperiencePage(records = []) {
   const preferenceRecord = experienceRecords.find((item) => item.kind === "preferences");
   if (preferenceRecord) state.experiencePreferences = preferenceRecord;
   state.flashcards = experienceRecords.filter((item) => item.kind === "flashcard");
-  state.offlinePacks = experienceRecords.filter((item) => item.kind === "offline-pack");
   state.discussionPosts = experienceRecords.filter((item) => item.kind === "discussion-post");
-  state.virtualLabRuns = experienceRecords.filter((item) => item.kind === "virtual-lab");
   const flashcards = state.flashcards.map((item) => `<article class="learning-flashcard"><span class="ep-badge ep-tone-blue">ACCOUNT FLASHCARD</span><strong>${escapeHtml(item.front)}</strong><button class="ep-button ep-button-secondary" type="button" data-action="flip-flashcard" data-front="${escapeHtml(item.front)}" data-back="${escapeHtml(item.back)}" data-flipped="false">Show answer</button>${renderLearningExperienceEditForm(item)}</article>`).join("");
-  const packs = state.offlinePacks.map((item) => statusRecord(
-    item.title,
-    `${item.size} sample resources · ${item.createdAt} · generated download contains text-only demo activities`,
-    item.status,
-    `<button class="ep-button ep-button-secondary" type="button" data-action="download-offline-pack" data-pack-title="${escapeHtml(item.title)}">Download sample pack</button>${renderLearningExperienceEditForm(item)}`,
-  )).join("");
   const posts = state.discussionPosts.map((item) => {
     const reviewHistory = item.reviews.map((review) => statusRecord(
       `${review.reviewerName} · ${String(review.decision).replaceAll("_", " ")}`,
@@ -395,41 +381,25 @@ export function renderLearningExperiencePage(records = []) {
     actions,
   )}${reviewHistory ? `<section class="family-thread">${reviewHistory}</section>` : ""}`;
   }).join("");
-  const labs = state.virtualLabRuns.map((item) => statusRecord(
-    item.title,
-    `${item.summary} · ${item.createdAt}`,
-    "Simulated · not measured",
-    renderLearningExperienceEditForm(item),
-  )).join("");
   const selectedLanguage = state.experiencePreferences.language;
   const selectedMode = state.experiencePreferences.learningMode;
-  return `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Your preferences, flashcards, packs and lab results are saved to your account. Published discussion posts can be read by other signed-in members of your school. Language preferences do not translate lessons yet, and lab results are simple arithmetic, not scientific measurements.</span></div>
+  return `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Your preferences and flashcards are saved to your account. Published discussion posts can be read by other signed-in members of your school. Language preferences do not translate lessons yet.</span></div>
     <div class="ep-split ep-panel-grid">
       <section class="ep-panel">${window.appShared.panelHeader("Learning preferences")}<div class="ep-card ep-panel-body"><p class="ep-caption">Save a language and learning-mode preference to your account. This does not translate or change lesson content.</p><form class="ep-form" data-form="experience-preferences" data-record-id="${escapeHtml(preferenceRecord?.id || "")}"><div class="ep-fields">
         <label class="ep-field"><span>Preferred interface language</span><select name="language">${["English", "Urdu", "Arabic", "Other"].map((item) => `<option ${selectedLanguage === item ? "selected" : ""}>${item}</option>`).join("")}</select></label>
-        <label class="ep-field"><span>Learning mode</span><select name="learningMode">${["Online", "Download for offline · preview", "Text-first", "Project-based"].map((item) => `<option ${selectedMode === item ? "selected" : ""}>${item}</option>`).join("")}</select></label>
+        <label class="ep-field"><span>Learning mode</span><select name="learningMode">${["Online", "Text-first", "Project-based"].map((item) => `<option ${selectedMode === item ? "selected" : ""}>${item}</option>`).join("")}</select></label>
       </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">Save preferences</button></div></form></div></section>
-      <section class="ep-panel">${window.appShared.panelHeader("Offline learning packs")}<div class="ep-card ep-panel-body"><p class="ep-caption">Prepare a text-only JSON file with fictional practice activities. It is not a licensed curriculum pack.</p><form class="ep-form" data-form="offline-pack"><div class="ep-fields">
-        <label class="ep-field"><span>Sample pack</span><select name="pack">${["Mathematics · linear equations", "Reading · short stories", "Science · observation journal"].map((item) => `<option>${item}</option>`).join("")}</select></label>
-      </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">Prepare sample pack</button></div></form><div class="ep-record-list">${packs || '<p class="ep-empty-line">No sample packs prepared yet.</p>'}</div></div></section>
+      <section class="ep-panel">${window.appShared.panelHeader("Related learning experiences")}<div class="ep-card ep-panel-body"><p class="ep-caption">Continue with your projects, live classes, learning support or the lesson library.</p><div class="ep-actions"><a class="ep-button ep-button-secondary" href="#experiential-studio">Project studio ${icon("arrow")}</a><a class="ep-button ep-button-secondary" href="#live-classes">Live learning ${icon("arrow")}</a><a class="ep-button ep-button-secondary" href="#support">Learning support ${icon("arrow")}</a><a class="ep-button ep-button-secondary" href="#source-viewer">Library source preview ${icon("arrow")}</a></div></div></section>
     </div>
     <div class="ep-split ep-panel-grid">
       <section class="ep-panel">${window.appShared.panelHeader("Build a flashcard")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="flashcard"><div class="ep-fields">
         <label class="ep-field"><span>Prompt</span><input name="front" maxlength="100" placeholder="A short question or concept" required></label>
         <label class="ep-field"><span>Answer</span><textarea name="back" rows="2" maxlength="300" placeholder="A concise answer" required></textarea></label>
-      </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">Add flashcard</button></div></form><div class="learning-flashcard-grid">${flashcards || '<p class="ep-empty-line">No flashcards yet. Add one to start a local sample deck.</p>'}</div></div></section>
+      </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">Add flashcard</button></div></form><div class="learning-flashcard-grid">${flashcards || '<p class="ep-empty-line">No flashcards yet. Add one to start your deck.</p>'}</div></div></section>
       <section class="ep-panel">${window.appShared.panelHeader("Class discussion")}<div class="ep-card ep-panel-body"><p class="ep-caption">Drafts are private to you. Publishing shares the post with signed-in members of your school. Reporting a post sends it to staff for review.</p><form class="ep-form" data-form="discussion-post"><div class="ep-fields">
         <label class="ep-field"><span>Topic</span><select name="topic">${["Study tips", "Project reflection", "Question for a teacher"].map((item) => `<option>${item}</option>`).join("")}</select></label>
         <label class="ep-field"><span>Post</span><textarea name="message" rows="3" maxlength="300" placeholder="Write a class discussion post (up to 300 characters)" required></textarea></label>
       </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-secondary" type="submit" name="intent" value="draft">Save private draft</button><button class="ep-button ep-button-primary" type="submit" name="intent" value="submit">Publish to class discussion</button></div></form><div class="ep-record-list">${posts || '<p class="ep-empty-line">No discussion posts yet.</p>'}</div></div></section>
-    </div>
-    <div class="ep-split ep-panel-grid">
-      <section class="ep-panel">${window.appShared.panelHeader("Virtual lab · paper-airplane comparison")}<div class="ep-card ep-panel-body"><p class="ep-caption">Enter two distances from a safe, informal paper-airplane activity. This demo calculates only their mean and difference; it does not measure or validate an experiment.</p><form class="ep-form" data-form="virtual-lab"><div class="ep-fields">
-        <label class="ep-field"><span>Trial A · centimeters</span><input name="trialA" type="number" min="0" max="10000" step="1" value="120" required></label>
-        <label class="ep-field"><span>Trial B · centimeters</span><input name="trialB" type="number" min="0" max="10000" step="1" value="135" required></label>
-        <label class="ep-field"><span>Observation note · optional</span><input name="observation" maxlength="150" placeholder="Fictional observation"></label>
-      </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">Calculate sample comparison</button></div></form><div class="ep-record-list">${labs || '<p class="ep-empty-line">No sample lab comparisons yet.</p>'}</div></div></section>
-      <section class="ep-panel">${window.appShared.panelHeader("Related learning experiences")}<div class="ep-card ep-panel-body"><p class="ep-caption">Continue with a saved project, view sample class options, or open learning-support previews.</p><div class="ep-actions"><a class="ep-button ep-button-secondary" href="#home-projects">Project studio ${icon("arrow")}</a><a class="ep-button ep-button-secondary" href="#live-classes">Live learning ${icon("arrow")}</a><a class="ep-button ep-button-secondary" href="#support">Learning support ${icon("arrow")}</a><a class="ep-button ep-button-secondary" href="#source-viewer">Library source preview ${icon("arrow")}</a></div></div></section>
     </div>`;
 }
 
@@ -469,29 +439,6 @@ export async function saveLearningExperienceRecord(kind, summary, data, recordId
   return record;
 }
 
-export function offlinePackDocument(title) {
-  const activities = {
-    "Mathematics · linear equations": [
-      { title: "Balance both sides", prompt: "Solve x + 4 = 11. Show the same operation on each side.", answer: "x = 7; subtract 4 from both sides." },
-      { title: "Check a solution", prompt: "Check x = 4 in 2x + 4 = 12.", answer: "Substitution gives 2 × 4 + 4 = 12." },
-    ],
-    "Reading · short stories": [
-      { title: "Notice a detail", prompt: "Read a short story you already have. Record one detail that reveals the setting.", reflection: "Which words helped you picture the place?" },
-      { title: "Retell the sequence", prompt: "Write three short events in the order they happen.", reflection: "What changed for the main character?" },
-    ],
-    "Science · observation journal": [
-      { title: "Observe safely", prompt: "Choose an object or plant already available. Record three visible features without touching unknown substances.", reflection: "Which features did you observe directly?" },
-      { title: "Compare", prompt: "Compare two observations made at different times.", reflection: "What changed, and what stayed the same?" },
-    ],
-  };
-  return {
-    title,
-    format: "EduPilot text-only demo learning pack",
-    notice: "Fictional example content for offline preview; not a licensed curriculum or verified assessment.",
-    generatedAt: new Date().toISOString(),
-    activities: activities[title] ?? [],
-  };
-}
 
 
 export const advancedRecommendationTypes = [
@@ -541,16 +488,9 @@ export async function renderAssessmentIntelligenceService() {
 }
 
 
-export function renderExperientialStudio() {
-  const advanced = window.appShared.readAdvancedFeatureState();
-  const categories = ["STEM lab", "Robotics and electronics", "Coding lab", "Science experiment", "Creative studio", "Research project", "Entrepreneurship and finance", "Critical thinking", "Life skills"];
-  const projects = advanced.projects.map((item) => `<article class="ep-card ep-message"><div class="ep-row-head"><div><span class="ep-badge ep-tone-blue">${escapeHtml(item.category)}</span><h3>${escapeHtml(item.title)}</h3></div><span class="ep-badge ${window.appShared.demoStatusClass(item.status)}">${escapeHtml(item.status)}</span></div><p>${escapeHtml(item.goal)}</p><div class="ep-record-list">${statusRecord("Skill evidence", item.skills, "Not verified")}${statusRecord("Rubric", `${item.rubric} · mentor ${item.mentor}`, item.feedback ? `${item.reviewer}: ${item.feedback}` : "Waiting for review")}${statusRecord("Evidence attachment", item.attachment || "No file metadata", "Local metadata only")}</div><form class="ep-form" data-form="advanced-project-feedback" data-project-id="${escapeHtml(item.id)}"><div class="ep-fields"><label class="ep-field"><span>Mentor feedback</span><textarea name="feedback" rows="2" maxlength="400" required>${escapeHtml(item.feedback || "")}</textarea></label><label class="ep-field"><span>Reviewer</span><input name="reviewer" maxlength="80" value="${escapeHtml(item.reviewer || "")}" placeholder="Parent or teacher" required></label></div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-secondary" type="submit">Save mentor feedback</button><button class="ep-button ep-button-primary" type="button" data-action="recognize-project" data-project-id="${escapeHtml(item.id)}" ${item.status === "Skill recognized · demo" ? "disabled" : ""}>${item.status === "Skill recognized · demo" ? "Skill recognized" : "Adult review · recognize skill"}</button></div></form></article>`).join("");
-  return epPage(`<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Project studio sample. Follow age-appropriate safety guidance; no physical experiment, code execution, robotics hardware, mentor contact, or file upload occurs here.</span></div><section class="ep-panel">${window.appShared.panelHeader("Create an experiential learning project")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="advanced-project"><div class="ep-fields"><label class="ep-field"><span>Project type</span><select name="category">${categories.map((item) => `<option>${item}</option>`).join("")}</select></label><label class="ep-field"><span>Project title</span><input name="title" maxlength="100" required></label><label class="ep-field"><span>Learning goal</span><textarea name="goal" rows="2" maxlength="240" required></textarea></label><label class="ep-field"><span>Skills to demonstrate</span><input name="skills" maxlength="160" placeholder="e.g. planning, measurement, iteration" required></label><label class="ep-field"><span>Project rubric</span><select name="rubric">${["Planning · making · reflection", "Research · sources · presentation", "Reasoning · solution · explanation", "Creativity · iteration · communication", "Safety · observation · evidence"].map((item) => `<option>${item}</option>`).join("")}</select></label><label class="ep-field"><span>Mentor / reviewer label</span><input name="mentor" maxlength="80" placeholder="Parent or teacher · sample" required></label></div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">Save project draft</button></div></form></div></section><section class="ep-panel">${window.appShared.panelHeader(`Project portfolio · ${advanced.projects.length}`)}<div class="ep-card ep-panel-body"><div class="ep-split ep-panel-grid">${projects || '<p class="ep-empty-line">Create a draft to start the sample project portfolio.</p>'}</div><p class="ep-caption">Only an adult-review action awards demo skill points. It does not certify a competency; no files are attached to the record.</p></div></section><section class="ep-panel">${window.appShared.panelHeader("Portfolio connections")}<div class="ep-card ep-panel-body"><div class="ep-actions"><a class="ep-button ep-button-secondary" href="#home-projects">Home School activities ${icon("arrow")}</a><a class="ep-button ep-button-secondary" href="#development-library">Development portfolio ${icon("arrow")}</a><a class="ep-button ep-button-secondary" href="#learning-systems">Learning passport preview ${icon("arrow")}</a></div></div></section>`);
-}
 
 
 export function renderLearningSystemsHub() {
-  const learning = readLearningDemoState();
   const advanced = window.appShared.readAdvancedFeatureState();
   const scenarios = advanced.digitalTwinRuns.map((item) => {
     const change = Number(item.scenario) - Number(item.baseline);
@@ -560,11 +500,6 @@ export function renderLearningSystemsHub() {
       iconName: "calendar", tone: "purple", badge: "Not a forecast", badgeTone: "slate",
     });
   }).join("");
-  const passport = [
-    ...learning.learningEvidence.map((item) => [`${item.subject} · ${item.topic}`, `${item.score}% · self-reported`]),
-    ...advanced.projects.map((item) => [item.title, "Project draft"]),
-    ...learning.rewards.certificates.map((item) => [item.title, "Challenge completion record"]),
-  ].map(([title, detail]) => epRecord({ title, detail, iconName: "file", badge: "Not verified", badgeTone: "slate" })).join("");
   const links = ["admin", "system"].includes(currentApiUser()?.role)
     ? `<div class="ep-actions"><a class="ep-button ep-button-secondary" href="#platform-architecture">Architecture blueprint ${icon("arrow")}</a><a class="ep-button ep-button-secondary" href="#development-roadmap">12-phase roadmap ${icon("arrow")}</a></div>` : "";
   return epPage(`${noticeLine("Compare study schedules and export your learning record. Nothing here predicts your results or issues a credential.", "shield")}
@@ -578,8 +513,7 @@ export function renderLearningSystemsHub() {
         </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">Save comparison</button></div></form>
         <div class="ep-record-list">${scenarios || '<p class="ep-empty-line">No comparisons saved yet.</p>'}</div>`, "", "study plan")}
       ${panel("Learning passport", `<p>Download the learning record saved on your account. It is a draft export, not a certified transcript.</p>
-        <div class="ep-record-list">${passport || '<p class="ep-empty-line">Projects and challenge records you create will be listed here.</p>'}</div>
-        <div class="ep-actions"><button class="ep-button ep-button-primary" type="button" data-action="download-learning-passport">${icon("download")} Download account record</button>${passport ? `<button class="ep-button ep-button-secondary" type="button" data-action="export-learning-passport">${icon("download")} Download this list</button>` : ""}</div>`, "", "portfolio")}
+        <div class="ep-actions"><button class="ep-button ep-button-primary" type="button" data-action="download-learning-passport">${icon("download")} Download account record</button></div>`, "", "portfolio")}
     </div>${links}`);
 }
 
@@ -1056,7 +990,7 @@ export async function handleLearningServiceClick(actionButton, action) {
       );
       const rewards = await window.appShared.refreshStudentRewardState();
       window.appShared.showDemoToast(progress.rewardRecorded && rewards
-        ? `Lesson saved: +${rewards.policy.rules.lesson.xp} XP and +${rewards.policy.rules.lesson.coins} demo coins. This does not verify mastery.`
+        ? `Lesson saved: +${rewards.policy.rules.lesson.xp} XP and +${rewards.policy.rules.lesson.coins} coins. This does not verify mastery.`
         : "Lesson activity saved. This does not mark mastery as verified.");
       window.render();
     } else if (action === "start-learning-assessment") {
@@ -1361,10 +1295,12 @@ export async function renderAIServicePage(route) {
         ${panel("Your saved answers", history.interactions.map((item) => aiAnswer(item, item.subject)).join("") || '<p class="ep-empty-line">No saved answers yet. Ask a question above.</p>')}`;
     } else if (route === "tutor-agent-hub") {
       const history = await window.edupilotApi.request("/api/ai/interactions?feature=agent");
-      content += `<section class="ep-panel">${window.appShared.panelHeader("Choose a specialist assistant")}<div class="ep-card ep-panel-body"><p class="ep-caption">Each role is a prompt configuration for the same provider, not a separately trained or certified agent.</p>
+      const parentView = currentApiUser()?.role === "parent";
+      const agentOptions = parentView ? aiAssistantOptions.filter(([agent]) => agent === "parent_assistant") : aiAssistantOptions;
+      content += `<section class="ep-panel">${window.appShared.panelHeader(parentView ? "Ask the parent assistant" : "Choose a specialist assistant")}<div class="ep-card ep-panel-body"><p class="ep-caption">Each role is a prompt configuration for the same provider, not a separately trained or certified agent.</p>
         <form class="ep-form" data-form="ai-agent"><div class="ep-fields">
-          <label class="ep-field"><span>Assistant</span><select name="agent">${aiAssistantOptions.map(([agent, label]) => `<option value="${agent}">${escapeHtml(label)}</option>`).join("")}</select></label>
-          <label class="ep-field"><span>Subject</span><select name="subject">${["Mathematics", "General Science", "English", "Coding", "Creative project", "Parent support"].map((subject) => `<option>${subject}</option>`).join("")}</select></label>
+          <label class="ep-field"><span>Assistant</span><select name="agent">${agentOptions.map(([agent, label]) => `<option value="${agent}">${escapeHtml(label)}</option>`).join("")}</select></label>
+          <label class="ep-field"><span>Subject</span><select name="subject">${["Mathematics", "General Science", "English", "Coding", "Creative project", "Parent support"].map((subject) => `<option ${parentView && subject === "Parent support" ? "selected" : ""}>${subject}</option>`).join("")}</select></label>
           <label class="ep-field"><span>Explanation style</span><select name="style">${["Step by step", "Hint first", "Worked example", "Short summary", "Ask a follow-up"].map((style) => `<option>${style}</option>`).join("")}</select></label>
           <label class="ep-field"><span>Your learning prompt</span><textarea name="prompt" rows="4" maxlength="2000" required></textarea></label>
           <label class="ep-check"><input type="checkbox" name="providerConsent" required><span>I understand my prompt is sent to the configured AI provider and saved to my account.</span></label>
@@ -1375,7 +1311,7 @@ export async function renderAIServicePage(route) {
         window.edupilotApi.request("/api/ai/interactions?feature=recommendation"),
         Promise.resolve(readLearningDemoState().learningPreferences),
       ]);
-      content += `<section class="ep-panel">${window.appShared.panelHeader("Generate a learning recommendation")}<div class="ep-card ep-panel-body"><p class="ep-caption">Suggestions use your stated goal and, when available, teacher-reviewed assessment evidence from your account. Learner-entered sample evidence is not treated as verified. Review suggestions with a teacher or guardian before changing a plan.</p>
+      content += `<section class="ep-panel">${window.appShared.panelHeader("Generate a learning recommendation")}<div class="ep-card ep-panel-body"><p class="ep-caption">Suggestions use your stated goal and, when available, teacher-reviewed assessment evidence from your account. Evidence you enter yourself is not treated as verified. Review suggestions with a teacher or guardian before changing a plan.</p>
         <form class="ep-form" data-form="ai-recommendation"><div class="ep-fields">
           <label class="ep-field"><span>Subject</span><select name="subject">${["Mathematics", "General Science", "English", "Computer Science", "General learning"].map((subject) => `<option ${learningPreferences.focusSubject === subject ? "selected" : ""}>${subject}</option>`).join("")}</select></label>
           <label class="ep-field"><span>Topic</span><input name="topic" maxlength="120" placeholder="What are you working on?" required></label>

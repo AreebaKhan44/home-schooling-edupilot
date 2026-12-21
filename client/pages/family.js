@@ -986,25 +986,10 @@ export function renderHomeSchoolPage(route) {
       subtitle: "DRAFT GOALS · GUARDIAN / MENTOR APPROVAL",
       content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("help")}<span>Goals and workload are fictional. An approved ILP must map goals to an approved, versioned curriculum and account for accommodations.</span></div>${renderHomeSetupSteps(state, route)}${renderHomeStepGate(state, route)}<div class="ep-split ep-panel-grid ep-home-split"><section class="ep-panel">${window.appShared.panelHeader("Propose a weekly plan", `<span class="ep-panel-note">STATUS · ${escapeHtml(state.ilpStatus.toUpperCase())}</span>`)}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="home-workflow" data-home-flow="ilp"><div class="ep-fields"><label class="ep-field"><span>Curriculum objective</span><select name="objective">${["Mathematics · fractions", "Reading · comprehension", "Science · observations"].map((item) => `<option${selectedOption(ilp?.objective, item)}>${item}</option>`).join("")}</select></label><label class="ep-field"><span>Weekly learning time (minutes)</span><input type="number" name="weeklyMinutes" min="30" max="1800" value="${escapeHtml(ilp?.weeklyMinutes ?? "900")}"></label><label class="ep-field"><span>Target review date</span><input type="date" name="reviewAt" value="${escapeHtml(ilp?.reviewAt ?? "2026-11-01")}"></label><label class="ep-field"><span>Offline activity target per week</span><input type="number" name="offlineTargets" min="0" max="14" value="${escapeHtml(ilp?.offlineTargets ?? "3")}"></label><label class="ep-check"><input type="checkbox" name="support" ${!ilp || ilp.support ? "checked" : ""}><span>Include parent-supervised project and accessibility supports</span></label></div><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Save proposed ILP ${icon("arrow")}</button></div></form></div></section><aside class="ep-panel">${window.appShared.panelHeader("Plan approval")}<div class="ep-card ep-panel-body">${homeStatusRow({ label: "Parent approval", value: ilpLabel, tone: ilpTone, iconName: "shield" })}${ilp ? epMetaChips([["target", ilp.objective || "Objective not set"], ["clock", `${ilp.weeklyMinutes || "—"} min a week`], ["activity", `${ilp.offlineTargets ?? "—"} offline activities a week`], ["calendar", `Review ${formatHomeDate(ilp.reviewAt)}`]]) : state.ilpStatus === "Draft" ? '<p class="ep-empty-line">No plan proposed yet.</p>' : '<p class="ep-caption">Plan details are not available in this browser.</p>'}${state.ilpStatus === "Proposed" ? `<button class="ep-button ep-button-primary" type="button" data-home-action="approve-ilp">Approve sample plan ${icon("arrow")}</button>` : ""}${state.ilpStatus === "Approved" ? `<a class="ep-pill-link" href="#home-calendar">Open the weekly calendar ${icon("arrow")}</a>` : ""}</div></aside></div>`,
     },
-    "home-today": {
-      title: "My learning day",
-      subtitle: "CHILD VIEW · GUARDIAN-SUPERVISED",
-      content: state.ilpStatus !== "Approved" ? `<section class="ep-card ep-gate">${epIconBadge("lock")}<h2>Your family is finishing setup</h2><p>A parent or guardian needs to approve the learning plan before opening the child learning day.</p><a class="ep-button ep-button-primary" href="#home-parent-dashboard">Return to family workspace ${icon("arrow")}</a></section>` : `<section class="ep-portal-hero"><div><span>MY DAY · SAMPLE</span><h2>One activity at a time.</h2><p>Take breaks, ask a trusted adult for help, and choose a hands-on activity away from the screen.</p><a class="ep-button ep-button-secondary" href="#home-lesson">Start next lesson ${icon("arrow")}</a></div></section><div class="ep-notice ep-notice-line ep-tone-blue">${icon("help")}<span>Activities are examples. Completion here does not imply attendance, a grade, or mastery.</span></div><section class="ep-panel">${window.appShared.panelHeader("Today's plan", `<span class="ep-panel-note">${state.blocks.filter((block) => block.status === "Complete").length} COMPLETE · ${unfinished} TO GO</span>`)}<div class="ep-card ep-panel-body">${renderHomeBlocks(state.blocks)}<a class="ep-button ep-button-secondary" href="#home-child-portfolio">My portfolio ${icon("arrow")}</a></div></section>`,
-    },
-    "home-lesson": {
-      title: "Guided home lesson",
-      subtitle: "MATHEMATICS · FRACTIONS · SAMPLE CONTENT",
-      content: state.ilpStatus !== "Approved" ? `<section class="ep-card ep-gate">${epIconBadge("lock")}<h2>Learning plan approval needed</h2><p>Ask your parent or guardian to approve your plan before opening lessons.</p><a class="ep-button ep-button-primary" href="#home-ilp">Review plan setup ${icon("arrow")}</a></section>` : !state.consents.aiLearning ? `<section class="ep-card ep-gate">${epIconBadge("lock")}<h2>AI learning is not enabled</h2><p>Your guardian has not enabled AI-assisted learning for this demo account. You can still use offline activities.</p><a class="ep-button ep-button-primary" href="#home-consents">Review family permissions ${icon("arrow")}</a></section>` : `<div class="ep-split ep-panel-grid"><section class="ep-panel">${window.appShared.panelHeader("A fraction is part of a whole")}<div class="ep-card ep-panel-body"><p>Imagine sharing one roti equally between four people. Each person receives one out of four equal parts: <strong>1/4</strong>.</p><div class="home-example">If two of the four equal parts are shaded, what fraction is shaded?</div><form class="ep-form" data-form="home-workflow" data-home-flow="lesson"><div class="home-answer-options"><label><input type="radio" name="answer" value="1/2">1/2</label><label><input type="radio" name="answer" value="1/4">1/4</label><label><input type="radio" name="answer" value="2/4">2/4</label></div><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Check my thinking ${icon("arrow")}</button></div></form><p class="ep-caption">Practice feedback is illustrative only and does not update mastery.</p></div></section><aside class="ep-panel">${window.appShared.panelHeader("Need a hint?")}<div class="ep-card ep-panel-body"><p>Count the equal parts in the whole, then count how many are shaded.</p><button class="ep-button ep-button-secondary" type="button" data-home-action="lesson-hint">Show hint</button><p class="home-hint" hidden>There are four equal parts in total. Two are shaded.</p></div></aside></div>`,
-    },
-    "home-projects": {
-      title: "Offline projects and activities",
-      subtitle: "HANDS-ON LEARNING · ADULT SUPERVISION",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Choose a safe activity with an adult. No camera, location, or device monitoring is used by this demo.</span></div><div class="ep-split ep-panel-grid"><section class="ep-panel">${window.appShared.panelHeader("Choose a project")}<div class="ep-card ep-panel-body"><div class="home-project-options"><article><strong>Measure a household object</strong><small>Practice length, units, and careful observation.</small></article><article><strong>Read aloud and retell</strong><small>Share a short story with a caregiver.</small></article><article><strong>Build a paper model</strong><small>Sketch a design, make it, and explain what changed.</small></article></div><form class="ep-form" data-form="home-workflow" data-home-flow="project"><label class="ep-field"><span>What did you do?</span><input name="projectTitle" placeholder="Activity or project name" required></label><label class="ep-field"><span>Reflection (optional)</span><textarea name="reflection" rows="3" placeholder="What did you notice or learn?"></textarea></label><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Add to demo portfolio ${icon("arrow")}</button></div></form></div></section><aside class="ep-panel">${window.appShared.panelHeader("Safety reminder")}<div class="ep-card ep-panel-body"><p>Ask an adult before using tools, ingredients, going outdoors, or sharing a photo. A written reflection is enough for this demo.</p></div></aside></div>`,
-    },
     "home-portfolio": {
       title: "Family learning portfolio",
       subtitle: "PARENT REVIEW · EVIDENCE PROVENANCE",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("file")}<span>Portfolio entries are learner or guardian submissions. Parent verification is an attestation, not a formal grade or official qualification.</span></div>${state.portfolio.length ? `<div class="ep-grid ep-stats">${epStat({ value: String(state.portfolio.length), label: "Portfolio entries", iconName: "folder-open", tone: "blue" })}${epStat({ value: `${approvedEntries} of ${state.portfolio.length}`, label: "Verified by a parent", iconName: "shield", tone: "green" })}${epStat({ value: String(pendingEntries), label: "Awaiting your review", iconName: "clock", tone: "orange" })}</div>` : ""}<section class="ep-panel">${window.appShared.panelHeader("Submitted activities", `<a class="ep-pill-link" href="#home-projects">Add a project ${icon("arrow")}</a>`)}<div class="ep-card ep-panel-body">${state.portfolio.length ? `<div class="ep-record-list">${state.portfolio.map((entry, index) => {
+      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("file")}<span>Portfolio entries are learner or guardian submissions. Parent verification is an attestation, not a formal grade or official qualification.</span></div>${state.portfolio.length ? `<div class="ep-grid ep-stats">${epStat({ value: String(state.portfolio.length), label: "Portfolio entries", iconName: "folder-open", tone: "blue" })}${epStat({ value: `${approvedEntries} of ${state.portfolio.length}`, label: "Verified by a parent", iconName: "shield", tone: "green" })}${epStat({ value: String(pendingEntries), label: "Awaiting your review", iconName: "clock", tone: "orange" })}</div>` : ""}<section class="ep-panel">${window.appShared.panelHeader("Add an activity")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="home-workflow" data-home-flow="project"><div class="ep-fields"><label class="ep-field"><span>Activity or project</span><input name="projectTitle" maxlength="120" placeholder="What your child did" required></label><label class="ep-field"><span>Reflection (optional)</span><textarea name="reflection" rows="2" maxlength="600" placeholder="What did they notice or learn?"></textarea></label></div><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Add to portfolio</button></div></form></div></section><section class="ep-panel">${window.appShared.panelHeader("Submitted activities")}<div class="ep-card ep-panel-body">${state.portfolio.length ? `<div class="ep-record-list">${state.portfolio.map((entry, index) => {
         const verified = entry.status === "Parent verified";
         return epRecord({
           title: entry.title,
@@ -1014,12 +999,7 @@ export function renderHomeSchoolPage(route) {
           badge: entry.status,
           actions: verified ? "" : `<button class="ep-button ep-button-secondary" type="button" data-home-action="verify-entry" data-entry="${index}">Verify offline activity</button>`,
         });
-      }).join("")}</div>` : '<p class="ep-empty-line">No portfolio entries yet. A learner can add a project or offline activity.</p>'}</div></section>`,
-    },
-    "home-child-portfolio": {
-      title: "My learning portfolio",
-      subtitle: "CHILD VIEW · FAMILY-REVIEWED",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("file")}<span>These are your submitted activities. A parent can review offline activities with you.</span></div><section class="ep-panel">${window.appShared.panelHeader("My activities")}<div class="ep-card ep-panel-body">${state.portfolio.length ? `<div class="ep-record-list">${state.portfolio.map((entry)=>`<article><div><strong>${escapeHtml(entry.title)}</strong><small>${escapeHtml(entry.reflection || "Activity submitted")} · ${escapeHtml(entry.createdAt)}</small></div><span class="ep-badge ${entry.status === "Parent verified" ? "ep-tone-green" : "ep-tone-orange"}">${escapeHtml(entry.status)}</span></article>`).join("")}</div>` : `<p>You haven't added an activity yet.</p>`}<a class="ep-button ep-button-primary" href="#home-projects">Choose a project ${icon("arrow")}</a></div></section>`,
+      }).join("")}</div>` : '<p class="ep-empty-line">No portfolio entries yet. Add an activity above.</p>'}</div></section>`,
     },
     "home-reports": {
       title: "Weekly family report",
@@ -1036,11 +1016,6 @@ export function renderHomeSchoolPage(route) {
       title: "Request mentor support",
       subtitle: "HUMAN REVIEW · FAMILY-INITIATED",
       content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("help")}<span>This is not an emergency or monitoring service. For immediate danger, contact a trusted adult and local emergency services.</span></div><div class="ep-split ep-panel-grid ep-home-split"><section class="ep-panel">${window.appShared.panelHeader("Ask for an academic check-in")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="home-workflow" data-home-flow="mentor"><div class="ep-fields"><label class="ep-field"><span>Topic</span><select name="topic"><option>Learning plan review</option><option>Subject learning support</option><option>Wellbeing or workload concern</option><option>Offline learning ideas</option></select></label><label class="ep-field"><span>Preferred contact window</span><select name="window"><option>This week</option><option>Next week</option></select></label></div><label class="ep-field"><span>What would you like help with?</span><textarea name="details" rows="4" placeholder="Share only necessary information"></textarea></label><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Save demo support request ${icon("arrow")}</button></div></form></div></section><aside class="ep-panel">${window.appShared.panelHeader("Your requests", state.mentorRequests.length ? `<span class="ep-panel-note">${state.mentorRequests.length} SAVED</span>` : "")}<div class="ep-card ep-panel-body">${state.mentorRequests.length ? `<div class="ep-record-list home-mentor-list">${state.mentorRequests.map((request) => epRecord({ title: request.topic, detail: request.details || "No details added", iconName: "message", tone: "purple", badge: request.status, badgeTone: "slate" })).join("")}</div>` : '<p class="ep-empty-line">No support requests saved yet.</p>'}<p class="ep-caption">Requests stay in this demo. No mentor is contacted.</p></div></aside></div>`,
-    },
-    "home-child-help": {
-      title: "Ask a trusted adult for help",
-      subtitle: "CHILD SUPPORT · DEMO REQUEST",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("help")}<span>If you feel unsafe or need urgent help, talk to a trusted adult now. This demo does not monitor messages or contact anyone.</span></div><section class="ep-panel">${window.appShared.panelHeader("Request a check-in")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="home-workflow" data-home-flow="mentor"><label class="ep-field"><span>What do you need help with?</span><select name="topic"><option>Help with a lesson</option><option>I need a break or schedule change</option><option>I want to talk to my parent or mentor</option></select></label><label class="ep-field"><span>Optional note</span><textarea name="details" rows="3" placeholder="Keep it simple"></textarea></label><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Save demo request ${icon("arrow")}</button></div></form></div></section>`,
     },
     "home-exams": {
       title: "External exam pathways",
@@ -1069,6 +1044,8 @@ export const familyCollaborationRoutes = {
     kind: "material",
     title: "Learning materials",
     description: "Submit learning-material details and source notes for the assigned educator to review.",
+    studentListTitle: "Materials shared with you",
+    studentEmpty: "When your parent or teacher shares learning materials for you, they appear here.",
   },
   "family-rewards": {
     kind: "reward",
@@ -1079,6 +1056,10 @@ export const familyCollaborationRoutes = {
     kind: "library",
     title: "Family library",
     description: "Share a library resource or activity with the assigned educator.",
+    studentTitle: "My library",
+    studentDescription: "Share a book, video or activity you are using with your assigned educator. Your parent can see it too.",
+    studentListTitle: "Library resources",
+    studentEmpty: "No library resources yet. Share one above, or wait for your parent or teacher to add one.",
   },
   "tutor-management": {
     kind: "tutor_request",
@@ -1296,13 +1277,14 @@ export async function renderFamilyCollaborationPage(route) {
   const config = familyCollaborationRoutes[route];
   if (!config) return;
   const app = document.querySelector("#app");
-  const title = config.title;
   const account = currentApiUser();
   const parent = account?.role === "parent";
   const educator = ["teacher", "tutor", "admin", "system"].includes(account?.role);
   const student = account?.role === "student";
-  const studentWorkspaceRoute = ["competition-center", "experiential-studio"].includes(route);
-  if (!parent && !educator && !(student && studentWorkspaceRoute)) {
+  const title = student && config.studentTitle ? config.studentTitle : config.title;
+  const studentWorkspaceRoute = ["competition-center", "experiential-studio", "development-library"].includes(route);
+  const studentReadRoute = studentWorkspaceRoute || route === "learning-materials";
+  if (!parent && !educator && !(student && studentReadRoute)) {
     app.innerHTML = window.appShared.renderShell(epPage('<section class="ep-card ep-message"><h2>Parent or educator access required</h2><p>Sign in as an approved parent, assigned teacher/tutor, or administrator to use this family workspace.</p><a class="ep-button ep-button-primary" href="#login">Sign in</a></section>'), title, "PRIVATE FAMILY LEARNING WORKSPACE");
     return;
   }
@@ -1338,7 +1320,7 @@ export async function renderFamilyCollaborationPage(route) {
     let parentForm = "";
     if (canCreate) {
       parentForm = learners.length ? `<div class="ep-split ep-panel-grid ep-home-split"><section class="ep-panel">${window.appShared.panelHeader(parent ? "Create a family submission" : "Create a learner record")}<div class="ep-card ep-panel-body">
-        <p>${escapeHtml(config.description)} File attachments are disabled; previously stored attachments remain available in existing records.</p>
+        <p>${escapeHtml(student && config.studentDescription ? config.studentDescription : config.description)} File attachments are disabled; previously stored attachments remain available in existing records.</p>
         <form class="ep-form" data-form="family-record-submit" data-route="${escapeHtml(route)}" data-kind="${escapeHtml(config.kind)}">
           <div class="ep-fields">
             <label class="ep-field"><span>${student ? "Your learner account" : "Linked learner"}</span><select name="learnerId" data-family-learner required ${student ? "disabled" : ""}>${learnerOptions}</select>${student ? `<input type="hidden" name="learnerId" value="${escapeHtml(account.id)}">` : ""}</label>
@@ -1355,8 +1337,8 @@ export async function renderFamilyCollaborationPage(route) {
       ? `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Only submissions assigned to you or to educators assigned to these learners are shown. Parent replies and educator feedback are saved in the thread. New file attachments are disabled; existing attachments remain access-controlled.</span></div>`
       : `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Submissions are private to your linked family and the assigned educator team. Academic plans are planning records, reward requests do not create monetary value, and profile notes do not change verified account details.</span></div>`;
     const content = `${educatorNote}${renderFamilyRecordSummary(recordsData.records, parent)}${parentForm}
-      <section class="ep-panel">${window.appShared.panelHeader(parent ? "Your family submissions" : "Family submissions for your learners", epBadge(`${recordsData.records.length} record${recordsData.records.length === 1 ? "" : "s"}`))}<div class="ep-card ep-panel-body">
-        <div class="ep-record-list">${rows || `<p class="ep-empty-line">${parent ? "No submissions yet for this workspace." : "No submissions are assigned to your learner group yet."}</p>`}</div>
+      <section class="ep-panel">${window.appShared.panelHeader(parent ? "Your family submissions" : student && config.studentListTitle ? config.studentListTitle : "Family submissions for your learners", epBadge(`${recordsData.records.length} record${recordsData.records.length === 1 ? "" : "s"}`))}<div class="ep-card ep-panel-body">
+        <div class="ep-record-list">${rows || `<p class="ep-empty-line">${parent ? "No submissions yet for this workspace." : student && config.studentEmpty ? config.studentEmpty : "No submissions are assigned to your learner group yet."}</p>`}</div>
       </div></section>`;
     if (window.location.hash.slice(1) === route) {
       app.innerHTML = window.appShared.renderShell(epPage(content), title, "PRIVATE FAMILY LEARNING WORKSPACE · LIVE REPLIES");

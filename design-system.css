@@ -5102,3 +5102,8 @@ body:has(.ep-site) {
 @media (prefers-reduced-motion: reduce) {
   .ep-portal * { animation: none; transition: none; }
 }
+
+/* Full-page state shown before the signed-in shell exists (workspace failed to load). */
+.ep-portal.ep-fullpage-state { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--ds-background); }
+.ep-fullpage-state .ep-gate { width: min(560px, 100%); }
+.ep-fullpage-state .ep-gate h1 { margin: 0; font-size: 28px; color: #153354; }

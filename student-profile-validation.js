@@ -18,6 +18,9 @@ function calculateAge(dateOfBirth, today = new Date()) {
   return age;
 }
 
+// Same choices as My profile, so the parent and the learner can record the same value.
+const learnerGenders = ["female", "male", "other", "prefer_not_to_say"];
+
 // With { optional: true } every field may be left empty (My profile); filled-in
 // values are still validated.
 function normalizeStudentProfile(input = {}, { optional = false } = {}) {
@@ -34,7 +37,7 @@ function normalizeStudentProfile(input = {}, { optional = false } = {}) {
     .filter(Boolean))];
   const leaderboardDisplayName = String(input.leaderboardDisplayName || "").trim();
   const leaderboardOptIn = input.leaderboardOptIn === "true";
-  if (dateOfBirth === null || (!optional && !dateOfBirth) || (gender && !["female", "male"].includes(gender))
+  if (dateOfBirth === null || (!optional && !dateOfBirth) || (gender && !learnerGenders.includes(gender))
       || (!optional && (!board || !curriculum || !grade || subjects.length < 1))
       || board.length > 120 || curriculum.length > 120
       || grade.length > 40 || academicYear.length > 20
@@ -59,4 +62,4 @@ function normalizeStudentProfile(input = {}, { optional = false } = {}) {
   };
 }
 
-module.exports = { calculateAge, normalizeDateOfBirth, normalizeStudentProfile };
+module.exports = { calculateAge, learnerGenders, normalizeDateOfBirth, normalizeStudentProfile };
