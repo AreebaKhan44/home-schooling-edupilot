@@ -1,6 +1,6 @@
 "use strict";
 
-const accessRoles = new Set(["student", "parent", "teacher", "tutor", "admin", "finance", "content"]);
+const accessRoles = new Set(["student", "parent", "teacher", "tutor"]);
 const safetyCategories = new Set([
   "Safety concern",
   "Harassment or bullying",
@@ -10,7 +10,6 @@ const safetyCategories = new Set([
 ]);
 const safetyPriorities = new Set(["standard", "urgent"]);
 const safetyStatuses = new Set(["open", "in_review", "referred", "resolved", "closed"]);
-const reconciliationDecisions = new Set(["matched", "unmatched", "needs_follow_up"]);
 
 function boundedText(value, maximum) {
   const text = typeof value === "string" ? value.trim() : "";
@@ -38,15 +37,6 @@ function normalizeSafetyCaseDecision(input = {}) {
   return { status, reviewerNote };
 }
 
-function normalizeFinanceReconciliation(input = {}) {
-  const invoiceId = Number(input.invoiceId);
-  const decision = boundedText(input.decision, 30);
-  const note = boundedText(input.note, 1000);
-  if (!Number.isSafeInteger(invoiceId) || invoiceId < 1
-    || !reconciliationDecisions.has(decision) || !note) return null;
-  return { invoiceId, decision, note };
-}
-
 function normalizeAccessRoleChange(input = {}) {
   const role = boundedText(input.role, 20);
   const secondaryRole = input.secondaryRole == null || input.secondaryRole === ""
@@ -62,7 +52,6 @@ function normalizeAccessRoleChange(input = {}) {
 
 module.exports = {
   normalizeAccessRoleChange,
-  normalizeFinanceReconciliation,
   normalizeSafetyCaseDecision,
   normalizeSafetyReport,
 };

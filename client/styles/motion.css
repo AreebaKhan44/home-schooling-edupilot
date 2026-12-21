@@ -1,0 +1,388 @@
+/*
+ * Card motion for the signed-in portals (.ep-portal):
+ *  - wave cards (epStat, epInfoCard, plan cards): their SVG waves drift and swell
+ *  - action and feature cards: a CSS wave strip scrolls along the bottom edge
+ *  - card icons float; feature-card bar charts rise and fall
+ *  - hover and keyboard focus lift the card, speed the waves and pop the icon
+ * Off when the OS asks for reduced motion and with the app's Reduce motion
+ * preference (body.demo-reduced-motion in styles.css).
+ */
+
+.app-shell {
+  /* Seamless wave: starts and ends at the same height and slope, so it tiles. */
+  --ep-wave-tile: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 24' preserveAspectRatio='none'%3E%3Cpath d='M0 12C20 4 40 4 60 12S100 20 120 12V24H0Z'/%3E%3C/svg%3E");
+}
+
+/* ---------- 1. SVG waves on wave cards ---------- */
+
+/* Wider than the card so the drift never shows an edge. */
+.app-shell .ep-portal .ep-card-wave .ep-wave {
+  left: -12%;
+  width: 124%;
+  max-width: none; /* the global svg max-width would cap the drift room */
+  transition: height 320ms ease;
+}
+
+.app-shell .ep-portal .ep-card-wave .ep-wave path {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  will-change: transform;
+}
+
+.app-shell .ep-portal .ep-card-wave .ep-wave path:nth-child(1) {
+  animation: ep-wave-back 7.5s ease-in-out infinite alternate;
+}
+
+.app-shell .ep-portal .ep-card-wave .ep-wave path:nth-child(2) {
+  animation: ep-wave-front 5.5s ease-in-out infinite alternate;
+}
+
+@keyframes ep-wave-back {
+  0% { transform: translateX(-7%) scaleY(0.92); }
+  50% { transform: translateX(1%) scaleY(1.08); }
+  100% { transform: translateX(7%) scaleY(0.96); }
+}
+
+@keyframes ep-wave-front {
+  0% { transform: translateX(6%) scaleY(1.04); }
+  50% { transform: translateX(-2%) scaleY(0.9); }
+  100% { transform: translateX(-7%) scaleY(1.06); }
+}
+
+/* ---------- 2. CSS waves on action and feature cards ---------- */
+
+.app-shell .ep-portal :is(.ep-action-card, .ep-feature-card) {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.app-shell .ep-portal :is(.ep-action-card, .ep-feature-card)::before,
+.app-shell .ep-portal :is(.ep-action-card, .ep-feature-card)::after {
+  position: absolute;
+  z-index: -1;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  background: var(--tone);
+  content: "";
+  pointer-events: none;
+  -webkit-mask: var(--ep-wave-tile) 0 100% / 160px 100% repeat-x;
+  mask: var(--ep-wave-tile) 0 100% / 160px 100% repeat-x;
+  transition: height 320ms ease, opacity 320ms ease;
+}
+
+.app-shell .ep-portal :is(.ep-action-card, .ep-feature-card)::before {
+  height: 30px;
+  opacity: 0.1;
+  animation: ep-wave-scroll 9s linear infinite;
+}
+
+.app-shell .ep-portal :is(.ep-action-card, .ep-feature-card)::after {
+  height: 20px;
+  opacity: 0.16;
+  -webkit-mask-size: 220px 100%;
+  mask-size: 220px 100%;
+  animation: ep-wave-scroll-wide 6.5s linear infinite reverse;
+}
+
+/* Exactly one tile per loop, so the scroll has no visible jump. */
+@keyframes ep-wave-scroll {
+  from { -webkit-mask-position: 0 100%; mask-position: 0 100%; }
+  to { -webkit-mask-position: 160px 100%; mask-position: 160px 100%; }
+}
+
+@keyframes ep-wave-scroll-wide {
+  from { -webkit-mask-position: 0 100%; mask-position: 0 100%; }
+  to { -webkit-mask-position: 220px 100%; mask-position: 220px 100%; }
+}
+
+/* Feature-card bar chart: bars rise and fall like a live reading. */
+.app-shell .ep-portal .ep-feature-art rect {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: ep-bar-pulse 2.8s ease-in-out infinite;
+}
+
+.app-shell .ep-portal .ep-feature-art rect:nth-child(2) { animation-delay: -0.7s; }
+.app-shell .ep-portal .ep-feature-art rect:nth-child(3) { animation-delay: -1.4s; }
+.app-shell .ep-portal .ep-feature-art rect:nth-child(4) { animation-delay: -2.1s; }
+
+@keyframes ep-bar-pulse {
+  0%, 100% { transform: scaleY(1); }
+  50% { transform: scaleY(0.72); }
+}
+
+/* ---------- 3. Floating card icons ---------- */
+
+.app-shell .ep-portal :is(.ep-card, .ep-notice) .ep-icon-badge {
+  animation: ep-icon-float 4.2s ease-in-out infinite;
+}
+
+.app-shell .ep-portal :is(.ep-card, .ep-notice) .ep-icon-badge > span {
+  transition: transform 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@keyframes ep-icon-float {
+  0%, 100% {
+    transform: translateY(0);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--tone) 9%, #ffffff), 0 6px 14px color-mix(in srgb, var(--tone) 22%, transparent);
+  }
+  50% {
+    transform: translateY(-5px);
+    box-shadow: 0 0 0 7px color-mix(in srgb, var(--tone) 7%, #ffffff), 0 12px 20px color-mix(in srgb, var(--tone) 18%, transparent);
+  }
+}
+
+/* Cards side by side move out of step instead of in unison. */
+.app-shell .ep-portal :is(.ep-grid, .ep-stats) > :nth-child(4n + 2) :is(.ep-icon-badge, .ep-wave path),
+.app-shell .ep-portal :is(.ep-grid, .ep-stats) > :nth-child(4n + 2):is(.ep-action-card, .ep-feature-card)::before { animation-delay: -1.1s; }
+.app-shell .ep-portal :is(.ep-grid, .ep-stats) > :nth-child(4n + 3) :is(.ep-icon-badge, .ep-wave path),
+.app-shell .ep-portal :is(.ep-grid, .ep-stats) > :nth-child(4n + 3):is(.ep-action-card, .ep-feature-card)::before { animation-delay: -2.3s; }
+.app-shell .ep-portal :is(.ep-grid, .ep-stats) > :nth-child(4n + 4) :is(.ep-icon-badge, .ep-wave path),
+.app-shell .ep-portal :is(.ep-grid, .ep-stats) > :nth-child(4n + 4):is(.ep-action-card, .ep-feature-card)::before { animation-delay: -3.4s; }
+
+/* ---------- 4. Hover and keyboard focus ---------- */
+
+.app-shell .ep-portal :is(.ep-card-wave, .ep-action-card, .ep-feature-card) {
+  transition: transform 260ms ease, box-shadow 260ms ease, border-color 260ms ease;
+}
+
+.app-shell .ep-portal :is(.ep-card-wave, .ep-action-card, .ep-feature-card):is(:hover, :focus-visible, :focus-within) {
+  border-color: color-mix(in srgb, var(--tone) 38%, #ffffff);
+  box-shadow: 0 16px 34px color-mix(in srgb, var(--tone) 20%, transparent);
+  transform: translateY(-4px);
+}
+
+.app-shell .ep-portal .ep-card-wave:is(:hover, :focus-within) .ep-wave { height: 60px; }
+.app-shell .ep-portal .ep-card-wave:is(:hover, :focus-within) .ep-wave path:nth-child(1) { animation-duration: 3.6s; }
+.app-shell .ep-portal .ep-card-wave:is(:hover, :focus-within) .ep-wave path:nth-child(2) { animation-duration: 2.6s; }
+
+.app-shell .ep-portal :is(.ep-action-card, .ep-feature-card):is(:hover, :focus-visible)::before { height: 40px; opacity: 0.16; animation-duration: 4s; }
+.app-shell .ep-portal :is(.ep-action-card, .ep-feature-card):is(:hover, :focus-visible)::after { height: 28px; opacity: 0.22; animation-duration: 3s; }
+.app-shell .ep-portal .ep-feature-card:is(:hover, :focus-visible) .ep-feature-art rect { animation-duration: 1.2s; }
+
+.app-shell .ep-portal :is(.ep-card-wave, .ep-action-card, .ep-feature-card):is(:hover, :focus-visible, :focus-within) .ep-icon-badge > span {
+  transform: scale(1.12) rotate(-8deg);
+}
+
+.app-shell .ep-portal :is(.ep-action-card, .ep-feature-card) .ep-pill-link .icon { transition: transform 260ms ease; }
+.app-shell .ep-portal :is(.ep-action-card, .ep-feature-card):is(:hover, :focus-visible) .ep-pill-link .icon { transform: translateX(4px); }
+
+/* ---------- Reduced motion ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .app-shell .ep-portal :is(.ep-card-wave, .ep-action-card, .ep-feature-card),
+  .app-shell .ep-portal :is(.ep-action-card, .ep-feature-card)::before,
+  .app-shell .ep-portal :is(.ep-action-card, .ep-feature-card)::after,
+  .app-shell .ep-portal .ep-wave,
+  .app-shell .ep-portal .ep-wave path,
+  .app-shell .ep-portal .ep-feature-art rect,
+  .app-shell .ep-portal .ep-icon-badge,
+  .app-shell .ep-portal .ep-icon-badge > span,
+  .app-shell .ep-portal .ep-pill-link .icon {
+    animation: none;
+    transition: none;
+  }
+
+  .app-shell .ep-portal :is(.ep-card-wave, .ep-action-card, .ep-feature-card):is(:hover, :focus-visible, :focus-within) { transform: none; }
+}
+
+/* ---------- 5. Sidebar ---------- */
+
+/* Logo (the existing EduPilot logo): floats inside a slowly turning blue-teal halo. */
+.app-shell .sidebar > .brand {
+  --ep-logo-size: 96px;
+  position: relative;
+  isolation: isolate;
+}
+
+@media (min-width: 761px) {
+  body.sidebar-collapsed .app-shell .sidebar > .brand { --ep-logo-size: 48px; }
+}
+
+.app-shell .sidebar > .brand::before {
+  position: absolute;
+  z-index: -1;
+  top: 50%;
+  left: 50%;
+  width: calc(var(--ep-logo-size, 96px) + 14px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: conic-gradient(from 0deg, #2868eb, #27b9c7, #7c4ddb, #2868eb);
+  content: "";
+  filter: blur(7px);
+  opacity: 0.55;
+  translate: -50% -50%;
+  animation: ep-halo-spin 9s linear infinite;
+  transition: opacity 260ms ease, filter 260ms ease;
+}
+
+.app-shell .sidebar .brand-logo {
+  animation: ep-logo-float 5s ease-in-out infinite;
+  transition: transform 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.app-shell .sidebar > .brand:is(:hover, :focus-visible)::before { filter: blur(10px); opacity: 0.85; }
+.app-shell .sidebar > .brand:is(:hover, :focus-visible) .brand-logo { transform: scale(1.06) rotate(-3deg); }
+
+@keyframes ep-halo-spin {
+  to { rotate: 360deg; }
+}
+
+@keyframes ep-logo-float {
+  0%, 100% { translate: 0 0; }
+  50% { translate: 0 -4px; }
+}
+
+/* Account switcher: the avatar ring breathes; the row lifts on hover. */
+.app-shell .learner-switcher {
+  transition: transform 220ms ease, background 220ms ease, border-color 220ms ease;
+}
+
+.app-shell .learner-switcher .avatar {
+  animation: ep-avatar-ring 3.6s ease-in-out infinite;
+}
+
+.app-shell .learner-switcher:is(:hover, :focus-visible) {
+  border-color: rgb(39 185 199 / 45%);
+  background: rgb(255 255 255 / 10%);
+  transform: translateY(-2px);
+}
+
+@keyframes ep-avatar-ring {
+  0%, 100% { box-shadow: 0 0 0 0 rgb(39 185 199 / 0%); }
+  50% { box-shadow: 0 0 0 4px rgb(39 185 199 / 28%); }
+}
+
+/* Menu items: slide and glow on hover; the icon pops. */
+.app-shell .sidebar .nav-link {
+  transition: background 220ms ease, border-color 220ms ease, color 220ms ease, padding 220ms ease;
+}
+
+.app-shell .sidebar .nav-link .icon {
+  transition: transform 280ms cubic-bezier(0.34, 1.56, 0.64, 1), filter 220ms ease;
+}
+
+.app-shell .sidebar .nav-link:not(.active):is(:hover, :focus-visible) {
+  padding-left: 14px;
+}
+
+.app-shell .sidebar .nav-link:not(.active):is(:hover, :focus-visible) .icon {
+  filter: drop-shadow(0 0 6px currentColor);
+  transform: scale(1.15) rotate(-6deg);
+}
+
+/* Active item: a light sheen sweeps across its gradient, and its icon floats. */
+.app-shell .sidebar .nav-link.active {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.app-shell .sidebar .nav-link.active::after {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: linear-gradient(105deg, transparent 30%, rgb(255 255 255 / 26%) 50%, transparent 70%);
+  background-size: 250% 100%;
+  content: "";
+  animation: ep-nav-sheen 3.8s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.app-shell .sidebar .nav-link.active .icon {
+  animation: ep-nav-icon-float 2.8s ease-in-out infinite;
+}
+
+@keyframes ep-nav-sheen {
+  0% { background-position: 120% 0; }
+  60%, 100% { background-position: -40% 0; }
+}
+
+@keyframes ep-nav-icon-float {
+  0%, 100% { translate: 0 0; }
+  50% { translate: 0 -2px; }
+}
+
+/* Bottom account card: the same scrolling waves as the action cards. */
+.app-shell .sidebar .plan-card {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  transition: transform 260ms ease, box-shadow 260ms ease;
+}
+
+.app-shell .sidebar .plan-card::before,
+.app-shell .sidebar .plan-card::after {
+  position: absolute;
+  z-index: -1;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  background: #27b9c7;
+  content: "";
+  pointer-events: none;
+  -webkit-mask: var(--ep-wave-tile) 0 100% / 140px 100% repeat-x;
+  mask: var(--ep-wave-tile) 0 100% / 140px 100% repeat-x;
+}
+
+.app-shell .sidebar .plan-card::before {
+  height: 34px;
+  opacity: 0.16;
+  animation: ep-plan-wave 8s linear infinite;
+}
+
+.app-shell .sidebar .plan-card::after {
+  height: 22px;
+  background: #2868eb;
+  opacity: 0.3;
+  -webkit-mask-size: 200px 100%;
+  mask-size: 200px 100%;
+  animation: ep-plan-wave-wide 6s linear infinite reverse;
+}
+
+@keyframes ep-plan-wave {
+  to { -webkit-mask-position: 140px 100%; mask-position: 140px 100%; }
+}
+
+@keyframes ep-plan-wave-wide {
+  to { -webkit-mask-position: 200px 100%; mask-position: 200px 100%; }
+}
+
+.app-shell .sidebar .plan-card .plan-icon {
+  animation: ep-nav-icon-float 3.4s ease-in-out infinite;
+}
+
+.app-shell .sidebar .plan-card:hover {
+  box-shadow: 0 12px 26px rgb(4 14 32 / 45%);
+  transform: translateY(-3px);
+}
+
+.app-shell .sidebar .plan-card a .icon { transition: transform 240ms ease; }
+.app-shell .sidebar .plan-card a:is(:hover, :focus-visible) .icon { transform: translateX(4px); }
+
+/* Log out: the icon nudges outwards. */
+.app-shell .sidebar .logout-button .icon { transition: transform 240ms ease; }
+.app-shell .sidebar .logout-button:is(:hover, :focus-visible) .icon { transform: translateX(-3px); }
+
+@media (prefers-reduced-motion: reduce) {
+  .app-shell .sidebar > .brand::before,
+  .app-shell .sidebar .brand-logo,
+  .app-shell .learner-switcher,
+  .app-shell .learner-switcher .avatar,
+  .app-shell .sidebar .nav-link,
+  .app-shell .sidebar .nav-link .icon,
+  .app-shell .sidebar .nav-link.active::after,
+  .app-shell .sidebar .plan-card,
+  .app-shell .sidebar .plan-card::before,
+  .app-shell .sidebar .plan-card::after,
+  .app-shell .sidebar .plan-card .plan-icon,
+  .app-shell .sidebar :is(.plan-card a, .logout-button) .icon {
+    animation: none;
+    transition: none;
+  }
+
+  .app-shell .learner-switcher:is(:hover, :focus-visible),
+  .app-shell .sidebar .plan-card:hover { transform: none; }
+}

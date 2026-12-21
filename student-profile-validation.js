@@ -18,8 +18,11 @@ function calculateAge(dateOfBirth, today = new Date()) {
   return age;
 }
 
-function normalizeStudentProfile(input = {}) {
-  const dateOfBirth = normalizeDateOfBirth(input.dateOfBirth);
+// With { optional: true } every field may be left empty (My profile); filled-in
+// values are still validated.
+function normalizeStudentProfile(input = {}, { optional = false } = {}) {
+  const dateOfBirthInput = String(input.dateOfBirth || "").trim();
+  const dateOfBirth = optional && !dateOfBirthInput ? "" : normalizeDateOfBirth(dateOfBirthInput);
   const gender = String(input.gender || "").trim();
   const board = String(input.board || "").trim();
   const curriculum = String(input.curriculum || "").trim();
@@ -31,9 +34,10 @@ function normalizeStudentProfile(input = {}) {
     .filter(Boolean))];
   const leaderboardDisplayName = String(input.leaderboardDisplayName || "").trim();
   const leaderboardOptIn = input.leaderboardOptIn === "true";
-  if (!dateOfBirth || (gender && !["female", "male"].includes(gender))
-      || !board || board.length > 120 || !curriculum || curriculum.length > 120
-      || !grade || grade.length > 40 || academicYear.length > 20 || subjects.length < 1
+  if (dateOfBirth === null || (!optional && !dateOfBirth) || (gender && !["female", "male"].includes(gender))
+      || (!optional && (!board || !curriculum || !grade || subjects.length < 1))
+      || board.length > 120 || curriculum.length > 120
+      || grade.length > 40 || academicYear.length > 20
       || subjects.length > 20 || subjects.some((subject) => subject.length > 80)
       || (leaderboardOptIn && (leaderboardDisplayName.length < 2 || leaderboardDisplayName.length > 40))
       || leaderboardDisplayName.length > 40) {

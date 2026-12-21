@@ -10,7 +10,7 @@ const { pipeline } = require("stream/promises");
 const express = require("express");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const { Pool } = require("pg");
+const { Pool, types: pgTypes } = require("pg");
 const { WebSocketServer, WebSocket } = require("ws");
 const { createPool: createHomeSchoolPool } = require("./homeschool-service/database");
 const { GoogleCalendarSync } = require("./homeschool-service/google-calendar");
@@ -54,7 +54,6 @@ const {
 } = require("./educator-connection-validation");
 const {
   normalizeAccessRoleChange,
-  normalizeFinanceReconciliation,
   normalizeSafetyCaseDecision,
   normalizeSafetyReport,
 } = require("./operations-validation");
@@ -63,10 +62,20 @@ const {
   verifyBackup,
 } = require("./database-backup");
 const {
-  createJazzCashCheckout,
-  generateJazzCashTransactionRef,
-  verifyJazzCashCallback,
-} = require("./jazzcash");
+  normalizePlan,
+} = require("./plans-validation");
+const {
+  attachmentHeaderBytes,
+  attachmentNameMatchesType,
+  detectAttachmentType,
+  formatAttachmentLimit,
+  normalizeAttachmentName,
+} = require("./upload-validation");
+
+// Return DATE columns as plain "YYYY-MM-DD" text. By default pg turns them
+// into a Date at the server's local midnight, which JSON then shifts to the
+// previous day on servers east of UTC (for example Pakistan, UTC+5).
+pgTypes.setTypeParser(1082, (value) => value);
 
 const port = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === "production";
@@ -81,9 +90,9 @@ const sessionCookieName = isProduction ? "__Host-edupilot_session" : "edupilot_s
 const aiApiUrl = String(process.env.AI_API_URL || "https://api.openai.com/v1/chat/completions").trim();
 const aiModel = String(process.env.AI_MODEL || "gpt-4o-mini").trim();
 const aiApiKey = String(process.env.AI_API_KEY || "").trim();
-const publicPlanOffers = [
+const defaultPlanSeed = [
   {
-    id: "academy-core",
+    code: "academy-core",
     name: "Academy Core",
     description: "Lessons, guided practice, and learning plans.",
     amountPaisa: 150000,
@@ -91,7 +100,7 @@ const publicPlanOffers = [
     billingInterval: "monthly",
   },
   {
-    id: "live-learning",
+    code: "live-learning",
     name: "Live Learning",
     description: "Teacher-led live classes for connected learner batches up to 100 participants.",
     amountPaisa: 500000,
@@ -99,7 +108,7 @@ const publicPlanOffers = [
     billingInterval: "monthly",
   },
   {
-    id: "family-home-school",
+    code: "family-home-school",
     name: "Family Home School",
     description: "Parent-managed planning, portfolios, and home-learning support.",
     amountPaisa: 300000,
@@ -107,30 +116,48 @@ const publicPlanOffers = [
     billingInterval: "monthly",
   },
 ];
-const publicPlanOfferById = new Map(publicPlanOffers.map((offer) => [offer.id, offer]));
-const jazzcashPaymentInstructions = String(process.env.JAZZCASH_PAYMENT_INSTRUCTIONS || "").trim()
-  || "Local JazzCash sandbox checkout is unavailable until its credentials are configured. Contact Finance only about existing manually issued invoices; production checkout is disabled.";
 const contactEmailTo = String(process.env.CONTACT_EMAIL_TO || "").trim();
-const jazzcashCredentials = {
-  merchantId: String(process.env.JAZZCASH_MERCHANT_ID || "").trim(),
-  password: String(process.env.JAZZCASH_PASSWORD || "").trim(),
-  integritySalt: String(process.env.JAZZCASH_INTEGRITY_SALT || "").trim(),
-};
-const configuredJazzCashReturnUrl = String(process.env.JAZZCASH_RETURN_URL || "").trim();
-const jazzcashReturnUrl = configuredJazzCashReturnUrl
-  || `http://127.0.0.1:${port}/api/payments/jazzcash/return`;
-let jazzcashReturnUrlIsLocal = false;
-try {
-  const parsedJazzCashReturnUrl = new URL(jazzcashReturnUrl);
-  jazzcashReturnUrlIsLocal = parsedJazzCashReturnUrl.protocol === "http:"
-    && ["127.0.0.1", "localhost", "::1"].includes(parsedJazzCashReturnUrl.hostname)
-    && parsedJazzCashReturnUrl.pathname === "/api/payments/jazzcash/return";
-} catch {
-  jazzcashReturnUrlIsLocal = false;
+
+function planEffectiveAmountPaisa(plan) {
+  const onSale = plan.sale_amount_paisa != null
+    && (!plan.sale_ends_at || new Date(plan.sale_ends_at).getTime() > Date.now());
+  return onSale ? plan.sale_amount_paisa : plan.amount_paisa;
 }
-const jazzcashCheckoutEnabled = !isProduction
-  && jazzcashReturnUrlIsLocal
-  && Object.values(jazzcashCredentials).every(Boolean);
+
+function formatPlanForClient(plan) {
+  return {
+    id: plan.code,
+    code: plan.code,
+    name: plan.name,
+    description: plan.description,
+    features: Array.isArray(plan.features) ? plan.features : [],
+    amountPaisa: plan.amount_paisa,
+    saleAmountPaisa: plan.sale_amount_paisa,
+    saleEndsAt: plan.sale_ends_at,
+    effectiveAmountPaisa: planEffectiveAmountPaisa(plan),
+    currency: plan.currency,
+    billingInterval: plan.billing_interval,
+    isActive: plan.is_active,
+  };
+}
+
+async function getActivePlans() {
+  const result = await pool.query(
+    "SELECT * FROM plans WHERE is_active=true ORDER BY sort_order,id",
+  );
+  return result.rows.map(formatPlanForClient);
+}
+
+async function seedDefaultPlans() {
+  for (const [index, plan] of defaultPlanSeed.entries()) {
+    await pool.query(
+      `INSERT INTO plans(code,name,description,amount_paisa,currency,billing_interval,sort_order)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (code) DO NOTHING`,
+      [plan.code, plan.name, plan.description, plan.amountPaisa, plan.currency, plan.billingInterval, index],
+    );
+  }
+}
 
 function loadEducatorPiiEncryptionKey() {
   const configured = String(process.env.EDUCATOR_PII_ENCRYPTION_KEY || "").trim();
@@ -194,9 +221,6 @@ if (trustedProxy) {
     throw new Error("TRUST_PROXY must be a positive hop count or a list of trusted IP addresses/CIDRs.");
   }
 }
-if (process.env.PAYMENT_WEBHOOK_SECRET && process.env.PAYMENT_WEBHOOK_SECRET.length < 32) {
-  throw new Error("PAYMENT_WEBHOOK_SECRET must be at least 32 characters.");
-}
 const configuredAiUrl = new URL(aiApiUrl);
 const aiLoopbackHosts = ["localhost", "127.0.0.1", "[::1]"];
 if (!["https:", "http:"].includes(configuredAiUrl.protocol) ||
@@ -228,9 +252,6 @@ fs.mkdirSync(liveRecordingDirectory, { recursive: true });
 const app = express();
 app.use(express.json({
   limit: "2mb",
-  verify: (req, res, buffer) => {
-    req.rawBody = Buffer.from(buffer);
-  },
 }));
 app.use(helmet({
   contentSecurityPolicy: isProduction ? {
@@ -258,7 +279,7 @@ if (trustedProxy) {
   }
 }
 app.use("/api", (req, res, next) => {
-  if (["GET", "HEAD", "OPTIONS"].includes(req.method) || req.path === "/payments/provider-event") {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) {
     return next();
   }
   const origin = req.get("Origin");
@@ -277,6 +298,12 @@ app.use("/api/auth", rateLimit({
   limit: 30,
   standardHeaders: "draft-7",
   legacyHeaders: false,
+  // Throttle sign-in, sign-up, recovery and password checks. Reading your own
+  // account and editing My profile details or photo are not throttled here.
+  skip: (req) => req.method === "GET"
+    || (req.path === "/my-profile" && req.method === "PUT")
+    || (req.path === "/my-profile/details" && req.method === "DELETE")
+    || req.path === "/profile/photo",
 }));
 app.use("/api/ai", rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -299,6 +326,18 @@ const notificationSendLimiter = rateLimit({
 const syllabusUploadLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
   limit: 10,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+});
+const profilePhotoLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 20,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+});
+const attachmentUploadLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 40,
   standardHeaders: "draft-7",
   legacyHeaders: false,
 });
@@ -458,11 +497,7 @@ CREATE TABLE IF NOT EXISTS invoices (
   plan_code TEXT,
   amount_paisa INTEGER NOT NULL CHECK (amount_paisa >= 0),
   currency TEXT NOT NULL DEFAULT 'PKR',
-  status TEXT NOT NULL CHECK (status IN ('pending_manual','pending_online','paid_manual','paid_online','failed_online','refunded','cancelled','void')),
-  manual_reference TEXT,
-  payment_reference TEXT,
-  provider_transaction_ref TEXT,
-  provider_response_code TEXT,
+  status TEXT NOT NULL CHECK (status IN ('pending_manual','paid_manual','refunded','cancelled','void')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -490,17 +525,6 @@ CREATE TABLE IF NOT EXISTS refund_requests (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE TABLE IF NOT EXISTS finance_reconciliation_reviews (
-  id BIGSERIAL PRIMARY KEY,
-  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
-  invoice_id INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
-  reviewer_id INTEGER NOT NULL REFERENCES users(id),
-  decision TEXT NOT NULL CHECK (decision IN ('matched','unmatched','needs_follow_up')),
-  note TEXT NOT NULL CHECK (length(note) BETWEEN 1 AND 1000),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_finance_reconciliation_invoice
-  ON finance_reconciliation_reviews(tenant_id,invoice_id,created_at DESC);
 CREATE TABLE IF NOT EXISTS learning_evidence (
   id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1214,6 +1238,45 @@ CREATE TABLE IF NOT EXISTS uploads (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE uploads ALTER COLUMN size_bytes TYPE BIGINT;
+CREATE TABLE IF NOT EXISTS support_request_messages (
+  id BIGSERIAL PRIMARY KEY,
+  request_id BIGINT NOT NULL REFERENCES support_requests(id) ON DELETE CASCADE,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  author_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  author_role TEXT NOT NULL CHECK (author_role IN ('requester','staff')),
+  message TEXT NOT NULL CHECK (char_length(message) BETWEEN 1 AND 2000),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_support_request_messages_request
+  ON support_request_messages(request_id,created_at);
+INSERT INTO support_request_messages(request_id,tenant_id,author_id,author_role,message,created_at)
+SELECT r.id,r.tenant_id,r.responded_by,'staff',LEFT(r.staff_response,2000),r.updated_at
+FROM support_requests r
+WHERE COALESCE(r.staff_response,'')<>''
+  AND NOT EXISTS (SELECT 1 FROM support_request_messages m WHERE m.request_id=r.id);
+CREATE TABLE IF NOT EXISTS support_request_files (
+  request_id BIGINT NOT NULL REFERENCES support_requests(id) ON DELETE CASCADE,
+  upload_id INTEGER NOT NULL UNIQUE REFERENCES uploads(id) ON DELETE CASCADE,
+  uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (request_id,upload_id)
+);
+CREATE TABLE IF NOT EXISTS plans (
+  id SERIAL PRIMARY KEY,
+  code TEXT UNIQUE NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  features JSONB NOT NULL DEFAULT '[]'::jsonb,
+  amount_paisa INTEGER NOT NULL CHECK (amount_paisa >= 0),
+  sale_amount_paisa INTEGER CHECK (sale_amount_paisa IS NULL OR sale_amount_paisa < amount_paisa),
+  sale_ends_at TIMESTAMPTZ,
+  currency TEXT NOT NULL DEFAULT 'PKR',
+  billing_interval TEXT NOT NULL DEFAULT 'monthly' CHECK (billing_interval IN ('monthly','yearly')),
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 CREATE TABLE IF NOT EXISTS family_curriculum_selections (
   id UUID PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -1271,6 +1334,15 @@ CREATE INDEX IF NOT EXISTS idx_student_profile_certificates_student
 ALTER TABLE curriculum_catalog_entries
   ADD COLUMN IF NOT EXISTS source_upload_id INTEGER REFERENCES uploads(id) ON DELETE SET NULL;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_photo_upload_id INTEGER REFERENCES uploads(id);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS personal_profile JSONB NOT NULL DEFAULT '{}'::jsonb;
+CREATE TABLE IF NOT EXISTS email_change_requests (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  new_email TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 CREATE TABLE IF NOT EXISTS content_intake_items (
   id UUID PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -1613,16 +1685,6 @@ CREATE TABLE IF NOT EXISTS tenant_memberships (
   role TEXT NOT NULL,
   UNIQUE(tenant_id,user_id)
 );
-CREATE TABLE IF NOT EXISTS payment_events (
-  id SERIAL PRIMARY KEY,
-  provider TEXT NOT NULL,
-  provider_event_id TEXT NOT NULL,
-  invoice_id INTEGER REFERENCES invoices(id),
-  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-  processed BOOLEAN NOT NULL DEFAULT false,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE(provider,provider_event_id)
-);
 CREATE TABLE IF NOT EXISTS notification_deliveries (
   id SERIAL PRIMARY KEY,
   notification_id INTEGER REFERENCES notifications(id) ON DELETE CASCADE,
@@ -1676,14 +1738,11 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
     ALTER TABLE users ADD COLUMN IF NOT EXISTS account_approval_status TEXT NOT NULL DEFAULT 'approved';
     ALTER TABLE users ADD COLUMN IF NOT EXISTS educator_approval_status TEXT NOT NULL DEFAULT 'approved';
     ALTER TABLE invoices ADD COLUMN IF NOT EXISTS plan_code TEXT;
-    ALTER TABLE invoices ADD COLUMN IF NOT EXISTS payment_reference TEXT;
-    ALTER TABLE invoices ADD COLUMN IF NOT EXISTS provider_transaction_ref TEXT;
-    ALTER TABLE invoices ADD COLUMN IF NOT EXISTS provider_response_code TEXT;
+    UPDATE invoices SET status='paid_manual' WHERE status='paid_online';
+    UPDATE invoices SET status='cancelled' WHERE status IN ('pending_online','failed_online');
     ALTER TABLE invoices DROP CONSTRAINT IF EXISTS invoices_status_check;
     ALTER TABLE invoices ADD CONSTRAINT invoices_status_check
-      CHECK (status IN ('pending_manual','pending_online','paid_manual','paid_online','failed_online','refunded','cancelled','void'));
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_provider_transaction_ref
-      ON invoices(provider_transaction_ref) WHERE provider_transaction_ref IS NOT NULL;
+      CHECK (status IN ('pending_manual','paid_manual','refunded','cancelled','void'));
     ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS active_role TEXT;
     ALTER TABLE educator_applications ADD COLUMN IF NOT EXISTS educator_id_upload_id INTEGER REFERENCES uploads(id);
     ALTER TABLE educator_applications ADD COLUMN IF NOT EXISTS profile_photo_upload_id INTEGER REFERENCES uploads(id);
@@ -1748,6 +1807,13 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
       CHECK (status IN ('pending_verification','profile_incomplete','pending_phone_verification','pending_review','approved','rejected'));
     UPDATE users SET account_approval_status='approved'
       WHERE role IN ('parent','student') AND account_approval_status='pending_review';
+    -- Learner accounts created by a parent no longer need email verification.
+    UPDATE users u SET account_approval_status='approved'
+      FROM family_account_applications a
+      WHERE a.user_id=u.id AND a.role='student' AND a.guardian_id IS NOT NULL
+        AND a.status='pending_verification' AND u.account_approval_status='pending_verification';
+    UPDATE family_account_applications SET status='approved',updated_at=NOW()
+      WHERE role='student' AND guardian_id IS NOT NULL AND status='pending_verification';
     UPDATE family_account_applications SET status='approved',updated_at=NOW()
       WHERE role IN ('parent','student') AND status='pending_review';
     CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_e164_unique
@@ -1775,9 +1841,29 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
       ALTER COLUMN authorization_document_upload_id DROP NOT NULL;
   `);
   await seedPublicCurriculumReferences();
+  await seedDefaultPlans();
+  // Profile details became optional (2026-12-21): accounts that already
+  // verified their email but stopped at a profile or phone step are activated.
+  await pool.query(`
+    UPDATE family_account_applications SET status='approved',updated_at=NOW()
+    WHERE status IN ('profile_incomplete','pending_phone_verification');
+    UPDATE users SET account_approval_status='approved'
+    WHERE account_approval_status IN ('profile_incomplete','pending_phone_verification')
+      AND email_verified_at IS NOT NULL;
+    UPDATE educator_applications SET status='approved',updated_at=NOW()
+    WHERE status IN ('profile_incomplete','pending_phone_verification');
+    UPDATE users SET educator_approval_status='approved'
+    WHERE educator_approval_status IN ('profile_incomplete','pending_phone_verification')
+      AND email_verified_at IS NOT NULL;
+  `);
+  // Retired client stores that only ever held fictional demo records.
+  await pool.query("DELETE FROM app_state WHERE key IN ('edupilotParentDemo','edupilotAssessmentDemo')");
+  await pool.query("UPDATE users SET is_demo=false WHERE is_demo=true");
   await pool.query(
-    "UPDATE users SET is_demo=true WHERE lower(email)=ANY($1::text[]) AND is_demo=false",
-    [demoAccountEmails],
+    "DELETE FROM users WHERE email IN ('admin@academy.demo','content@academy.demo','finance@academy.demo')",
+  );
+  await pool.query(
+    "UPDATE users SET role='system' WHERE role IN ('admin','finance','content') AND is_demo=false",
   );
   if (!isProduction) {
     await seedUsers();
@@ -1793,34 +1879,20 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
   `);
 }
 
-const demoAccountEmails = [
-  "ayaan@student.demo",
-  "guardian@family.demo",
-  "ahmed@teacher.demo",
-  "sara@tutor.demo",
-  "admin@academy.demo",
-  "content@academy.demo",
-  "finance@academy.demo",
-  "system@academy.demo",
-];
-
 async function seedUsers() {
   const seed = [
     ["Student", "ayaan@student.demo", "Learn123!", "student"],
     ["Parent / Guardian", "guardian@family.demo", "Family123!", "parent"],
     ["Ahmed Teacher", "ahmed@teacher.demo", "Teach123!", "teacher"],
     ["Sara Tutor", "sara@tutor.demo", "Tutor123!", "tutor"],
-    ["Academy Admin", "admin@academy.demo", "Admin123!", "admin"],
-    ["Content Expert", "content@academy.demo", "Content123!", "content"],
-    ["Finance Admin", "finance@academy.demo", "Finance123!", "finance"],
-    ["System Admin", "system@academy.demo", "System123!", "system"],
+    ["Super Admin", "system@academy.demo", "System123!", "system"],
   ];
   for (const [name, email, password, role] of seed) {
     const hash = await bcrypt.hash(password, 10);
     await pool.query(
       `INSERT INTO users(name,email,password_hash,role,is_demo)
-       VALUES ($1,$2,$3,$4,true)
-       ON CONFLICT (email) DO UPDATE SET name=EXCLUDED.name, role=EXCLUDED.role, is_demo=true`,
+       VALUES ($1,$2,$3,$4,false)
+       ON CONFLICT (email) DO UPDATE SET name=EXCLUDED.name, role=EXCLUDED.role, is_demo=false`,
       [name, email, hash, role],
     );
   }
@@ -2135,7 +2207,13 @@ async function seedLearningResources() {
   }
 }
 
-async function issueToken(user, activeRole = user.role) {
+// "Keep me signed in" sessions last 30 days; other sessions last 12 hours and
+// use a browser-session cookie that is cleared when the browser closes.
+const sessionHours = 12;
+const rememberedSessionHours = 30 * 24;
+
+async function issueToken(user, activeRole = user.role, remember = false) {
+  const hours = remember ? rememberedSessionHours : sessionHours;
   const token = jwt.sign(
     { sub: user.id, tenant: user.tenant_id },
     jwtSecret,
@@ -2143,14 +2221,14 @@ async function issueToken(user, activeRole = user.role) {
       algorithm: "HS256",
       audience: "edupilot-api",
       issuer: "edupilot",
-      expiresIn: "12h",
+      expiresIn: `${hours}h`,
       jwtid: crypto.randomUUID(),
     },
   );
   await pool.query("DELETE FROM user_sessions WHERE expires_at<=NOW()");
   await pool.query(
-    "INSERT INTO user_sessions(user_id,token_hash,active_role,expires_at) VALUES ($1,$2,$3,NOW()+INTERVAL '12 hours')",
-    [user.id, crypto.createHash("sha256").update(token).digest("hex"), activeRole],
+    "INSERT INTO user_sessions(user_id,token_hash,active_role,expires_at) VALUES ($1,$2,$3,NOW()+make_interval(hours => $4))",
+    [user.id, crypto.createHash("sha256").update(token).digest("hex"), activeRole, hours],
   );
   return token;
 }
@@ -2828,14 +2906,17 @@ function getSessionToken(headers) {
   return cookie ? cookie.slice(sessionCookieName.length + 1) : null;
 }
 
-function setSessionCookie(res, token, maxAge = 12 * 60 * 60) {
-  const cookie = `${sessionCookieName}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${isProduction ? "; Secure" : ""}`;
+// maxAge null sets a browser-session cookie; 0 clears the cookie.
+function setSessionCookie(res, token, maxAge = sessionHours * 60 * 60) {
+  const lifetime = maxAge === null ? "" : `; Max-Age=${maxAge}`;
+  const cookie = `${sessionCookieName}=${token}; Path=/; HttpOnly; SameSite=Strict${lifetime}${isProduction ? "; Secure" : ""}`;
   res.append("Set-Cookie", cookie);
 }
 
 async function sendAuthenticatedSession(req, res, user) {
   const activeRole = user.role;
-  const token = await issueToken(user, activeRole);
+  const remember = req.body?.remember === true;
+  const token = await issueToken(user, activeRole, remember);
   const sessionUser = {
     ...user,
     role: activeRole,
@@ -2845,7 +2926,7 @@ async function sendAuthenticatedSession(req, res, user) {
   if (req.get("X-EduPilot-Auth-Mode") === "bearer") {
     return res.json({ token, user: sessionUser });
   }
-  setSessionCookie(res, token);
+  setSessionCookie(res, token, remember ? rememberedSessionHours * 60 * 60 : null);
   return res.json({ user: sessionUser });
 }
 
@@ -2899,7 +2980,9 @@ async function authenticate(req, res, next) {
 
 function requireRole(...roles) {
   return (req, res, next) => {
-    if (!roles.includes(req.user.role)) return res.status(403).json({ error: "This role cannot perform this action." });
+    if (req.user.role !== "system" && !roles.includes(req.user.role)) {
+      return res.status(403).json({ error: "This role cannot perform this action." });
+    }
     next();
   };
 }
@@ -3249,58 +3332,6 @@ const providers = {
   ai: { complete: requestAiCompletion },
 };
 
-app.post("/api/auth/signup", async (req, res) => {
-  const name = String(req.body.name || "").trim();
-  const email = String(req.body.email || "").trim().toLowerCase();
-  const password = String(req.body.password || "");
-  const role = String(req.body.role || "");
-  if (!name || name.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
-    || email.length > 254 || password.length < 8) {
-    return res.status(400).json({ error: "Name, valid email, and an 8-character password are required." });
-  }
-  if (req.body.termsAccepted !== true) {
-    return res.status(400).json({ error: "Accept the Terms and Privacy Policy to create an account." });
-  }
-  const allowed = ["parent", "teacher", "tutor"];
-  if (!allowed.includes(role)) return res.status(400).json({ error: "Only parent, teacher, or tutor signup is allowed." });
-  if (role === "parent") {
-    return res.status(400).json({ error: "Parent accounts must be created through the parent signup flow and verified by email." });
-  }
-  if (role !== "parent") {
-    return res.status(400).json({ error: "Teacher and tutor accounts must be created through the educator signup flow and verified by email." });
-  }
-  const secondaryRole = req.body.dualEducator === true
-    ? role === "teacher" ? "tutor" : role === "tutor" ? "teacher" : null
-    : null;
-  const client = await pool.connect();
-  try {
-    const hash = await bcrypt.hash(password, 10);
-    await client.query("BEGIN");
-    const tenant = isProduction
-      ? await client.query("INSERT INTO tenants(name) VALUES ($1) RETURNING id", [`${name.trim()}'s workspace`])
-      : { rows: [{ id: 1 }] };
-    const result = await client.query(
-      "INSERT INTO users(name,email,password_hash,role,secondary_role,tenant_id,is_demo,terms_accepted_at) VALUES ($1,$2,$3,$4,$5,$6,false,NOW()) RETURNING id,name,email,role,secondary_role,tenant_id",
-      [name, email, hash, role, secondaryRole, tenant.rows[0].id],
-    );
-    const user = result.rows[0];
-    await client.query(
-      "INSERT INTO tenant_memberships(tenant_id,user_id,role) VALUES ($1,$2,$3)",
-      [user.tenant_id, user.id, user.role],
-    );
-    await client.query("COMMIT");
-    await audit({ user }, "account.signup", "user", String(user.id), { role });
-    res.status(201);
-    await sendAuthenticatedSession(req, res, user);
-  } catch (error) {
-    await client.query("ROLLBACK");
-    if (error.code === "23505") return res.status(409).json({ error: "An account with this email already exists." });
-    throw error;
-  } finally {
-    client.release();
-  }
-});
-
 app.post("/api/auth/account-applications", async (req, res) => {
   const name = String(req.body.name || "").trim();
   const email = String(req.body.email || "").trim().toLowerCase();
@@ -3438,12 +3469,13 @@ app.post("/api/auth/account-applications/:applicationId/verify", async (req, res
       "UPDATE family_account_verification_codes SET verified_at=NOW() WHERE application_id=$1 AND channel='email'",
       [applicationId],
     );
+    // Profile details are optional: a verified email activates the account.
     await client.query(
-      "UPDATE family_account_applications SET status='profile_incomplete',updated_at=NOW() WHERE id=$1",
+      "UPDATE family_account_applications SET status='approved',updated_at=NOW() WHERE id=$1",
       [applicationId],
     );
     await client.query(
-      "UPDATE users SET email_verified_at=NOW(),account_approval_status='profile_incomplete' WHERE id=$1",
+      "UPDATE users SET email_verified_at=NOW(),account_approval_status='approved' WHERE id=$1",
       [application.user_id],
     );
     await client.query("COMMIT");
@@ -3463,8 +3495,8 @@ app.post("/api/auth/account-applications/:applicationId/verify", async (req, res
   if (application.guardian_id) broadcast({ type: "family-link-updated", userId: application.guardian_id });
   res.json({
     role: application.role,
-    status: "profile_incomplete",
-    message: "Email verified. Sign in to complete your profile and activate your account.",
+    status: "approved",
+    message: "Email verified. Your account is active; sign in to continue. Profile details are optional.",
   });
 });
 
@@ -4677,6 +4709,73 @@ app.patch("/api/access/users/:userId/status", authenticate, requireRole("admin",
   res.json({ user: { id: targetId, is_active: isActive }, message: `Account ${isActive ? "activated" : "deactivated"}.` });
 });
 
+app.get("/api/admin/applicants", authenticate, requireRole("system"), async (req, res) => {
+  if (req.user.is_demo) return res.status(403).json({ error: "Real administrator access is required." });
+  const systemWide = true;
+  const [parents, students, educators] = await Promise.all([
+    pool.query(
+      `SELECT id,name,email,account_approval_status AS status,is_active AS "isActive",created_at AS "createdAt"
+       FROM users WHERE role='parent' AND is_demo=false AND ($1::boolean OR tenant_id=$2)
+       ORDER BY created_at DESC LIMIT 300`,
+      [systemWide, req.user.tenant_id],
+    ),
+    pool.query(
+      `SELECT u.id,u.name,u.email,u.account_approval_status AS status,u.is_active AS "isActive",
+              u.created_at AS "createdAt",fl.guardian_id AS "guardianId"
+       FROM users u LEFT JOIN family_links fl ON fl.learner_id=u.id AND fl.revoked_at IS NULL
+       WHERE u.role='student' AND u.is_demo=false AND ($1::boolean OR u.tenant_id=$2)
+       ORDER BY u.created_at DESC LIMIT 300`,
+      [systemWide, req.user.tenant_id],
+    ),
+    pool.query(
+      `SELECT u.id,u.name,u.email,u.role,u.educator_approval_status AS status,u.is_active AS "isActive",
+              u.created_at AS "createdAt",e.qualification,e.institution,
+              e.subject_specialization AS "subjectSpecialization"
+       FROM users u LEFT JOIN educator_applications e ON e.user_id=u.id
+       WHERE u.role IN ('teacher','tutor') AND u.is_demo=false AND ($1::boolean OR u.tenant_id=$2)
+       ORDER BY u.created_at DESC LIMIT 300`,
+      [systemWide, req.user.tenant_id],
+    ),
+  ]);
+  const childrenByGuardian = new Map();
+  for (const student of students.rows) {
+    if (!student.guardianId) continue;
+    if (!childrenByGuardian.has(student.guardianId)) childrenByGuardian.set(student.guardianId, []);
+    childrenByGuardian.get(student.guardianId).push(student);
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({
+    parents: parents.rows.map((parent) => ({
+      ...parent,
+      children: childrenByGuardian.get(parent.id) || [],
+    })),
+    students: students.rows,
+    educators: educators.rows,
+  });
+});
+
+app.post("/api/admin/users/:userId/message", authenticate, requireRole("system"), async (req, res) => {
+  if (req.user.is_demo) return res.status(403).json({ error: "Demo accounts cannot send messages." });
+  const targetId = Number(req.params.userId);
+  const title = String(req.body.title || "").trim();
+  const body = String(req.body.body || "").trim();
+  if (!Number.isSafeInteger(targetId) || targetId < 1 || !title || title.length > 120 || !body || body.length > 2000) {
+    return res.status(400).json({ error: "Enter a title (max 120 characters) and a message (max 2000 characters)." });
+  }
+  const target = await pool.query(
+    "SELECT id FROM users WHERE id=$1 AND role<>'system' AND is_demo=false",
+    [targetId],
+  );
+  if (!target.rowCount) return res.status(404).json({ error: "Account not found." });
+  const notification = await pool.query(
+    "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+    [targetId, title, body],
+  );
+  await audit(req, "user.message", "user", String(targetId), { title });
+  broadcast({ type: "notification", userId: targetId, notification: notification.rows[0] });
+  res.status(201).json({ notification: notification.rows[0], message: "Message sent." });
+});
+
 app.post("/api/auth/educator-applications/:applicationId/verify", async (req, res) => {
   const applicationId = String(req.params.applicationId || "");
   if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid educator application." });
@@ -4727,13 +4826,14 @@ app.post("/api/auth/educator-applications/:applicationId/verify", async (req, re
       "UPDATE educator_verification_codes SET verified_at=NOW() WHERE application_id=$1 AND channel='email'",
       [applicationId],
     );
+    // Profile details are optional: a verified email activates the account.
     user = await client.query(
-      `UPDATE users SET email_verified_at=NOW(),educator_approval_status='profile_incomplete'
+      `UPDATE users SET email_verified_at=NOW(),educator_approval_status='approved'
        WHERE id=$1 RETURNING id,name,email,role,tenant_id`,
       [application.rows[0].user_id],
     );
     await client.query(
-      "UPDATE educator_applications SET status='profile_incomplete',updated_at=NOW() WHERE id=$1",
+      "UPDATE educator_applications SET status='approved',updated_at=NOW() WHERE id=$1",
       [applicationId],
     );
     await client.query("COMMIT");
@@ -4745,8 +4845,8 @@ app.post("/api/auth/educator-applications/:applicationId/verify", async (req, re
   }
   await audit({ user: user.rows[0] }, "educator.application.email_verified", "educator_application", applicationId);
   res.json({
-    status: "profile_incomplete",
-    message: "Email verified. Sign in to complete your educator profile before accessing the dashboard.",
+    status: "approved",
+    message: "Email verified. Your educator account is active; sign in to continue. Profile details are optional.",
   });
 });
 
@@ -4807,14 +4907,6 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
   const nationalId = String(req.body.nationalId || "").trim();
   const references = String(req.body.references || "").trim();
   const referencesConsent = req.body.referencesConsent === "true";
-  const accountHolderName = String(req.body.accountHolderName || "").trim();
-  const bankName = String(req.body.bankName || "").trim();
-  const bankCountry = String(req.body.bankCountry || "").trim();
-  const payoutAccount = String(req.body.payoutAccount || "").trim();
-  const routingCode = String(req.body.routingCode || "").trim();
-  const swiftBic = String(req.body.swiftBic || "").trim().toUpperCase();
-  const payoutCurrency = String(req.body.payoutCurrency || "").trim().toUpperCase();
-  const payoutConsent = req.body.payoutConsent === "true";
   const textFieldsAreValid = displayName.length <= 100
     && professionalTitle.length <= 120
     && bio.length <= 1500
@@ -4835,14 +4927,7 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     })())
     && (!certificateExpiry || /^\d{4}-\d{2}-\d{2}$/.test(certificateExpiry));
   const sensitiveFieldsAreValid = (!nationalId || /^[A-Za-z0-9 -]{5,32}$/.test(nationalId))
-    && references.length <= 2000
-    && accountHolderName.length <= 120
-    && bankName.length <= 120
-    && bankCountry.length <= 80
-    && (!payoutAccount || (payoutAccount.length >= 5 && payoutAccount.length <= 64))
-    && routingCode.length <= 40 && /^[A-Z0-9 -]*$/.test(routingCode)
-    && swiftBic.length <= 11 && /^[A-Z0-9]*$/.test(swiftBic)
-    && (!payoutCurrency || /^[A-Z]{3}$/.test(payoutCurrency));
+    && references.length <= 2000;
   if (req.body.detailsConfirmed !== "true") {
     return invalid(400, "Confirm that your educator profile information is accurate.");
   }
@@ -4886,8 +4971,9 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     contactPhone: phone, displayName, professionalTitle, bio, city, timezone, certifications, previousRoles,
     previousInstitutions, teachingLanguages, gradeLevels, curriculumExperience,
     teachingMode, availability, classSizePreference, hourlyRate, rateCurrency,
-    awardsPublications, portfolioUrl, certificateExpiry, referencesConsent, payoutConsent,
+    awardsPublications, portfolioUrl, certificateExpiry, referencesConsent,
   };
+  const nextStatus = "approved";
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -4904,23 +4990,17 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     const existingSensitive = pending.rows[0].sensitive_details_encrypted
       ? decryptEducatorSensitiveDetails(pending.rows[0].sensitive_details_encrypted)
       : {};
-    const submittedSensitive = {
-      nationalId, references, accountHolderName, bankName, bankCountry,
-      payoutAccount, routingCode, swiftBic, payoutCurrency,
-    };
+    const submittedSensitive = { nationalId, references };
     const mergedSensitive = Object.fromEntries(
       Object.entries(submittedSensitive).map(([key, value]) => [key, value || existingSensitive[key] || ""]),
     );
-    const nextStatus = pending.rows[0].status === "approved" ? "approved" : "pending_review";
     await client.query(
       `UPDATE educator_applications SET teacher_registration_id=$1,qualification=$2,institution=$3,
          subject_specialization=$4,experience_years=$5,profile_photo_upload_id=NULL,educator_id_upload_id=NULL,
          qualification_upload_id=NULL,identity_document_upload_id=NULL,background_check_upload_id=NULL,
          professional_profile=$6::jsonb,sensitive_details_encrypted=$7,
          profile_submitted_at=NOW(),profile_confirmed_at=CASE WHEN $8::boolean THEN NOW() ELSE NULL END,
-         status=$9,review_note=CASE WHEN $9='pending_review' THEN NULL ELSE review_note END,
-         reviewed_by=CASE WHEN $9='pending_review' THEN NULL ELSE reviewed_by END,
-         reviewed_at=CASE WHEN $9='pending_review' THEN NULL ELSE reviewed_at END,
+         status=$9,review_note=NULL,reviewed_by=NULL,reviewed_at=NULL,
          updated_at=NOW()
        WHERE id=$10 AND user_id=$11`,
       [registrationId || null, qualification || null, institution || null, subject || null,
@@ -4944,9 +5024,7 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
   res.status(201).json({
     applicationId,
     status: nextStatus,
-    message: nextStatus === "approved"
-      ? "Your educator profile was updated."
-      : "Your profile is complete and has been submitted for administrator approval.",
+    message: "Your educator profile is complete and your account is active.",
   });
 });
 
@@ -4958,7 +5036,7 @@ app.post("/api/auth/educator-applications/:applicationId/resubmit", authenticate
     await client.query("BEGIN");
     const updated = await client.query(
       `UPDATE educator_applications
-       SET status='pending_review',review_note=NULL,reviewed_by=NULL,reviewed_at=NULL,updated_at=NOW()
+       SET status='approved',review_note=NULL,reviewed_by=NULL,reviewed_at=NULL,updated_at=NOW()
        WHERE id=$1 AND user_id=$2 AND tenant_id=$3 AND status='rejected'
          AND profile_submitted_at IS NOT NULL
        RETURNING id`,
@@ -4969,7 +5047,7 @@ app.post("/api/auth/educator-applications/:applicationId/resubmit", authenticate
       return res.status(409).json({ error: "A rejected completed educator profile was not found." });
     }
     await client.query(
-      "UPDATE users SET educator_approval_status='pending_review' WHERE id=$1",
+      "UPDATE users SET educator_approval_status='approved' WHERE id=$1",
       [req.user.id],
     );
     await client.query("COMMIT");
@@ -4980,7 +5058,7 @@ app.post("/api/auth/educator-applications/:applicationId/resubmit", authenticate
     client.release();
   }
   await audit(req, "educator.application.resubmitted", "educator_application", applicationId);
-  res.json({ status: "pending_review", message: "Your educator profile has been resubmitted for administrator review." });
+  res.json({ status: "approved", message: "Your educator profile has been resubmitted and your account is active." });
 });
 
 app.post("/api/auth/educator-applications/:applicationId/verify-phone", authenticate, async (req, res) => {
@@ -5034,11 +5112,11 @@ app.post("/api/auth/educator-applications/:applicationId/verify-phone", authenti
       [applicationId],
     );
     await client.query(
-      "UPDATE educator_applications SET status='pending_review',updated_at=NOW() WHERE id=$1",
+      "UPDATE educator_applications SET status='approved',updated_at=NOW() WHERE id=$1",
       [applicationId],
     );
     await client.query(
-      "UPDATE users SET phone_verified_at=NOW(),educator_approval_status='pending_review' WHERE id=$1",
+      "UPDATE users SET phone_verified_at=NOW(),educator_approval_status='approved' WHERE id=$1",
       [req.user.id],
     );
     await client.query("COMMIT");
@@ -5050,8 +5128,8 @@ app.post("/api/auth/educator-applications/:applicationId/verify-phone", authenti
   }
   await audit(req, "educator.profile.phone_verified", "educator_application", applicationId);
   res.json({
-    status: "pending_review",
-    message: "Phone verified. Your educator profile is awaiting administrator approval.",
+    status: "approved",
+    message: "Phone verified. Your educator account is active.",
   });
 });
 
@@ -5571,6 +5649,469 @@ app.post("/api/auth/change-password", authenticate, async (req, res) => {
   res.json({ message: "Password changed. Sign in again with your new password." });
 });
 
+// ---- My profile: optional personal details, profile photo, email change ----
+
+const personalProfileFields = {
+  phone: 30, city: 120, country: 80, timezone: 80, address: 240, bio: 1500,
+};
+const personalProfileGenders = new Set(["", "female", "male", "other", "prefer_not_to_say"]);
+const personalProfileLanguages = new Set(["", "English", "Urdu"]);
+
+// Every personal field is optional. Returns null when a value is invalid.
+function normalizePersonalProfile(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const profile = {};
+  for (const [field, maxLength] of Object.entries(personalProfileFields)) {
+    const value = String(input[field] ?? "").trim();
+    if (value.length > maxLength) return null;
+    profile[field] = value;
+  }
+  if (profile.phone && !/^\+?[0-9 ()-]{5,30}$/.test(profile.phone)) return null;
+  const dateOfBirth = String(input.dateOfBirth ?? "").trim();
+  if (dateOfBirth) {
+    const parsed = new Date(`${dateOfBirth}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth) || Number.isNaN(parsed.getTime())
+        || parsed.toISOString().slice(0, 10) !== dateOfBirth
+        || parsed.getTime() > Date.now() || parsed.getUTCFullYear() < 1900) return null;
+  }
+  profile.dateOfBirth = dateOfBirth;
+  profile.gender = String(input.gender ?? "").trim();
+  profile.preferredLanguage = String(input.preferredLanguage ?? "").trim();
+  if (!personalProfileGenders.has(profile.gender) || !personalProfileLanguages.has(profile.preferredLanguage)) return null;
+  return profile;
+}
+
+app.get("/api/auth/my-profile", authenticate, async (req, res) => {
+  const [userResult, familyResult, educatorResult, preferencesResult, emailChangeResult] = await Promise.all([
+    pool.query(
+      `SELECT id,name,email,role AS primary_role,secondary_role,created_at,email_verified_at,
+              personal_profile,(profile_photo_upload_id IS NOT NULL) AS has_profile_photo,
+              profile_photo_upload_id AS profile_photo_version
+       FROM users WHERE id=$1 AND tenant_id=$2`,
+      [req.user.id, req.user.tenant_id],
+    ),
+    pool.query("SELECT id,role,profile FROM family_account_applications WHERE user_id=$1 AND tenant_id=$2", [req.user.id, req.user.tenant_id]),
+    pool.query(
+      `SELECT id,status,qualification,institution,subject_specialization,experience_years,professional_profile
+       FROM educator_applications WHERE user_id=$1 AND tenant_id=$2`,
+      [req.user.id, req.user.tenant_id],
+    ),
+    pool.query("SELECT value FROM app_state WHERE user_id=$1 AND tenant_id=$2 AND key='accountProfile'", [req.user.id, req.user.tenant_id]),
+    pool.query("SELECT new_email,expires_at FROM email_change_requests WHERE user_id=$1 AND expires_at>NOW()", [req.user.id]),
+  ]);
+  if (!userResult.rowCount) return res.status(404).json({ error: "Account not found." });
+  const user = userResult.rows[0];
+  const familyProfile = familyResult.rows[0]?.profile || {};
+  const educator = educatorResult.rows[0] || null;
+  const professional = educator?.professional_profile || {};
+  const saved = user.personal_profile || {};
+  // Until the person saves My profile once, show details collected by older onboarding steps.
+  const personal = saved.updatedAt ? saved : {
+    phone: "",
+    dateOfBirth: familyProfile.dateOfBirth || "",
+    gender: familyProfile.gender || "",
+    city: familyProfile.city || professional.city || "",
+    country: "",
+    timezone: familyProfile.timezone || professional.timezone || "",
+    address: "",
+    preferredLanguage: familyProfile.preferredLanguage || "",
+    bio: professional.bio || "",
+  };
+  let linkedLearners = [];
+  let guardians = [];
+  if (user.primary_role === "parent") {
+    const result = await pool.query(
+      `SELECT u.id,u.name,u.email,l.relationship,(u.profile_photo_upload_id IS NOT NULL) AS has_profile_photo
+       FROM family_links l JOIN users u ON u.id=l.learner_id
+       WHERE l.guardian_id=$1 AND l.tenant_id=$2 AND l.revoked_at IS NULL ORDER BY u.name`,
+      [req.user.id, req.user.tenant_id],
+    );
+    linkedLearners = result.rows;
+  } else if (user.primary_role === "student") {
+    const result = await pool.query(
+      `SELECT u.name,l.relationship FROM family_links l JOIN users u ON u.id=l.guardian_id
+       WHERE l.learner_id=$1 AND l.tenant_id=$2 AND l.revoked_at IS NULL ORDER BY u.name`,
+      [req.user.id, req.user.tenant_id],
+    );
+    guardians = result.rows;
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({
+    user: {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: req.user.role,
+      primaryRole: user.primary_role,
+      secondaryRole: user.secondary_role,
+      createdAt: user.created_at,
+      emailVerifiedAt: user.email_verified_at,
+      hasProfilePhoto: user.has_profile_photo,
+      profilePhotoVersion: user.profile_photo_version,
+    },
+    personal,
+    academicProfile: user.primary_role === "student" ? familyProfile.academicProfile || null : null,
+    educator: educator ? {
+      applicationId: educator.id,
+      status: educator.status,
+      professionalTitle: professional.professionalTitle || "",
+      qualification: educator.qualification || "",
+      institution: educator.institution || "",
+      subject: educator.subject_specialization || "",
+      experienceYears: educator.experience_years,
+    } : null,
+    linkedLearners,
+    guardians,
+    preferences: preferencesResult.rows[0]?.value || null,
+    pendingEmailChange: emailChangeResult.rows[0]
+      ? { newEmail: emailChangeResult.rows[0].new_email, expiresAt: emailChangeResult.rows[0].expires_at }
+      : null,
+  });
+});
+
+app.put("/api/auth/my-profile", authenticate, async (req, res) => {
+  const name = String(req.body.name ?? "").trim();
+  const personal = normalizePersonalProfile(req.body.personal);
+  if (!name || name.length > 100) return res.status(400).json({ error: "Your name is required (up to 100 characters)." });
+  if (!personal) return res.status(400).json({ error: "Check the profile details: phone, date of birth, and field lengths." });
+  personal.updatedAt = new Date().toISOString();
+  await pool.query(
+    "UPDATE users SET name=$1,personal_profile=$2::jsonb WHERE id=$3 AND tenant_id=$4",
+    [name, JSON.stringify(personal), req.user.id, req.user.tenant_id],
+  );
+  if (req.user.primary_role === "student") {
+    // Parents read a learner's date of birth and gender from the family record; keep it in step.
+    await pool.query(
+      `UPDATE family_account_applications
+       SET profile=COALESCE(profile,'{}'::jsonb) || jsonb_build_object('dateOfBirth',$1::text,'gender',$2::text),updated_at=NOW()
+       WHERE user_id=$3 AND tenant_id=$4 AND role='student'`,
+      [personal.dateOfBirth || null, ["female", "male"].includes(personal.gender) ? personal.gender : null, req.user.id, req.user.tenant_id],
+    );
+  }
+  await audit(req, "account.my_profile.update", "user", String(req.user.id));
+  res.json({ user: { ...req.user, name }, personal, message: "Profile saved." });
+});
+
+// Clears the optional details. Name, email and password are kept.
+app.delete("/api/auth/my-profile/details", authenticate, async (req, res) => {
+  const cleared = { updatedAt: new Date().toISOString() };
+  await pool.query(
+    "UPDATE users SET personal_profile=$1::jsonb WHERE id=$2 AND tenant_id=$3",
+    [JSON.stringify(cleared), req.user.id, req.user.tenant_id],
+  );
+  await audit(req, "account.my_profile.clear", "user", String(req.user.id));
+  res.json({ personal: cleared, message: "Optional profile details cleared." });
+});
+
+const profilePhotoMaxBytes = 2 * 1024 * 1024;
+
+function detectProfilePhotoType(header) {
+  if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) return "image/jpeg";
+  if (header.length >= 8 && header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (header.length >= 12 && header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WEBP") return "image/webp";
+  return null;
+}
+
+// Streams a JPEG, PNG or WebP body (max 2 MB) to private storage and makes it
+// the user's profile photo. The previous photo file is deleted when unused.
+async function replaceProfilePhoto(req, res, next, targetUserId, auditAction) {
+  const declaredType = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+  if (!["image/jpeg", "image/png", "image/webp"].includes(declaredType)) {
+    return res.status(415).json({ error: "Choose a JPG, PNG, or WebP image." });
+  }
+  if (Number(req.headers["content-length"] || 0) > profilePhotoMaxBytes) {
+    return res.status(413).json({ error: "The photo must be 2 MB or smaller." });
+  }
+  const storedName = crypto.randomBytes(16).toString("hex");
+  const storedPath = path.join(uploadDirectory, storedName);
+  let header = Buffer.alloc(0);
+  let sizeBytes = 0;
+  const limiter = new Transform({
+    transform(chunk, encoding, callback) {
+      sizeBytes += chunk.length;
+      if (sizeBytes > profilePhotoMaxBytes) {
+        const error = new Error("The photo must be 2 MB or smaller.");
+        error.code = "PROFILE_PHOTO_TOO_LARGE";
+        callback(error);
+        return;
+      }
+      if (header.length < 12) header = Buffer.concat([header, chunk.subarray(0, 12 - header.length)]);
+      callback(null, chunk);
+    },
+  });
+  try {
+    await pipeline(req, limiter, fs.createWriteStream(storedPath, { flags: "wx", mode: 0o600 }));
+    const detectedType = detectProfilePhotoType(header);
+    if (!sizeBytes || !detectedType) {
+      await fs.promises.unlink(storedPath);
+      return res.status(415).json({ error: "The file is not a valid JPG, PNG, or WebP image." });
+    }
+    const client = await pool.connect();
+    let previousUploadId = null;
+    let uploadId;
+    try {
+      await client.query("BEGIN");
+      const current = await client.query(
+        "SELECT profile_photo_upload_id FROM users WHERE id=$1 AND tenant_id=$2 FOR UPDATE",
+        [targetUserId, req.user.tenant_id],
+      );
+      if (!current.rowCount) throw Object.assign(new Error("Account not found."), { code: "PROFILE_PHOTO_NO_USER" });
+      previousUploadId = current.rows[0].profile_photo_upload_id;
+      const saved = await client.query(
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+         VALUES ($1,$2,$3,$4,$5,$6,'unscanned') RETURNING id`,
+        [targetUserId, req.user.tenant_id, `profile-photo.${detectedType.split("/")[1]}`, storedName, detectedType, sizeBytes],
+      );
+      uploadId = saved.rows[0].id;
+      await client.query("UPDATE users SET profile_photo_upload_id=$1 WHERE id=$2", [uploadId, targetUserId]);
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    if (previousUploadId) await deleteUnusedUpload(previousUploadId);
+    await audit(req, auditAction, "user", String(targetUserId), { sizeBytes });
+    res.status(201).json({ hasProfilePhoto: true, profilePhotoVersion: uploadId, message: "Profile photo updated." });
+  } catch (error) {
+    await fs.promises.unlink(storedPath).catch(() => {});
+    if (error.code === "PROFILE_PHOTO_TOO_LARGE") return res.status(413).json({ error: error.message });
+    if (error.code === "PROFILE_PHOTO_NO_USER") return res.status(404).json({ error: error.message });
+    if (error.code === "ECONNRESET" || error.code === "ERR_STREAM_PREMATURE_CLOSE") {
+      return res.status(400).json({ error: "The photo upload was interrupted. Try again." });
+    }
+    return next(error);
+  }
+}
+
+// Streams a raw request body (one file) into the upload folder and checks its
+// real type from the first bytes. Accepts PDF, PNG, JPG and WebP only.
+// The caller inserts the uploads row and must unlink storedPath if that fails.
+async function receiveAttachment(req, maxBytes) {
+  const originalName = normalizeAttachmentName(req.headers["x-original-name"]);
+  if (!originalName) {
+    throw Object.assign(new Error("Choose a file with a valid name."), { status: 400 });
+  }
+  const storedName = crypto.randomBytes(16).toString("hex");
+  const storedPath = path.join(uploadDirectory, storedName);
+  let header = Buffer.alloc(0);
+  let sizeBytes = 0;
+  const limiter = new Transform({
+    transform(chunk, encoding, callback) {
+      sizeBytes += chunk.length;
+      if (sizeBytes > maxBytes) {
+        callback(Object.assign(new Error(`Each file must be ${formatAttachmentLimit(maxBytes)} or smaller.`), { status: 413 }));
+        return;
+      }
+      if (header.length < attachmentHeaderBytes) {
+        header = Buffer.concat([header, chunk.subarray(0, attachmentHeaderBytes - header.length)]);
+      }
+      callback(null, chunk);
+    },
+  });
+  try {
+    await pipeline(req, limiter, fs.createWriteStream(storedPath, { flags: "wx", mode: 0o600 }));
+  } catch (error) {
+    await fs.promises.unlink(storedPath).catch(() => {});
+    if (error.status) throw error;
+    if (error.code === "ECONNRESET" || error.code === "ERR_STREAM_PREMATURE_CLOSE") {
+      throw Object.assign(new Error("The upload was interrupted. Try again."), { status: 400 });
+    }
+    throw error;
+  }
+  const mimeType = detectAttachmentType(header);
+  if (!sizeBytes || !mimeType) {
+    await fs.promises.unlink(storedPath).catch(() => {});
+    throw Object.assign(new Error("Attach a PDF, PNG, JPG or WebP file."), { status: 415 });
+  }
+  if (!attachmentNameMatchesType(originalName, mimeType)) {
+    await fs.promises.unlink(storedPath).catch(() => {});
+    throw Object.assign(new Error("The file name's extension does not match what the file contains."), { status: 415 });
+  }
+  return { originalName, storedName, storedPath, mimeType, sizeBytes };
+}
+
+// Sends a stored attachment as a download that the browser never renders inline.
+function sendAttachment(res, next, storedName, originalName) {
+  res.set({ "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store" });
+  res.download(path.join(uploadDirectory, path.basename(storedName)), originalName, (error) => {
+    if (error && !res.headersSent) next(error);
+  });
+}
+
+// Deletes an upload row and its file unless another record still references it.
+async function deleteUnusedUpload(uploadId) {
+  try {
+    const removed = await pool.query("DELETE FROM uploads WHERE id=$1 RETURNING stored_name", [uploadId]);
+    if (removed.rowCount) {
+      await fs.promises.unlink(path.join(uploadDirectory, path.basename(removed.rows[0].stored_name))).catch(() => {});
+    }
+  } catch (error) {
+    if (error.code !== "23503") console.error(`[profile-photo] cleanup of upload ${uploadId} failed: ${error.message}`);
+  }
+}
+
+async function removeProfilePhoto(req, res, targetUserId, auditAction) {
+  const current = await pool.query(
+    "UPDATE users u SET profile_photo_upload_id=NULL FROM users old WHERE u.id=old.id AND u.id=$1 AND u.tenant_id=$2 RETURNING old.profile_photo_upload_id",
+    [targetUserId, req.user.tenant_id],
+  );
+  if (!current.rowCount) return res.status(404).json({ error: "Account not found." });
+  if (current.rows[0].profile_photo_upload_id) await deleteUnusedUpload(current.rows[0].profile_photo_upload_id);
+  await audit(req, auditAction, "user", String(targetUserId));
+  res.json({ hasProfilePhoto: false, message: "Profile photo removed." });
+}
+
+async function sendProfilePhoto(res, next, userId, tenantId) {
+  const result = await pool.query(
+    `SELECT up.stored_name,up.mime_type FROM users u JOIN uploads up ON up.id=u.profile_photo_upload_id
+     WHERE u.id=$1 AND u.tenant_id=$2 AND up.scan_status IN ('clean','unscanned')`,
+    [userId, tenantId],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Profile photo not found." });
+  res.set({ "Cache-Control": "private, max-age=300", "Content-Type": result.rows[0].mime_type, "X-Content-Type-Options": "nosniff" });
+  res.sendFile(path.join(uploadDirectory, path.basename(result.rows[0].stored_name)), (error) => {
+    if (error && !res.headersSent) next(error);
+  });
+}
+
+app.get("/api/auth/profile/photo", authenticate, (req, res, next) => sendProfilePhoto(res, next, req.user.id, req.user.tenant_id));
+app.post("/api/auth/profile/photo", authenticate, profilePhotoLimiter, (req, res, next) =>
+  replaceProfilePhoto(req, res, next, req.user.id, "account.profile_photo.update"));
+app.delete("/api/auth/profile/photo", authenticate, (req, res) =>
+  removeProfilePhoto(req, res, req.user.id, "account.profile_photo.remove"));
+
+async function linkedLearnerIdForGuardian(req) {
+  const learnerId = Number(req.params.learnerId);
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1) return null;
+  const link = await pool.query(
+    "SELECT 1 FROM family_links WHERE guardian_id=$1 AND learner_id=$2 AND tenant_id=$3 AND revoked_at IS NULL",
+    [req.user.id, learnerId, req.user.tenant_id],
+  );
+  return link.rowCount ? learnerId : null;
+}
+
+app.post("/api/family/learners/:learnerId/profile-photo", authenticate, requireRole("parent"), profilePhotoLimiter, async (req, res, next) => {
+  const learnerId = await linkedLearnerIdForGuardian(req);
+  if (!learnerId) return res.status(404).json({ error: "Linked learner not found." });
+  return replaceProfilePhoto(req, res, next, learnerId, "family.learner_photo.update");
+});
+
+app.delete("/api/family/learners/:learnerId/profile-photo", authenticate, requireRole("parent"), async (req, res) => {
+  const learnerId = await linkedLearnerIdForGuardian(req);
+  if (!learnerId) return res.status(404).json({ error: "Linked learner not found." });
+  return removeProfilePhoto(req, res, learnerId, "family.learner_photo.remove");
+});
+
+const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function hashEmailChangeCode(userId, newEmail, code) {
+  return hashEducatorOtp(`email-change:${userId}`, newEmail, code);
+}
+
+// Step 1: send a 6-digit code to the new address.
+app.post("/api/auth/email-change", authenticate, async (req, res) => {
+  const newEmail = String(req.body.newEmail || "").trim().toLowerCase();
+  if (!emailPattern.test(newEmail) || newEmail.length > 254) return res.status(400).json({ error: "Enter a valid new email address." });
+  if (newEmail === String(req.user.email).toLowerCase()) return res.status(400).json({ error: "That is already your account email." });
+  const taken = await pool.query("SELECT 1 FROM users WHERE lower(email)=$1 AND id<>$2", [newEmail, req.user.id]);
+  if (taken.rowCount) return res.status(409).json({ error: "Another account already uses that email address." });
+  return sendEmailChangeCode(req, res, newEmail);
+});
+
+async function sendEmailChangeCode(req, res, newEmail) {
+  const previous = await pool.query("SELECT sent_at FROM email_change_requests WHERE user_id=$1", [req.user.id]);
+  if (previous.rowCount && Date.now() - new Date(previous.rows[0].sent_at).getTime() < 30_000) {
+    return res.status(429).json({ error: "Wait 30 seconds before requesting another code." });
+  }
+  if (isProduction && !process.env.SMTP_HOST) {
+    return res.status(503).json({ error: "Email verification is unavailable. Configure SMTP for this server." });
+  }
+  const code = createEducatorOtp();
+  await pool.query(
+    `INSERT INTO email_change_requests(user_id,new_email,code_hash,expires_at,attempts,sent_at)
+     VALUES ($1,$2,$3,NOW()+INTERVAL '10 minutes',0,NOW())
+     ON CONFLICT (user_id) DO UPDATE SET new_email=EXCLUDED.new_email,code_hash=EXCLUDED.code_hash,
+       expires_at=EXCLUDED.expires_at,attempts=0,sent_at=NOW()`,
+    [req.user.id, newEmail, hashEmailChangeCode(req.user.id, newEmail, code)],
+  );
+  const message = `Your EduPilot email change code is ${code}. It expires in 10 minutes. If you did not request this, ignore this email.`;
+  try {
+    if (process.env.SMTP_HOST) await sendNotificationEmail(newEmail, "Confirm your new EduPilot email", message);
+  } catch (error) {
+    console.error(`[email-change] delivery failed for user ${req.user.id}: ${error.message}`);
+    return res.status(503).json({ error: "Unable to send the verification code right now. Try again later." });
+  }
+  if (!isProduction) console.info(`[email-change-otp] user=${req.user.id} destination=${newEmail} code=${code}`);
+  await audit(req, "account.email_change.requested", "user", String(req.user.id));
+  return res.status(202).json({ newEmail, message: `Enter the 6-digit code sent to ${newEmail}.` });
+}
+
+// Resend a code to the address requested in step 1.
+app.post("/api/auth/email-change/resend", authenticate, async (req, res) => {
+  const pending = await pool.query("SELECT new_email FROM email_change_requests WHERE user_id=$1", [req.user.id]);
+  if (!pending.rowCount) return res.status(404).json({ error: "No email change is pending. Start again." });
+  const newEmail = pending.rows[0].new_email;
+  const taken = await pool.query("SELECT 1 FROM users WHERE lower(email)=$1 AND id<>$2", [newEmail, req.user.id]);
+  if (taken.rowCount) return res.status(409).json({ error: "Another account already uses that email address." });
+  return sendEmailChangeCode(req, res, newEmail);
+});
+
+// Step 2: the code from the new address confirms the change.
+app.post("/api/auth/email-change/verify", authenticate, async (req, res) => {
+  const code = String(req.body.code || "").trim();
+  if (!/^[0-9]{6}$/.test(code)) return res.status(400).json({ error: "Enter the 6-digit code." });
+  const client = await pool.connect();
+  let oldEmail;
+  let newEmail;
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      "SELECT new_email,code_hash,expires_at,attempts FROM email_change_requests WHERE user_id=$1 FOR UPDATE",
+      [req.user.id],
+    );
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "No email change is pending. Request a new code." });
+    }
+    const request = found.rows[0];
+    if (request.attempts >= 5 || new Date(request.expires_at).getTime() <= Date.now()) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "The code is expired or locked. Request a new code." });
+    }
+    const expected = Buffer.from(request.code_hash);
+    const submitted = Buffer.from(hashEmailChangeCode(req.user.id, request.new_email, code));
+    if (expected.length !== submitted.length || !crypto.timingSafeEqual(expected, submitted)) {
+      await client.query("UPDATE email_change_requests SET attempts=attempts+1 WHERE user_id=$1", [req.user.id]);
+      await client.query("COMMIT");
+      return res.status(400).json({ error: "The code is incorrect." });
+    }
+    const current = await client.query("SELECT email FROM users WHERE id=$1 FOR UPDATE", [req.user.id]);
+    oldEmail = current.rows[0].email;
+    newEmail = request.new_email;
+    await client.query("UPDATE users SET email=$1,email_verified_at=NOW() WHERE id=$2", [newEmail, req.user.id]);
+    await client.query("DELETE FROM email_change_requests WHERE user_id=$1", [req.user.id]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if (error.code === "23505") return res.status(409).json({ error: "Another account already uses that email address." });
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "account.email_change.completed", "user", String(req.user.id));
+  sendNotificationEmail(oldEmail, "Your EduPilot email was changed",
+    `The sign-in email for your EduPilot account was changed to ${newEmail}. If you did not make this change, contact support.`)
+    .catch((error) => console.error(`[email-change] notice to previous address failed: ${error.message}`));
+  res.json({ user: { ...req.user, email: newEmail }, message: "Email updated. Use your new email to sign in." });
+});
+
+app.delete("/api/auth/email-change", authenticate, async (req, res) => {
+  await pool.query("DELETE FROM email_change_requests WHERE user_id=$1", [req.user.id]);
+  res.json({ message: "Email change cancelled." });
+});
+
 app.delete("/api/auth/account", authenticate, async (req, res) => {
   const client = await pool.connect();
   try {
@@ -5637,10 +6178,8 @@ const persistedUiStateKeys = new Set([
   "edupilotAcademyActions",
   "edupilotAcademyWorkflow",
   "edupilotLiveLearning",
-  "edupilotParentDemo",
   "edupilotAdvancedFeatures",
   "edupilotLearningDemo",
-  "edupilotAssessmentDemo",
 ]);
 
 function matchesExpectedAccount(req, res) {
@@ -5656,12 +6195,12 @@ const tenantSharedOperationRoutes = new Set([
   "academic-studio", "assessment-blueprint", "assessment-studio", "academy-overview",
   "access-admin", "ai-monitoring", "analytics-overview", "analytics-studio",
   "audit-integrations", "content-approval", "curriculum-catalog", "enrollment-admin",
-  "finance-reconciliation", "governance-center", "interoperability-hub",
+  "governance-center", "interoperability-hub",
   "platform-architecture", "platform-controls", "question-bank", "question-editor",
   "refund-admin", "safety-review",
 ]);
 const administratorOnlyOperationRoutes = new Set([
-  "access-admin", "ai-monitoring", "audit-integrations", "finance-reconciliation",
+  "access-admin", "ai-monitoring", "audit-integrations",
   "governance-center", "interoperability-hub", "platform-controls", "refund-admin",
   "safety-review",
 ]);
@@ -8727,17 +9266,14 @@ const publicInquiryLimiter = rateLimit({
 
 app.get("/api/public/site-content", async (req, res) => {
   res.set("Cache-Control", "no-store");
-  const result = await pool.query(
-    "SELECT slug,title,intro,cards,updated_at AS \"updatedAt\" FROM public_site_pages",
-  );
-  const pages = Object.fromEntries(result.rows.map((page) => [page.slug, page]));
+  const [pagesResult, plans] = await Promise.all([
+    pool.query("SELECT slug,title,intro,cards,updated_at AS \"updatedAt\" FROM public_site_pages"),
+    getActivePlans(),
+  ]);
+  const pages = Object.fromEntries(pagesResult.rows.map((page) => [page.slug, page]));
   res.json({
     pages,
-    planOffers: publicPlanOffers,
-    paymentInstructions: jazzcashCheckoutEnabled
-      ? "Complete payment in the JazzCash sandbox. A verified payment is saved to your subscription and invoice history."
-      : jazzcashPaymentInstructions,
-    onlineCheckoutEnabled: jazzcashCheckoutEnabled,
+    planOffers: plans,
   });
 });
 
@@ -11358,6 +11894,74 @@ app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requi
   }
 });
 
+const schoolworkAttachmentMaxBytes = 10 * 1024 * 1024;
+const schoolworkAttachmentMaxFiles = 5;
+
+app.post(
+  "/api/schoolwork/submissions/:submissionId/files",
+  authenticate,
+  requireRole("student"),
+  attachmentUploadLimiter,
+  async (req, res) => {
+    if (!isLearningUuid(req.params.submissionId)) {
+      return res.status(400).json({ error: "A valid submission ID is required." });
+    }
+    const submissionQuery = `SELECT s.id,s.status,i.id AS item_id,i.title,
+              (SELECT COUNT(*)::int FROM schoolwork_submission_files sf WHERE sf.submission_id=s.id) AS file_count,
+              s.submission_number=(SELECT MAX(latest.submission_number) FROM schoolwork_submissions latest
+                                   WHERE latest.item_id=s.item_id AND latest.learner_id=s.learner_id) AS is_latest
+       FROM schoolwork_submissions s
+       JOIN schoolwork_items i ON i.id=s.item_id
+       WHERE s.id=$1 AND s.learner_id=$2 AND i.tenant_id=$3 AND i.status='published'`;
+    const checkSubmission = (row) => {
+      if (!row) return [404, "Submission not found for this learner."];
+      if (row.status !== "submitted" || !row.is_latest) {
+        return [409, "Files can be added only while the work is waiting for educator review."];
+      }
+      if (row.file_count >= schoolworkAttachmentMaxFiles) {
+        return [409, `A submission can have up to ${schoolworkAttachmentMaxFiles} files.`];
+      }
+      return null;
+    };
+    const params = [req.params.submissionId, req.user.id, req.user.tenant_id];
+    const before = await pool.query(submissionQuery, params);
+    const blocked = checkSubmission(before.rows[0]);
+    if (blocked) return res.status(blocked[0]).json({ error: blocked[1] });
+    const received = await receiveAttachment(req, schoolworkAttachmentMaxBytes);
+    const client = await pool.connect();
+    let uploadId;
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT id FROM schoolwork_submissions WHERE id=$1 FOR UPDATE", [req.params.submissionId]);
+      const current = await client.query(submissionQuery, params);
+      const stillBlocked = checkSubmission(current.rows[0]);
+      if (stillBlocked) throw Object.assign(new Error(stillBlocked[1]), { status: stillBlocked[0] });
+      const saved = await client.query(
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+         VALUES ($1,$2,$3,$4,$5,$6,'unscanned') RETURNING id`,
+        [req.user.id, req.user.tenant_id, received.originalName, received.storedName, received.mimeType, received.sizeBytes],
+      );
+      uploadId = saved.rows[0].id;
+      await client.query(
+        "INSERT INTO schoolwork_submission_files(submission_id,upload_id) VALUES ($1,$2)",
+        [req.params.submissionId, uploadId],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      await fs.promises.unlink(received.storedPath).catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+    await audit(req, "schoolwork.submission.file_upload", "schoolwork_submission", req.params.submissionId, {
+      uploadId, sizeBytes: received.sizeBytes, mimeType: received.mimeType,
+    });
+    broadcast({ type: "schoolwork-updated", tenantId: req.user.tenant_id });
+    res.status(201).json({ file: { id: uploadId, name: received.originalName } });
+  },
+);
+
 app.get("/api/schoolwork/submissions/:submissionId/files/:uploadId", authenticate, async (req, res, next) => {
   if (!isLearningUuid(req.params.submissionId) || !/^\d+$/.test(req.params.uploadId)) {
     return res.status(400).json({ error: "A valid submission and file ID are required." });
@@ -11368,7 +11972,7 @@ app.get("/api/schoolwork/submissions/:submissionId/files/:uploadId", authenticat
      JOIN uploads file ON file.id=sf.upload_id
      JOIN schoolwork_submissions s ON s.id=sf.submission_id
      JOIN schoolwork_items i ON i.id=s.item_id AND i.tenant_id=file.tenant_id
-     WHERE s.id=$1 AND file.id=$2 AND i.tenant_id=$3 AND file.scan_status='clean'
+     WHERE s.id=$1 AND file.id=$2 AND i.tenant_id=$3 AND file.scan_status IN ('clean','unscanned')
        AND (
          s.learner_id=$4
          OR ($5='parent' AND EXISTS (
@@ -11387,9 +11991,7 @@ app.get("/api/schoolwork/submissions/:submissionId/files/:uploadId", authenticat
     [req.params.submissionId, Number(req.params.uploadId), req.user.tenant_id, req.user.id, req.user.role],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Submission file not found or access denied." });
-  res.download(path.join(uploadDirectory, result.rows[0].stored_name), result.rows[0].original_name, (error) => {
-    if (error) next(error);
-  });
+  sendAttachment(res, next, result.rows[0].stored_name, result.rows[0].original_name);
 });
 
 app.get("/api/schoolwork/reports", authenticate, async (req, res) => {
@@ -11674,157 +12276,21 @@ app.get("/api/invoices", authenticate, async (req, res) => {
   }
   const result = req.user.role === "parent"
     ? await pool.query(
-      `SELECT id,invoice_ref,plan,plan_code,amount_paisa,currency,status,payment_reference,
-         provider_transaction_ref,provider_response_code,created_at,updated_at
-       FROM invoices WHERE user_id=$1 AND tenant_id=$2 ORDER BY created_at DESC`,
+      `SELECT i.id,i.invoice_ref,i.plan,i.plan_code,i.amount_paisa,i.currency,i.status,
+         i.created_at,i.updated_at
+       FROM invoices i
+       WHERE i.user_id=$1 AND i.tenant_id=$2 ORDER BY i.created_at DESC`,
       [req.user.id, req.user.tenant_id],
     )
-    : await pool.query("SELECT i.*,u.name,u.email FROM invoices i JOIN users u ON u.id=i.user_id WHERE i.tenant_id=$1 ORDER BY i.created_at DESC", [req.user.tenant_id]);
+    : await pool.query(
+      `SELECT i.id,i.invoice_ref,i.user_id,i.plan,i.plan_code,i.amount_paisa,i.currency,i.status,
+         i.created_at,i.updated_at,u.name,u.email
+       FROM invoices i JOIN users u ON u.id=i.user_id
+       WHERE i.tenant_id=$1 ORDER BY i.created_at DESC`,
+      [req.user.tenant_id],
+    );
   res.json({ invoices: result.rows });
 });
-
-app.post("/api/checkout", authenticate, requireRole("parent"), async (req, res) => {
-  if (!jazzcashCheckoutEnabled) {
-    return res.status(503).json({
-      error: "Local JazzCash sandbox checkout is not configured. Set the sandbox merchant ID, password, integrity salt, and local return URL in your .env file.",
-    });
-  }
-  const offerId = typeof req.body?.offerId === "string" ? req.body.offerId : "";
-  const offer = publicPlanOfferById.get(offerId);
-  if (!offer) return res.status(400).json({ error: "Choose an available plan." });
-  const invoiceRef = `INV-${new Date().getFullYear()}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
-  const txnRef = generateJazzCashTransactionRef();
-  const checkout = createJazzCashCheckout({
-    ...jazzcashCredentials,
-    returnUrl: jazzcashReturnUrl,
-    amountPaisa: offer.amountPaisa,
-    invoiceRef,
-    txnRef,
-  });
-  const result = await pool.query(
-    `INSERT INTO invoices(invoice_ref,user_id,tenant_id,plan,plan_code,amount_paisa,currency,status,provider_transaction_ref)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,'pending_online',$8)
-     RETURNING id,invoice_ref,plan,plan_code,amount_paisa,currency,status,created_at`,
-    [invoiceRef, req.user.id, req.user.tenant_id, offer.name, offer.id, offer.amountPaisa, offer.currency, txnRef],
-  );
-  await audit(req, "invoice.create", "invoice", String(result.rows[0].id), {
-    provider: "jazzcash-sandbox",
-    planCode: offer.id,
-    amountPaisa: offer.amountPaisa,
-  });
-  broadcast({ type: "invoice-created", invoice: result.rows[0] });
-  res.status(201).json({
-    invoice: result.rows[0],
-    checkout,
-    message: "Invoice created. Complete the JazzCash sandbox checkout; verified payments are saved to subscription and invoice history.",
-  });
-});
-
-async function handleJazzCashReturn(req, res) {
-  if (!jazzcashCheckoutEnabled) {
-    return res.status(503).send("Local JazzCash sandbox checkout is not configured.");
-  }
-  const source = req.method === "GET" ? req.query : req.body;
-  const fields = Object.fromEntries(Object.entries(source || {})
-    .filter(([, value]) => typeof value === "string"));
-  if (!verifyJazzCashCallback(fields, jazzcashCredentials.integritySalt)) {
-    return res.status(400).send("JazzCash payment response could not be verified.");
-  }
-  const invoiceResult = await pool.query(
-    `SELECT id,invoice_ref,user_id,tenant_id,plan,plan_code,amount_paisa,currency,status,
-       provider_transaction_ref
-     FROM invoices WHERE provider_transaction_ref=$1`,
-    [fields.pp_TxnRefNo],
-  );
-  if (!invoiceResult.rowCount) return res.status(404).send("No matching checkout was found.");
-  const invoice = invoiceResult.rows[0];
-  if (fields.pp_MerchantID !== jazzcashCredentials.merchantId
-    || fields.pp_Amount !== String(invoice.amount_paisa)
-    || fields.pp_BillReference !== invoice.invoice_ref
-    || fields.pp_TxnCurrency !== invoice.currency
-    || fields.pp_TxnRefNo !== invoice.provider_transaction_ref) {
-    return res.status(400).send("JazzCash response does not match the invoice.");
-  }
-
-  const responseCode = fields.pp_ResponseCode;
-  if (responseCode !== "000") {
-    await pool.query(
-      `UPDATE invoices SET status='failed_online',provider_response_code=$1,updated_at=NOW()
-       WHERE id=$2 AND status='pending_online'`,
-      [responseCode, invoice.id],
-    );
-    await audit(
-      { user: { id: invoice.user_id, tenant_id: invoice.tenant_id } },
-      "invoice.payment_online_failed",
-      "invoice",
-      String(invoice.id),
-      { responseCode },
-    );
-    return res.redirect(303, "/#invoices");
-  }
-
-  const client = await pool.connect();
-  let updatedInvoice;
-  let paymentAccount;
-  try {
-    await client.query("BEGIN");
-    const locked = await client.query("SELECT * FROM invoices WHERE id=$1 FOR UPDATE", [invoice.id]);
-    if (!locked.rowCount) throw new Error("Checkout invoice no longer exists.");
-    if (locked.rows[0].status === "paid_online") {
-      await client.query("COMMIT");
-      return res.redirect(303, "/#invoices");
-    }
-    if (locked.rows[0].status !== "pending_online") {
-      await client.query("ROLLBACK");
-      return res.status(409).send("This checkout is no longer pending.");
-    }
-    await client.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [invoice.user_id]);
-    const latestSubscription = await client.query(
-      `SELECT GREATEST(COALESCE(MAX(ends_at),NOW()),NOW()) AS starts_at
-       FROM plan_subscriptions
-       WHERE user_id=$1 AND tenant_id=$2 AND plan_code=$3 AND status='active' AND ends_at>NOW()`,
-      [invoice.user_id, invoice.tenant_id, invoice.plan_code],
-    );
-    const startsAt = latestSubscription.rows[0].starts_at;
-    await client.query(
-      `INSERT INTO plan_subscriptions(invoice_id,user_id,tenant_id,plan_code,plan,status,starts_at,ends_at)
-       VALUES ($1,$2,$3,$4,$5,'active',$6,$6::timestamptz+INTERVAL '1 month')
-       ON CONFLICT (invoice_id) DO NOTHING`,
-      [invoice.id, invoice.user_id, invoice.tenant_id, invoice.plan_code, invoice.plan, startsAt],
-    );
-    const updated = await client.query(
-      `UPDATE invoices
-       SET status='paid_online',provider_response_code=$1,
-           payment_reference=$2,updated_at=NOW()
-       WHERE id=$3 AND status='pending_online'
-       RETURNING id,invoice_ref,plan,plan_code,status`,
-      [responseCode, fields.pp_RetreivalReferenceNo || fields.pp_RetreivalReferenceNumber || null, invoice.id],
-    );
-    if (!updated.rowCount) throw new Error("Checkout invoice status changed before activation.");
-    updatedInvoice = updated.rows[0];
-    paymentAccount = { id: invoice.user_id, tenant_id: invoice.tenant_id };
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-  await audit({ user: paymentAccount }, "invoice.payment_online_verified", "invoice", String(invoice.id), {
-    provider: "jazzcash-sandbox",
-    planCode: invoice.plan_code,
-  });
-  broadcast({ type: "invoice-updated", invoice: updatedInvoice });
-  broadcast({ type: "plan-entitlement-updated", userId: invoice.user_id, planCode: invoice.plan_code });
-  res.redirect(303, "/#invoices");
-}
-
-app.post(
-  "/api/payments/jazzcash/return",
-  express.urlencoded({ extended: false, limit: "16kb" }),
-  handleJazzCashReturn,
-);
-app.get("/api/payments/jazzcash/return", handleJazzCashReturn);
 
 app.get("/api/plan-subscriptions", authenticate, requireRole("parent"), async (req, res) => {
   await pool.query(
@@ -11841,6 +12307,73 @@ app.get("/api/plan-subscriptions", authenticate, requireRole("parent"), async (r
   );
   res.set("Cache-Control", "no-store");
   res.json({ subscriptions: result.rows });
+});
+
+function slugifyPlanName(name) {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "plan";
+}
+
+app.get("/api/admin/plans", authenticate, requireRole("system"), async (req, res) => {
+  const result = await pool.query("SELECT * FROM plans ORDER BY sort_order,id");
+  res.json({ plans: result.rows.map(formatPlanForClient) });
+});
+
+app.post("/api/admin/plans", authenticate, requireRole("system"), async (req, res) => {
+  const plan = normalizePlan(req.body);
+  if (!plan) return res.status(400).json({ error: "Enter a valid plan name, description, features, and price." });
+  const baseCode = slugifyPlanName(plan.name);
+  let code = baseCode;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const existing = await pool.query("SELECT 1 FROM plans WHERE code=$1", [code]);
+    if (!existing.rowCount) break;
+    code = `${baseCode}-${crypto.randomBytes(2).toString("hex")}`;
+  }
+  const result = await pool.query(
+    `INSERT INTO plans(code,name,description,features,amount_paisa,sale_amount_paisa,sale_ends_at,currency,billing_interval,is_active,sort_order)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+    [code, plan.name, plan.description, JSON.stringify(plan.features), plan.amountPaisa, plan.saleAmountPaisa,
+      plan.saleEndsAt, plan.currency, plan.billingInterval, plan.isActive, plan.sortOrder],
+  );
+  await audit(req, "plan.create", "plan", code, { name: plan.name, amountPaisa: plan.amountPaisa });
+  broadcast({ type: "plans-updated" });
+  res.status(201).json({ plan: formatPlanForClient(result.rows[0]) });
+});
+
+app.patch("/api/admin/plans/:id", authenticate, requireRole("system"), async (req, res) => {
+  const planId = Number(req.params.id);
+  const plan = normalizePlan(req.body);
+  if (!Number.isSafeInteger(planId) || planId < 1 || !plan) {
+    return res.status(400).json({ error: "Enter a valid plan name, description, features, and price." });
+  }
+  const result = await pool.query(
+    `UPDATE plans SET name=$1,description=$2,features=$3,amount_paisa=$4,sale_amount_paisa=$5,
+       sale_ends_at=$6,currency=$7,billing_interval=$8,is_active=$9,sort_order=$10,updated_at=NOW()
+     WHERE id=$11 RETURNING *`,
+    [plan.name, plan.description, JSON.stringify(plan.features), plan.amountPaisa, plan.saleAmountPaisa,
+      plan.saleEndsAt, plan.currency, plan.billingInterval, plan.isActive, plan.sortOrder, planId],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Plan not found." });
+  await audit(req, "plan.update", "plan", result.rows[0].code, { amountPaisa: plan.amountPaisa, isActive: plan.isActive });
+  broadcast({ type: "plans-updated" });
+  res.json({ plan: formatPlanForClient(result.rows[0]) });
+});
+
+app.delete("/api/admin/plans/:id", authenticate, requireRole("system"), async (req, res) => {
+  const planId = Number(req.params.id);
+  if (!Number.isSafeInteger(planId) || planId < 1) return res.status(400).json({ error: "Plan not found." });
+  const plan = await pool.query("SELECT code FROM plans WHERE id=$1", [planId]);
+  if (!plan.rowCount) return res.status(404).json({ error: "Plan not found." });
+  const referenced = await pool.query(
+    "SELECT 1 FROM invoices WHERE plan_code=$1 UNION ALL SELECT 1 FROM plan_subscriptions WHERE plan_code=$1 LIMIT 1",
+    [plan.rows[0].code],
+  );
+  if (referenced.rowCount) {
+    return res.status(409).json({ error: "This plan has invoices or subscriptions on record. Deactivate it instead of deleting it." });
+  }
+  await pool.query("DELETE FROM plans WHERE id=$1", [planId]);
+  await audit(req, "plan.delete", "plan", plan.rows[0].code, {});
+  broadcast({ type: "plans-updated" });
+  res.json({ deleted: true });
 });
 
 const familyPlannerAccess = [
@@ -12104,134 +12637,6 @@ app.delete("/api/family/planner/activities/:id", ...familyPlannerAccess, async (
   if (!result.rowCount) return res.status(404).json({ error: "Activity not found." });
   await audit(req, "family_planner.activity_deleted", "family_planner_activity", req.params.id);
   res.json({ message: "Activity deleted." });
-});
-
-app.post("/api/invoices/:id/payment-reference", authenticate, requireRole("parent"), async (req, res) => {
-  const invoiceId = Number(req.params.id);
-  const reference = typeof req.body?.paymentReference === "string" ? req.body.paymentReference.trim() : "";
-  if (!Number.isSafeInteger(invoiceId) || invoiceId < 1 || reference.length < 4 || reference.length > 120
-    || /[\u0000-\u001f\u007f]/.test(reference)) {
-    return res.status(400).json({ error: "Enter a valid JazzCash transaction reference (4–120 characters)." });
-  }
-  const result = await pool.query(
-    `UPDATE invoices SET payment_reference=$1,updated_at=NOW()
-     WHERE id=$2 AND user_id=$3 AND tenant_id=$4 AND status='pending_manual' AND plan_code IS NOT NULL
-     RETURNING id,invoice_ref,payment_reference AS "paymentReference",status`,
-    [reference, invoiceId, req.user.id, req.user.tenant_id],
-  );
-  if (!result.rowCount) return res.status(404).json({ error: "Pending plan invoice not found." });
-  await audit(req, "invoice.payment_reference", "invoice", String(invoiceId), { submitted: true });
-  broadcast({ type: "invoice-updated", tenantId: req.user.tenant_id, roles: ["finance", "admin", "system"] });
-  res.json({ invoice: result.rows[0], message: "Transaction reference sent to Finance for verification." });
-});
-
-app.post("/api/invoices/:id/manual-status", authenticate, requireRole("finance", "admin", "system"), async (req, res) => {
-  const status = req.body.status;
-  const reference = String(req.body.manualReference || "").trim();
-  if (!["paid_manual", "void", "cancelled"].includes(status)) {
-    return res.status(400).json({ error: "Use paid_manual, void, or cancelled." });
-  }
-  const invoiceId = Number(req.params.id);
-  if (!Number.isSafeInteger(invoiceId) || invoiceId < 1) return res.status(400).json({ error: "Invoice not found." });
-  const client = await pool.connect();
-  let invoice;
-  try {
-    await client.query("BEGIN");
-    const existing = await client.query(
-      "SELECT * FROM invoices WHERE id=$1 AND tenant_id=$2 FOR UPDATE",
-      [invoiceId, req.user.tenant_id],
-    );
-    if (!existing.rowCount) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({ error: "Invoice not found." });
-    }
-    invoice = existing.rows[0];
-    if (invoice.plan_code && status === "paid_manual" && !invoice.payment_reference) {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ error: "The customer must submit a JazzCash transaction reference before Finance can verify this plan invoice." });
-    }
-    const result = await client.query(
-      "UPDATE invoices SET status=$1,manual_reference=$2,updated_at=NOW() WHERE id=$3 AND tenant_id=$4 RETURNING *",
-      [status, reference, invoiceId, req.user.tenant_id],
-    );
-    invoice = result.rows[0];
-    if (invoice.plan_code && status === "paid_manual" && existing.rows[0].status !== "paid_manual") {
-      const offer = publicPlanOfferById.get(invoice.plan_code);
-      if (!offer) throw new Error(`Unknown plan code on invoice ${invoiceId}.`);
-      await client.query(
-        `INSERT INTO plan_subscriptions(invoice_id,user_id,tenant_id,plan_code,plan,status,starts_at,ends_at)
-         VALUES ($1,$2,$3,$4,$5,'active',NOW(),NOW()+INTERVAL '1 month')
-         ON CONFLICT (invoice_id) DO UPDATE SET status='active',starts_at=NOW(),
-           ends_at=NOW()+INTERVAL '1 month',updated_at=NOW()`,
-        [invoice.id, invoice.user_id, invoice.tenant_id, offer.id, offer.name],
-      );
-    } else if (invoice.plan_code && ["void", "cancelled"].includes(status)) {
-      await client.query(
-        "UPDATE plan_subscriptions SET status='cancelled',updated_at=NOW() WHERE invoice_id=$1 AND status='active'",
-        [invoice.id],
-      );
-    }
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-  await audit(req, "invoice.manual_status", "invoice", req.params.id, { status, reference });
-  broadcast({ type: "invoice-updated", invoice });
-  res.json({ invoice });
-});
-
-app.get("/api/finance/reconciliation", authenticate, requireRole("finance", "admin", "system"), requireNonDemoAccount, async (req, res) => {
-  const result = await pool.query(
-    `SELECT i.id,i.invoice_ref,i.plan,i.amount_paisa,i.currency,i.status,
-            i.payment_reference,i.manual_reference,i.created_at,i.updated_at,
-            u.name AS customer_name,
-            review.decision AS reconciliation_decision,
-            review.note AS reconciliation_note,
-            review.created_at AS reconciled_at,
-            reviewer.name AS reviewer_name
-     FROM invoices i
-     JOIN users u ON u.id=i.user_id AND u.tenant_id=i.tenant_id
-     LEFT JOIN LATERAL (
-       SELECT decision,note,reviewer_id,created_at
-       FROM finance_reconciliation_reviews
-       WHERE invoice_id=i.id AND tenant_id=i.tenant_id
-       ORDER BY created_at DESC,id DESC LIMIT 1
-     ) review ON TRUE
-     LEFT JOIN users reviewer ON reviewer.id=review.reviewer_id
-     WHERE i.tenant_id=$1 AND u.is_demo=false
-     ORDER BY i.updated_at DESC,i.id DESC
-     LIMIT 200`,
-    [req.user.tenant_id],
-  );
-  res.json({ invoices: result.rows });
-});
-
-app.post("/api/finance/reconciliation", authenticate, requireRole("finance", "admin", "system"), requireNonDemoAccount, async (req, res) => {
-  const review = normalizeFinanceReconciliation(req.body);
-  if (!review) {
-    return res.status(400).json({ error: "Select a valid invoice and reconciliation outcome, and add a note up to 1,000 characters." });
-  }
-  const invoice = await pool.query(
-    `SELECT i.id FROM invoices i
-     JOIN users u ON u.id=i.user_id AND u.tenant_id=i.tenant_id
-     WHERE i.id=$1 AND i.tenant_id=$2 AND u.is_demo=false`,
-    [review.invoiceId, req.user.tenant_id],
-  );
-  if (!invoice.rowCount) return res.status(404).json({ error: "Invoice not found in this organization." });
-  const result = await pool.query(
-    `INSERT INTO finance_reconciliation_reviews(tenant_id,invoice_id,reviewer_id,decision,note)
-     VALUES ($1,$2,$3,$4,$5)
-     RETURNING id,invoice_id,decision,note,created_at`,
-    [req.user.tenant_id, review.invoiceId, req.user.id, review.decision, review.note],
-  );
-  await audit(req, "finance.reconciliation.review", "invoice", String(review.invoiceId), {
-    decision: review.decision,
-  });
-  broadcast({ type: "finance-reconciliation-updated", tenantId: req.user.tenant_id, roles: ["finance", "admin", "system"] });
-  res.status(201).json({ review: result.rows[0] });
 });
 
 app.get("/api/refunds", authenticate, requireNonDemoAccount, async (req, res) => {
@@ -12542,7 +12947,6 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
     return res.status(409).json({ error: "An account with this email already exists." });
   }
   const applicationId = crypto.randomUUID();
-  const emailCode = createEducatorOtp();
   let client;
   try {
     client = await pool.connect();
@@ -12552,9 +12956,11 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
   try {
     await client.query("BEGIN");
     const passwordHash = await bcrypt.hash(password, 10);
+    // A learner account created by a parent is active straight away: the
+    // parent sets the sign-in email and password, so no email code is sent.
     const learner = await client.query(
       `INSERT INTO users(name,email,password_hash,role,tenant_id,is_demo,terms_accepted_at,account_approval_status)
-       VALUES ($1,$2,$3,'student',$4,false,NOW(),'pending_verification')
+       VALUES ($1,$2,$3,'student',$4,false,NOW(),'approved')
        RETURNING id,name,email,role,tenant_id,created_at`,
       [name, email, passwordHash, req.user.tenant_id],
     );
@@ -12574,7 +12980,7 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
       `INSERT INTO family_account_applications(
          id,user_id,tenant_id,role,created_by,guardian_id,relationship,guardian_consent_recorded_at,profile,status
        )
-       VALUES ($1,$2,$3,'student',$4,$5,$6,NOW(),$7::jsonb,'pending_verification')`,
+       VALUES ($1,$2,$3,'student',$4,$5,$6,NOW(),$7::jsonb,'approved')`,
       [
         applicationId,
         learner.rows[0].id,
@@ -12584,11 +12990,6 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
         relationship,
         JSON.stringify(storedProfile),
       ],
-    );
-    await client.query(
-      `INSERT INTO family_account_verification_codes(application_id,channel,code_hash,expires_at)
-       VALUES ($1,'email',$2,NOW()+INTERVAL '10 minutes')`,
-      [applicationId, hashEducatorOtp(applicationId, "email", emailCode)],
     );
     const link = await client.query(
       `INSERT INTO family_links(tenant_id,guardian_id,learner_id,relationship)
@@ -12606,8 +13007,8 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
     }
     const notification = await client.query(
       `INSERT INTO notifications(user_id,title,body)
-       VALUES ($1,'Student account application started',$2) RETURNING *`,
-      [req.user.id, `${name}'s student login is awaiting email verification and profile completion.`],
+       VALUES ($1,'Student account created',$2) RETURNING *`,
+      [req.user.id, `${name} can sign in now with the email and password you set.`],
     );
     await client.query("COMMIT");
     await audit(req, "family.learner.application.create", "family_account_application", applicationId, { relationship });
@@ -12622,20 +13023,12 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
     }
     broadcast({ type: "notification", userId: req.user.id, notification: notification.rows[0] });
     broadcast({ type: "family-link-updated", userId: req.user.id });
-    let delivery;
-    try {
-      delivery = await deliverEducatorOtp({ id: applicationId, email }, "email", emailCode, "family");
-    } catch (error) {
-      console.error(`[family-verification] email delivery failed for application ${applicationId}: ${error.message}`);
-      delivery = { status: "failed" };
-    }
     res.status(201).json({
       applicationId,
-      status: "pending_verification",
+      status: "approved",
       email,
       role: "student",
-      delivery,
-      message: "Student account created and linked. Verify the learner's email and complete the profile to activate the account.",
+      message: `${name}'s account is ready and linked to you. They can sign in now with the email and password you set.`,
       learner: {
         ...learner.rows[0],
         family_link_id: link.rows[0].id,
@@ -12703,13 +13096,20 @@ app.patch("/api/family/learners/:learnerId", authenticate, requireRole("parent")
         source: selectedCurriculum.rows[0].catalog_entry_id ? "approved-catalog" : "parent-custom-syllabus",
       }
       : profile.academicProfile;
+    // Leaderboard sharing is changed only when the request includes it, so
+    // editing a learner's details never withdraws consent by accident.
+    const leaderboardChange = req.body.leaderboardOptIn !== undefined;
     const updatedProfile = {
       ...existingProfile,
       dateOfBirth: profile.dateOfBirth,
       ...(profile.gender ? { gender: profile.gender } : { gender: null }),
       academicProfile,
-      leaderboardDisplayName: profile.leaderboardOptIn ? profile.leaderboardDisplayName : "",
-      leaderboardConsentVersion: profile.leaderboardOptIn ? 1 : null,
+      ...(leaderboardChange
+        ? {
+          leaderboardDisplayName: profile.leaderboardOptIn ? profile.leaderboardDisplayName : "",
+          leaderboardConsentVersion: profile.leaderboardOptIn ? 1 : null,
+        }
+        : {}),
     };
     await client.query("UPDATE users SET name=$1 WHERE id=$2 AND tenant_id=$3", [name, learnerId, req.user.tenant_id]);
     await client.query(
@@ -12720,7 +13120,7 @@ app.patch("/api/family/learners/:learnerId", authenticate, requireRole("parent")
       "UPDATE family_account_applications SET relationship=$1,profile=$2::jsonb,updated_at=NOW() WHERE id=$3",
       [relationship, JSON.stringify(updatedProfile), found.rows[0].application_id],
     );
-    if (profile.leaderboardOptIn) {
+    if (leaderboardChange && profile.leaderboardOptIn) {
       await client.query(
         `INSERT INTO student_reward_accounts(user_id,tenant_id,leaderboard_opt_in,leaderboard_photo_opt_in,leaderboard_display_name,leaderboard_consent_at)
          VALUES ($1,$2,true,false,$3,NOW())
@@ -12728,7 +13128,7 @@ app.patch("/api/family/learners/:learnerId", authenticate, requireRole("parent")
            leaderboard_consent_at=NOW(),updated_at=NOW()`,
         [learnerId, req.user.tenant_id, profile.leaderboardDisplayName],
       );
-    } else {
+    } else if (leaderboardChange) {
       await client.query(
         "UPDATE student_reward_accounts SET leaderboard_opt_in=false,leaderboard_display_name='',leaderboard_consent_at=NULL,updated_at=NOW() WHERE user_id=$1",
         [learnerId],
@@ -12882,9 +13282,11 @@ async function updateStudentAcademicProfile(req, res, studentId, tenantId) {
     grade: selectedAcademicProfile?.grade || req.body.grade,
     academicYear: selectedAcademicProfile?.academicYear || req.body.academicYear,
     subjects: selectedAcademicProfile?.subjects || req.body.subjects,
-  });
+  }, { optional: studentId === req.user.id });
   if (!profile) {
-    return res.status(400).json({ error: "Enter a valid date of birth, board, curriculum, grade, and at least one subject." });
+    return res.status(400).json({ error: studentId === req.user.id
+      ? "Check the date of birth and the length of the academic details."
+      : "Enter a valid date of birth, board, curriculum, grade, and at least one subject." });
   }
   const updated = await pool.query(
     `UPDATE family_account_applications a
@@ -13726,8 +14128,22 @@ app.delete("/api/family/learners/:learnerId", authenticate, requireRole("parent"
 app.get("/api/support/requests", authenticate, async (req, res) => {
   const canReview = ["admin", "system"].includes(req.user.role);
   const result = await pool.query(
-    `SELECT s.id,s.user_id,s.category,s.message,s.status,s.staff_response,s.created_at,s.updated_at,
-       u.name AS requester_name,u.email AS requester_email
+    `SELECT s.id,s.user_id,s.category,s.message,s.status,s.created_at,s.updated_at,
+       u.name AS requester_name,u.email AS requester_email,
+       COALESCE((
+         SELECT jsonb_agg(jsonb_build_object(
+                  'id',m.id,'authorRole',m.author_role,'authorName',COALESCE(author.name,'Former user'),
+                  'message',m.message,'createdAt',m.created_at) ORDER BY m.created_at,m.id)
+         FROM support_request_messages m
+         LEFT JOIN users author ON author.id=m.author_id
+         WHERE m.request_id=s.id
+       ),'[]'::jsonb) AS messages,
+       COALESCE((
+         SELECT jsonb_agg(jsonb_build_object('id',file.id,'name',file.original_name) ORDER BY sf.created_at)
+         FROM support_request_files sf
+         JOIN uploads file ON file.id=sf.upload_id AND file.scan_status IN ('clean','unscanned')
+         WHERE sf.request_id=s.id
+       ),'[]'::jsonb) AS files
      FROM support_requests s
      JOIN users u ON u.id=s.user_id
      WHERE s.tenant_id=$1 AND ($2::boolean=true OR s.user_id=$3)
@@ -13795,9 +14211,13 @@ app.patch("/api/support/requests/:requestId", authenticate, requireRole("admin",
   try {
     await client.query("BEGIN");
     const ticket = await client.query(
-      `UPDATE support_requests SET status=$1,staff_response=$2,responded_by=$3,updated_at=NOW()
+      `UPDATE support_requests
+       SET status=$1,
+           staff_response=COALESCE($2,staff_response),
+           responded_by=CASE WHEN $2::text IS NULL THEN responded_by ELSE $3 END,
+           updated_at=NOW()
        WHERE id=$4 AND tenant_id=$5
-       RETURNING id,user_id,category,message,status,staff_response,created_at,updated_at`,
+       RETURNING id,user_id,category,message,status,created_at,updated_at`,
       [status, response || null, req.user.id, Number(req.params.requestId), req.user.tenant_id],
     );
     if (!ticket.rowCount) {
@@ -13806,6 +14226,11 @@ app.patch("/api/support/requests/:requestId", authenticate, requireRole("admin",
     }
     let notification;
     if (response) {
+      await client.query(
+        `INSERT INTO support_request_messages(request_id,tenant_id,author_id,author_role,message)
+         VALUES ($1,$2,$3,'staff',$4)`,
+        [ticket.rows[0].id, req.user.tenant_id, req.user.id, response],
+      );
       notification = await client.query(
         "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
         [ticket.rows[0].user_id, "Support team replied", `Request #${ticket.rows[0].id}: ${response}`],
@@ -13824,6 +14249,130 @@ app.patch("/api/support/requests/:requestId", authenticate, requireRole("admin",
   } finally {
     client.release();
   }
+});
+
+// Returns the support request when the user is its requester or tenant staff.
+async function findAccessibleSupportRequest(req, requestId, db = pool, lock = false) {
+  if (!/^\d+$/.test(String(requestId))) return null;
+  const result = await db.query(
+    `SELECT id,user_id,category,status FROM support_requests
+     WHERE id=$1 AND tenant_id=$2 AND ($3::boolean OR user_id=$4)${lock ? " FOR UPDATE" : ""}`,
+    [Number(requestId), req.user.tenant_id, ["admin", "system"].includes(req.user.role), req.user.id],
+  );
+  return result.rows[0] || null;
+}
+
+app.post("/api/support/requests/:requestId/messages", authenticate, async (req, res) => {
+  const message = typeof req.body.message === "string" ? req.body.message.trim() : "";
+  if (!message || message.length > 2000) {
+    return res.status(400).json({ error: "Enter a reply of up to 2,000 characters." });
+  }
+  const client = await pool.connect();
+  let saved;
+  try {
+    await client.query("BEGIN");
+    const request = await findAccessibleSupportRequest(req, req.params.requestId, client, true);
+    if (!request || Number(request.user_id) !== Number(req.user.id)) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Support request not found." });
+    }
+    const reopened = request.status === "resolved";
+    await client.query(
+      `INSERT INTO support_request_messages(request_id,tenant_id,author_id,author_role,message)
+       VALUES ($1,$2,$3,'requester',$4)`,
+      [request.id, req.user.tenant_id, req.user.id, message],
+    );
+    const updated = await client.query(
+      `UPDATE support_requests SET status=CASE WHEN status='resolved' THEN 'open' ELSE status END,updated_at=NOW()
+       WHERE id=$1 RETURNING status`,
+      [request.id],
+    );
+    const notifications = await client.query(
+      `INSERT INTO notifications(user_id,title,body)
+       SELECT id,$2,$3 FROM users WHERE tenant_id=$1 AND role IN ('admin','system') AND id<>$4
+       RETURNING *`,
+      [req.user.tenant_id, reopened ? "Support request reopened" : "New reply on a support request",
+        `${request.category} · Request #${request.id}`, req.user.id],
+    );
+    await client.query("COMMIT");
+    saved = { status: updated.rows[0].status, reopened, notifications: notifications.rows };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, saved.reopened ? "support.request.reopen" : "support.request.reply", "support_request", String(req.params.requestId));
+  for (const notification of saved.notifications) {
+    broadcast({ type: "notification", userId: notification.user_id, notification });
+  }
+  broadcast({ type: "support-request-updated", userId: req.user.id, tenantId: req.user.tenant_id });
+  res.status(201).json({ status: saved.status, reopened: saved.reopened });
+});
+
+const supportAttachmentMaxBytes = 5 * 1024 * 1024;
+const supportAttachmentMaxFiles = 5;
+
+app.post("/api/support/requests/:requestId/files", authenticate, attachmentUploadLimiter, async (req, res) => {
+  const fileCount = (requestId, db = pool) => db.query(
+    "SELECT COUNT(*)::int AS count FROM support_request_files WHERE request_id=$1",
+    [requestId],
+  );
+  const request = await findAccessibleSupportRequest(req, req.params.requestId);
+  if (!request) return res.status(404).json({ error: "Support request not found." });
+  const tooMany = `A support request can have up to ${supportAttachmentMaxFiles} files.`;
+  if ((await fileCount(request.id)).rows[0].count >= supportAttachmentMaxFiles) {
+    return res.status(409).json({ error: tooMany });
+  }
+  const received = await receiveAttachment(req, supportAttachmentMaxBytes);
+  const client = await pool.connect();
+  let uploadId;
+  try {
+    await client.query("BEGIN");
+    const locked = await findAccessibleSupportRequest(req, request.id, client, true);
+    if (!locked) throw Object.assign(new Error("Support request not found."), { status: 404 });
+    if ((await fileCount(request.id, client)).rows[0].count >= supportAttachmentMaxFiles) {
+      throw Object.assign(new Error(tooMany), { status: 409 });
+    }
+    const saved = await client.query(
+      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+       VALUES ($1,$2,$3,$4,$5,$6,'unscanned') RETURNING id`,
+      [req.user.id, req.user.tenant_id, received.originalName, received.storedName, received.mimeType, received.sizeBytes],
+    );
+    uploadId = saved.rows[0].id;
+    await client.query(
+      "INSERT INTO support_request_files(request_id,upload_id,uploaded_by) VALUES ($1,$2,$3)",
+      [request.id, uploadId, req.user.id],
+    );
+    await client.query("UPDATE support_requests SET updated_at=NOW() WHERE id=$1", [request.id]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    await fs.promises.unlink(received.storedPath).catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "support.request.file_upload", "support_request", String(request.id), {
+    uploadId, sizeBytes: received.sizeBytes, mimeType: received.mimeType,
+  });
+  broadcast({ type: "support-request-updated", userId: request.user_id, tenantId: req.user.tenant_id });
+  res.status(201).json({ file: { id: uploadId, name: received.originalName } });
+});
+
+app.get("/api/support/requests/:requestId/files/:uploadId", authenticate, async (req, res, next) => {
+  if (!/^\d+$/.test(req.params.uploadId)) return res.status(400).json({ error: "A valid file ID is required." });
+  const request = await findAccessibleSupportRequest(req, req.params.requestId);
+  if (!request) return res.status(404).json({ error: "Support request not found." });
+  const file = await pool.query(
+    `SELECT u.stored_name,u.original_name
+     FROM support_request_files sf
+     JOIN uploads u ON u.id=sf.upload_id AND u.tenant_id=$3 AND u.scan_status IN ('clean','unscanned')
+     WHERE sf.request_id=$1 AND sf.upload_id=$2`,
+    [request.id, Number(req.params.uploadId), req.user.tenant_id],
+  );
+  if (!file.rowCount) return res.status(404).json({ error: "Attachment not found." });
+  sendAttachment(res, next, file.rows[0].stored_name, file.rows[0].original_name);
 });
 
 app.get("/api/safety/cases", authenticate, async (req, res) => {
@@ -13940,6 +14489,26 @@ app.get("/api/notifications", authenticate, async (req, res) => {
     [req.user.id],
   );
   res.json({ notifications: result.rows });
+});
+
+app.post("/api/notifications/read-all", authenticate, async (req, res) => {
+  const result = await pool.query(
+    "UPDATE notifications SET read_at=NOW() WHERE user_id=$1 AND read_at IS NULL",
+    [req.user.id],
+  );
+  if (result.rowCount) broadcast({ type: "notifications-read-all", userId: req.user.id });
+  res.json({ updated: result.rowCount });
+});
+
+app.delete("/api/notifications/:notificationId", authenticate, async (req, res) => {
+  if (!/^\d+$/.test(req.params.notificationId)) return res.status(400).json({ error: "A valid notification is required." });
+  const result = await pool.query(
+    "DELETE FROM notifications WHERE id=$1 AND user_id=$2 RETURNING id",
+    [Number(req.params.notificationId), req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Notification not found." });
+  broadcast({ type: "notification-deleted", userId: req.user.id, notificationId: result.rows[0].id });
+  res.json({ deleted: true });
 });
 
 app.patch("/api/notifications/:notificationId/read", authenticate, async (req, res) => {
@@ -14415,53 +14984,6 @@ app.post("/api/database-backups/:filename/verify", authenticate, requireRole("ad
   }
 });
 
-app.post("/api/payments/provider-event", async (req, res) => {
-  const secret = process.env.PAYMENT_WEBHOOK_SECRET;
-  const signature = String(req.headers["x-edupilot-webhook-signature"] || "");
-  const expectedSignature = secret && req.rawBody
-    ? `sha256=${crypto.createHmac("sha256", secret).update(req.rawBody).digest("hex")}`
-    : "";
-  const providedSignature = Buffer.from(signature);
-  const expectedSignatureBytes = Buffer.from(expectedSignature);
-  const signatureIsValid = providedSignature.length > 0
-    && providedSignature.length === expectedSignatureBytes.length
-    && crypto.timingSafeEqual(providedSignature, expectedSignatureBytes);
-  if (!signatureIsValid) {
-    return res.status(401).json({ error: "Payment webhook secret is invalid." });
-  }
-  const eventId = String(req.body.eventId || "");
-  const invoiceRef = String(req.body.invoiceRef || "");
-  const status = String(req.body.status || "");
-  if (!eventId || !invoiceRef || !["paid","refunded","cancelled","void"].includes(status)) {
-    return res.status(400).json({ error: "Valid eventId, invoiceRef, and status are required." });
-  }
-  const invoice = await pool.query("SELECT id,tenant_id,plan_code FROM invoices WHERE invoice_ref=$1", [invoiceRef]);
-  if (!invoice.rowCount) return res.status(404).json({ error: "Invoice not found." });
-  if (invoice.rows[0].plan_code) {
-    return res.status(409).json({ error: "Plan invoices use manual JazzCash verification; submit the transfer reference for Finance review." });
-  }
-  const providerStatus = status === "paid" ? "paid_manual" : status === "refunded" ? "refunded" : status;
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    await client.query(
-      "INSERT INTO payment_events(provider,provider_event_id,invoice_id,payload,processed) VALUES ($1,$2,$3,$4,true)",
-      ["configured-gateway", eventId, invoice.rows[0].id, JSON.stringify(req.body)],
-    );
-    await client.query("UPDATE invoices SET status=$1,updated_at=NOW(),manual_reference=$2 WHERE id=$3",
-      [providerStatus, `provider-event:${eventId}`, invoice.rows[0].id]);
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    if (error.code === "23505") return res.status(200).json({ duplicate: true, message: "Event already processed." });
-    throw error;
-  } finally {
-    client.release();
-  }
-  broadcast({ type: "invoice-updated", invoiceRef, status: providerStatus, tenantId: Number(invoice.rows[0].tenant_id) });
-  res.json({ processed: true, invoiceRef, status: providerStatus });
-});
-
 app.post("/api/notifications/send", authenticate, notificationSendLimiter, async (req, res) => {
   const channel = String(req.body.channel || "inapp");
   const title = String(req.body.title || "").trim();
@@ -14558,6 +15080,7 @@ app.get("/design-system.css", (req, res) => {
   res.sendFile(path.join(__dirname, "design-system.css"));
 });
 app.use("/assets", express.static(path.join(__dirname, "assets"), { dotfiles: "deny", fallthrough: false }));
+app.use("/client", express.static(path.join(__dirname, "client"), { dotfiles: "deny", fallthrough: false, setHeaders: (res) => res.set("Cache-Control", "no-store") }));
 app.use((error, req, res, next) => {
   console.error("Request failed:", error.message);
   if (res.headersSent) return next(error);

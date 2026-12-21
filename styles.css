@@ -9017,12 +9017,6 @@ body.demo-reduced-motion *::after {
   margin-top: auto;
 }
 
-.public-payment-instructions {
-  max-width: 760px;
-  margin: 14px auto 0;
-  white-space: pre-line;
-}
-
 .invoice-reference-form {
   flex-basis: 100%;
   margin-top: 12px;

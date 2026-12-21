@@ -4,7 +4,6 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
   normalizeAccessRoleChange,
-  normalizeFinanceReconciliation,
   normalizeSafetyCaseDecision,
   normalizeSafetyReport,
 } = require("../operations-validation");
@@ -45,26 +44,13 @@ test("safety decisions require an allowed status and a reviewer note", () => {
   assert.equal(normalizeSafetyCaseDecision({ status: "resolved", reviewerNote: " " }), null);
 });
 
-test("reconciliation decisions require an invoice id, supported outcome, and note", () => {
-  assert.deepEqual(normalizeFinanceReconciliation({
-    invoiceId: "12",
-    decision: "unmatched",
-    note: "Reference did not match the submitted transfer.",
-  }), {
-    invoiceId: 12,
-    decision: "unmatched",
-    note: "Reference did not match the submitted transfer.",
-  });
-  assert.equal(normalizeFinanceReconciliation({ invoiceId: "0", decision: "matched", note: "OK" }), null);
-  assert.equal(normalizeFinanceReconciliation({ invoiceId: 12, decision: "approved", note: "OK" }), null);
-});
-
 test("access changes allow supported roles and only valid teacher/tutor dual roles", () => {
   assert.deepEqual(normalizeAccessRoleChange({ role: "teacher", secondaryRole: "tutor" }), {
     role: "teacher",
     secondaryRole: "tutor",
   });
-  assert.deepEqual(normalizeAccessRoleChange({ role: "finance" }), { role: "finance", secondaryRole: null });
+  assert.deepEqual(normalizeAccessRoleChange({ role: "parent" }), { role: "parent", secondaryRole: null });
+  assert.equal(normalizeAccessRoleChange({ role: "finance" }), null);
   assert.equal(normalizeAccessRoleChange({ role: "system" }), null);
   assert.equal(normalizeAccessRoleChange({ role: "student", secondaryRole: "teacher" }), null);
 });
