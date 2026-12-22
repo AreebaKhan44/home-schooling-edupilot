@@ -1,0 +1,107 @@
+/* Admin / Super Admin people screens: Teachers, Tutors, Parents, Students. */
+.ep-people { display: grid; gap: 18px; }
+
+.ep-people-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ep-people-head p {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: #5b6b82;
+  font-size: 14px;
+}
+.ep-people-head p .icon { width: 16px; height: 16px; color: #257de0; }
+
+.ep-people-toolbar {
+  display: grid;
+  grid-template-columns: minmax(220px, 2fr) repeat(3, minmax(140px, 1fr)) auto;
+  align-items: end;
+  gap: 12px;
+  padding: 16px 18px;
+}
+.ep-people-toolbar-actions { display: flex; gap: 8px; }
+@media (max-width: 1100px) {
+  .ep-people-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ep-people-search, .ep-people-toolbar-actions { grid-column: 1 / -1; }
+}
+
+.ep-people-table td { vertical-align: middle; }
+.ep-people-table small { color: #5b6b82; font-size: 12px; }
+.ep-people-muted { color: #8a99ad; font-style: italic; }
+.ep-people-person { display: flex; align-items: center; gap: 12px; min-width: 220px; }
+.ep-people-person > span:last-child { display: grid; gap: 2px; min-width: 0; }
+.ep-people-person small { overflow-wrap: anywhere; }
+
+.ep-people-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #1d5fb0;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.ep-people-name { color: #153354; font-size: 15px; }
+.ep-people-link:hover { color: #1d5fb0; text-decoration: underline; }
+.ep-people-link:focus-visible { outline: 2px solid #257de0; outline-offset: 3px; border-radius: 6px; }
+
+.ep-people-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.ep-portal .ep-people-btn { min-height: 36px; padding: 6px 12px; font-size: 13px; white-space: nowrap; }
+.ep-icon-button {
+  display: inline-grid;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  place-items: center;
+  border: 1px solid #d5e2f3;
+  border-radius: 12px;
+  background: #fff;
+  color: #153354;
+  cursor: pointer;
+}
+.ep-icon-button .icon { width: 16px; height: 16px; }
+.ep-icon-button:hover { border-color: #9fc3ef; background: #f3f7fd; }
+.ep-icon-button.is-danger { color: #b42318; }
+.ep-icon-button.is-danger:hover { border-color: #f5b5ae; background: #fff1f0; }
+.ep-icon-button:focus-visible { outline: 2px solid #257de0; outline-offset: 2px; }
+
+.ep-people-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: #5b6b82;
+  font-size: 14px;
+}
+.ep-people-pager > div { display: flex; align-items: center; gap: 10px; }
+.ep-people-pager .ep-button:disabled { opacity: .5; cursor: not-allowed; }
+
+.ep-people-message h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: #153354;
+  font-size: 17px;
+}
+.ep-people-message h3 .icon { width: 18px; height: 18px; color: #257de0; }
+
+.ep-people-empty {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 36px 12px;
+  color: #5b6b82;
+  text-align: center;
+}
+.ep-people-empty .icon { width: 36px; height: 36px; color: #9fc3ef; }
+.ep-people-empty h3 { margin: 6px 0 0; color: #153354; font-size: 18px; }
+.ep-people-empty p { margin: 0; }

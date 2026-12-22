@@ -22,9 +22,27 @@ const { isPlannerDate, isPlannerDateTime } = require("./planner-validation");
 const { normalizeRubricCriteria, sumRubricScores } = require("./academy-validation");
 const { normalizeHomeFamilyDetails } = require("./home-family-validation");
 const { fetchStbbCurriculumDrafts } = require("./stbb-curriculum-sync");
+const {
+  registerCurriculumRoutes, seedCurriculumLibrary, convertLegacyCurriculumValues,
+  checkLearnerCurriculum, recordCurriculumRequest,
+} = require("./curriculum-routes");
+const { registerLearningRoutes, setupLearning } = require("./curriculum-learning-routes");
+const { registerMaterialRoutes, setupMaterials } = require("./materials-routes");
 const { normalizeAdminApplicationInput } = require("./admin-application-validation");
 const { normalizeSuperAdminBootstrapInput } = require("./super-admin-bootstrap-validation");
 const { calculateAge, normalizeDateOfBirth, normalizeStudentProfile } = require("./student-profile-validation");
+const {
+  normalizeTeacherPublicProfile, teacherProfileCompleteness, experienceYears: teacherExperienceYears,
+} = require("./teacher-profile-validation");
+const { learnerContext, scoreTeacher, gradeKey, boardMatches } = require("./teacher-recommendation");
+const {
+  DAILY_NEW_MESSAGE_REQUESTS, DAILY_CONNECTION_REQUESTS, familyReportReasons,
+  normalizeChatText, familySendDecision, messagesLeft,
+} = require("./teacher-messaging");
+const {
+  chatMediaKinds, chatHeaderBytes, chatReactions, MAX_VOICE_MS,
+  detectChatMedia, canDeleteForEveryone, messageTick,
+} = require("./chat-media");
 const {
   MAX_LIVE_ROOM_PARTICIPANTS,
   MAX_LIVE_CLASS_LEARNERS,
@@ -1824,6 +1842,160 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
     END $$;
     CREATE INDEX IF NOT EXISTS idx_uploads_tenant ON uploads(tenant_id, created_at);
     ALTER TABLE users ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS join_source TEXT
+      CHECK (join_source IS NULL OR join_source IN ('qr_code','social_media','referral','direct'));
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS join_detail TEXT CHECK (join_detail IS NULL OR length(join_detail) <= 80);
+    CREATE INDEX IF NOT EXISTS idx_users_join_growth ON users(created_at, join_source) WHERE is_demo=false;
+    CREATE TABLE IF NOT EXISTS teacher_public_profiles (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      profile JSONB NOT NULL DEFAULT '{}'::jsonb,
+      is_published BOOLEAN NOT NULL DEFAULT false,
+      published_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_teacher_public_profiles_published
+      ON teacher_public_profiles(published_at DESC) WHERE is_published;
+    CREATE TABLE IF NOT EXISTS teacher_saved (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      teacher_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (user_id, teacher_id)
+    );
+    CREATE TABLE IF NOT EXISTS user_blocks (
+      blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (blocker_id, blocked_id),
+      CHECK (blocker_id <> blocked_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_blocks_blocked ON user_blocks(blocked_id, blocker_id);
+    CREATE TABLE IF NOT EXISTS teacher_reviews (
+      id BIGSERIAL PRIMARY KEY,
+      teacher_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      reviewer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+      comment TEXT NOT NULL DEFAULT '' CHECK (length(comment) <= 1000),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (teacher_id, reviewer_id)
+    );
+    CREATE TABLE IF NOT EXISTS teacher_suggestions (
+      id UUID PRIMARY KEY,
+      learner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      teacher_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 500),
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','dismissed')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (learner_id, teacher_id)
+    );
+    CREATE TABLE IF NOT EXISTS conversations (
+      id UUID PRIMARY KEY,
+      teacher_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      family_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      started_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'request' CHECK (status IN ('request','accepted','declined')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      accepted_at TIMESTAMPTZ,
+      last_message_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (teacher_id, family_id),
+      CHECK (teacher_id <> family_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_conversations_teacher ON conversations(teacher_id,status,last_message_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_conversations_family ON conversations(family_id,last_message_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_conversations_started ON conversations(started_by,created_at DESC);
+    CREATE TABLE IF NOT EXISTS conversation_members (
+      conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      last_read_at TIMESTAMPTZ,
+      hidden_at TIMESTAMPTZ,
+      PRIMARY KEY (conversation_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_conversation_members_user ON conversation_members(user_id);
+    CREATE TABLE IF NOT EXISTS conversation_messages (
+      id UUID PRIMARY KEY,
+      conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+      sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      body TEXT NOT NULL DEFAULT '' CHECK (length(body) <= 4000),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_conversation_messages_thread ON conversation_messages(conversation_id,created_at,id);
+    CREATE INDEX IF NOT EXISTS idx_educator_connection_requests_requested_by ON educator_connection_requests(requested_by,created_at DESC);
+    ALTER TABLE conversation_messages
+      ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'text',
+      ADD COLUMN IF NOT EXISTS upload_id INTEGER REFERENCES uploads(id) ON DELETE SET NULL,
+      ADD COLUMN IF NOT EXISTS duration_ms INTEGER,
+      ADD COLUMN IF NOT EXISTS reply_to_id UUID REFERENCES conversation_messages(id) ON DELETE SET NULL,
+      ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS meta JSONB NOT NULL DEFAULT '{}'::jsonb;
+    CREATE INDEX IF NOT EXISTS idx_conversation_messages_sender ON conversation_messages(sender_id,created_at DESC);
+    ALTER TABLE conversation_members
+      ADD COLUMN IF NOT EXISTS last_delivered_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS muted_until TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS cleared_at TIMESTAMPTZ;
+    CREATE TABLE IF NOT EXISTS message_reactions (
+      message_id UUID NOT NULL REFERENCES conversation_messages(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      emoji TEXT NOT NULL CHECK (length(emoji) <= 16),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (message_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS message_hidden (
+      message_id UUID NOT NULL REFERENCES conversation_messages(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (message_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS message_stars (
+      message_id UUID NOT NULL REFERENCES conversation_messages(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (message_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_message_stars_user ON message_stars(user_id,created_at DESC);
+    CREATE TABLE IF NOT EXISTS conversation_calls (
+      id UUID PRIMARY KEY,
+      conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+      caller_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      callee_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      video BOOLEAN NOT NULL DEFAULT false,
+      status TEXT NOT NULL DEFAULT 'ringing'
+        CHECK (status IN ('ringing','accepted','declined','missed','cancelled','ended')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      answered_at TIMESTAMPTZ,
+      ended_at TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS idx_conversation_calls_caller ON conversation_calls(caller_id,status,created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_conversation_calls_callee ON conversation_calls(callee_id,status,created_at DESC);
+    CREATE TABLE IF NOT EXISTS user_chat_settings (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      show_last_seen BOOLEAN NOT NULL DEFAULT true,
+      read_receipts BOOLEAN NOT NULL DEFAULT true,
+      last_seen_at TIMESTAMPTZ,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE safety_cases ADD COLUMN IF NOT EXISTS reported_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+    CREATE INDEX IF NOT EXISTS idx_safety_cases_reported ON safety_cases(reported_user_id,status,created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_safety_cases_reporter_time ON safety_cases(reporter_id,created_at DESC);
+    CREATE TABLE IF NOT EXISTS safety_case_messages (
+      case_id BIGINT NOT NULL REFERENCES safety_cases(id) ON DELETE CASCADE,
+      message_id UUID NOT NULL,
+      sender_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      sender_name TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'text',
+      body TEXT NOT NULL DEFAULT '',
+      upload_id INTEGER REFERENCES uploads(id) ON DELETE SET NULL,
+      file_name TEXT NOT NULL DEFAULT '',
+      mime_type TEXT NOT NULL DEFAULT '',
+      sent_at TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY (case_id, message_id)
+    );
+    ALTER TABLE educator_connection_requests ADD COLUMN IF NOT EXISTS subject TEXT NOT NULL DEFAULT '';
+    ALTER TABLE educator_connection_requests ADD COLUMN IF NOT EXISTS wants_trial BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE learning_courses ADD COLUMN IF NOT EXISTS public_listing BOOLEAN NOT NULL DEFAULT false;
     CREATE INDEX IF NOT EXISTS idx_learning_courses_public_listing
       ON learning_courses(updated_at DESC) WHERE status='published' AND public_listing=true;
@@ -2272,6 +2444,1989 @@ app.get("/api/live/classes/:classId/token", authenticate, requireRole("student",
   res.json({ url: config.liveKitUrl, token });
 });
 
+// ---- Teacher public profile (Teacher Connect, phase 1) -------------------
+
+const teacherModeFromSignup = { online: ["online"], in_person: ["home"], both: ["online", "home"] };
+
+// First-time profile, pre-filled from what the teacher gave at sign-up.
+function teacherProfileFromSignup(application) {
+  if (!application) return normalizeTeacherPublicProfile({}).profile;
+  const pro = application.professional_profile || {};
+  const cut = (value, max) => String(value || "").trim().slice(0, max);
+  const split = (value, pattern = /,/) => String(value || "").split(pattern).map((item) => cut(item, 60)).filter(Boolean);
+  const draft = {
+    headline: cut(pro.professionalTitle, 120),
+    bio: cut(pro.bio, 1500),
+    city: cut(pro.city, 80),
+    timezone: cut(pro.timezone, 80),
+    subjects: split(application.subject_specialization, /,|\band\b|&/i).slice(0, 12),
+    grades: split(pro.gradeLevels).slice(0, 15),
+    languages: split(pro.teachingLanguages).slice(0, 8),
+    modes: teacherModeFromSignup[pro.teachingMode] || [],
+    hourlyRate: pro.hourlyRate ?? "",
+    rateCurrency: ["PKR", "USD", "GBP", "AED", "SAR", "EUR"].includes(pro.rateCurrency) ? pro.rateCurrency : "PKR",
+    education: application.qualification || application.institution
+      ? [{ degree: cut(application.qualification, 120), institution: cut(application.institution, 120), field: "", year: "" }]
+      : [],
+    certifications: split(pro.certifications).slice(0, 10).map((name) => ({ name: cut(name, 120), issuer: "", year: "" })),
+    achievements: String(pro.awardsPublications || "").split("\n").map((item) => cut(item, 200)).filter(Boolean).slice(0, 10),
+    availabilityNote: cut(pro.availability, 200),
+    portfolioUrl: /^https:\/\//i.test(pro.portfolioUrl || "") ? cut(pro.portfolioUrl, 300) : "",
+  };
+  const result = normalizeTeacherPublicProfile(draft);
+  return result.profile || normalizeTeacherPublicProfile({}).profile;
+}
+
+async function loadTeacherProfileRow(userId) {
+  const result = await pool.query(
+    `SELECT u.id,u.name,u.role,u.secondary_role,u.created_at,u.email_verified_at,u.phone_verified_at,
+            (u.profile_photo_upload_id IS NOT NULL) has_photo,
+            p.profile,p.is_published,p.published_at,p.updated_at,
+            row_to_json(e) application
+     FROM users u
+     LEFT JOIN teacher_public_profiles p ON p.user_id=u.id
+     LEFT JOIN educator_applications e ON e.user_id=u.id
+     WHERE u.id=$1`,
+    [userId],
+  );
+  return result.rows[0] || null;
+}
+
+// What families see. Built only from the public profile and a few account
+// facts; never includes phone, email, ID number, documents or address.
+function publicTeacherView(row, { photoUrl } = {}) {
+  const profile = row.profile && Object.keys(row.profile).length ? row.profile : teacherProfileFromSignup(row.application);
+  const application = row.application || {};
+  const listedYears = teacherExperienceYears(profile.experience || []);
+  return {
+    id: row.id,
+    name: row.name,
+    roles: [row.role, row.secondary_role].filter((role) => ["teacher", "tutor"].includes(role)),
+    photoUrl: row.has_photo ? (photoUrl || `/api/teachers/${row.id}/photo`) : null,
+    memberSince: row.created_at,
+    experienceYears: listedYears || Number(application.experience_years) || 0,
+    badges: {
+      emailVerified: Boolean(row.email_verified_at),
+      phoneVerified: Boolean(row.phone_verified_at),
+      documentsProvided: Boolean(application.qualification_upload_id || application.identity_document_upload_id
+        || application.educator_id_upload_id || application.background_check_upload_id),
+    },
+    profile: {
+      ...profile,
+      hourlyRate: profile.showRate === false ? null : profile.hourlyRate,
+    },
+    isPublished: Boolean(row.is_published),
+    publishedAt: row.published_at,
+  };
+}
+
+function ownTeacherProfileResponse(row) {
+  const profile = row.profile && Object.keys(row.profile).length ? row.profile : teacherProfileFromSignup(row.application);
+  return {
+    profile,
+    isPublished: Boolean(row.is_published),
+    publishedAt: row.published_at,
+    updatedAt: row.updated_at,
+    savedBefore: Boolean(row.updated_at),
+    hasPhoto: Boolean(row.has_photo),
+    completeness: teacherProfileCompleteness(profile, { hasPhoto: row.has_photo }),
+    preview: publicTeacherView({ ...row, profile, is_published: row.is_published }, { photoUrl: "/api/auth/profile/photo" }),
+  };
+}
+
+app.get("/api/teacher/public-profile", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const row = await loadTeacherProfileRow(req.user.id);
+  if (!row) return res.status(404).json({ error: "Account not found." });
+  res.set("Cache-Control", "no-store");
+  const response = ownTeacherProfileResponse(row);
+  response.preview.responseStats = await teacherResponseStats(req.user.id);
+  res.json(response);
+});
+
+app.put("/api/teacher/public-profile", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  if (req.user.is_demo) return res.status(403).json({ error: "Demo accounts cannot publish a teacher profile." });
+  const { profile, error } = normalizeTeacherPublicProfile(req.body?.profile);
+  if (error) return res.status(400).json({ error });
+  const current = await loadTeacherProfileRow(req.user.id);
+  const completeness = teacherProfileCompleteness(profile, { hasPhoto: current?.has_photo });
+  const unpublish = Boolean(current?.is_published) && !completeness.canPublish;
+  await pool.query(
+    `INSERT INTO teacher_public_profiles(user_id,profile,updated_at) VALUES ($1,$2::jsonb,NOW())
+     ON CONFLICT (user_id) DO UPDATE SET profile=EXCLUDED.profile,updated_at=NOW(),
+       is_published=CASE WHEN $3::boolean THEN false ELSE teacher_public_profiles.is_published END`,
+    [req.user.id, JSON.stringify(profile), unpublish],
+  );
+  await audit(req, "teacher.public_profile.update", "user", String(req.user.id), { unpublished: unpublish });
+  const row = await loadTeacherProfileRow(req.user.id);
+  res.json({
+    ...ownTeacherProfileResponse(row),
+    message: unpublish
+      ? "Saved. Your profile was hidden from families because a required section is now empty."
+      : "Profile saved.",
+  });
+});
+
+app.post("/api/teacher/public-profile/publish", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  if (req.user.is_demo) return res.status(403).json({ error: "Demo accounts cannot publish a teacher profile." });
+  if (typeof req.body?.published !== "boolean") return res.status(400).json({ error: "Choose publish or unpublish." });
+  const current = await loadTeacherProfileRow(req.user.id);
+  if (!current) return res.status(404).json({ error: "Account not found." });
+  const profile = current.profile && Object.keys(current.profile).length ? current.profile : teacherProfileFromSignup(current.application);
+  if (req.body.published && !teacherProfileCompleteness(profile, { hasPhoto: current.has_photo }).canPublish) {
+    return res.status(400).json({ error: "Finish the required sections before publishing." });
+  }
+  await pool.query(
+    `INSERT INTO teacher_public_profiles(user_id,profile,is_published,published_at,updated_at)
+     VALUES ($1,$2::jsonb,$3,CASE WHEN $3 THEN NOW() END,NOW())
+     ON CONFLICT (user_id) DO UPDATE SET is_published=$3,
+       published_at=CASE WHEN $3 THEN NOW() ELSE teacher_public_profiles.published_at END,updated_at=NOW()`,
+    [req.user.id, JSON.stringify(profile), req.body.published],
+  );
+  await audit(req, `teacher.public_profile.${req.body.published ? "publish" : "unpublish"}`, "user", String(req.user.id));
+  const row = await loadTeacherProfileRow(req.user.id);
+  res.json({ ...ownTeacherProfileResponse(row), message: req.body.published ? "Your profile is now visible to families." : "Your profile is hidden from families." });
+});
+
+// ---- Find teachers (Teacher Connect, phase 2) ----------------------------
+
+async function isBlockedEitherWay(userA, userB) {
+  const result = await pool.query(
+    `SELECT 1 FROM user_blocks
+     WHERE (blocker_id=$1 AND blocked_id=$2) OR (blocker_id=$2 AND blocked_id=$1) LIMIT 1`,
+    [userA, userB],
+  );
+  return result.rowCount > 0;
+}
+
+// The learners this parent or student can look for teachers for.
+async function teacherSearchLearners(user) {
+  const result = await pool.query(
+    `SELECT u.id,u.name,fa.profile->'academicProfile' "academicProfile",fa.profile->>'gradeLevel' "gradeLevel",
+            fa.profile->>'city' city,fa.profile->>'preferredLanguage' "preferredLanguage"
+     FROM users u LEFT JOIN family_account_applications fa ON fa.user_id=u.id
+     WHERE u.is_active AND (
+       ($2='student' AND u.id=$1)
+       OR ($2='parent' AND u.id IN (
+         SELECT l.learner_id FROM family_links l WHERE l.guardian_id=$1 AND l.revoked_at IS NULL))
+     )
+     ORDER BY u.name`,
+    [user.id, user.role],
+  );
+  return result.rows;
+}
+
+function learnerSummary(learner) {
+  const academic = learner.academicProfile || {};
+  return {
+    id: learner.id,
+    name: learner.name,
+    grade: academic.grade ? `Class ${academic.grade}`.replace(/^Class (\D)/, "$1") : learner.gradeLevel || "",
+    board: academic.board || "",
+    subjects: Array.isArray(academic.subjects) ? academic.subjects : [],
+  };
+}
+
+async function publishedTeacherRows(viewerId, teacherId = null) {
+  const result = await pool.query(
+    `SELECT u.id,u.name,u.role,u.secondary_role,u.created_at,u.email_verified_at,u.phone_verified_at,u.tenant_id,
+            (u.profile_photo_upload_id IS NOT NULL) has_photo,
+            p.profile,p.is_published,p.published_at,p.updated_at,row_to_json(e) application,
+            COALESCE(rv.average,0)::float rating_average,COALESCE(rv.count,0)::int rating_count,
+            EXISTS (SELECT 1 FROM teacher_saved s WHERE s.user_id=$1 AND s.teacher_id=u.id) saved,
+            EXISTS (SELECT 1 FROM user_blocks b WHERE b.blocker_id=$1 AND b.blocked_id=u.id) blocked_by_me
+     FROM teacher_public_profiles p
+     JOIN users u ON u.id=p.user_id
+     LEFT JOIN educator_applications e ON e.user_id=u.id
+     LEFT JOIN LATERAL (SELECT AVG(r.rating) average,COUNT(*) count FROM teacher_reviews r WHERE r.teacher_id=u.id) rv ON true
+     WHERE p.is_published AND u.is_active AND u.id<>$1
+       AND ($2::int IS NULL OR u.id=$2)
+       AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.blocker_id=u.id AND b.blocked_id=$1)
+       AND (SELECT COUNT(DISTINCT sc.reporter_id) FROM safety_cases sc
+            WHERE sc.reported_user_id=u.id AND sc.status IN ('open','in_review')
+              AND sc.created_at > NOW() - INTERVAL '30 days') < ${LIMIT_REPORTERS}
+     ORDER BY p.published_at DESC
+     LIMIT 2000`,
+    [viewerId, teacherId],
+  );
+  return result.rows;
+}
+
+function teacherCard(row, scoring, connectionStatus) {
+  const view = publicTeacherView(row);
+  const profile = view.profile;
+  return {
+    id: view.id,
+    name: view.name,
+    roles: view.roles,
+    photoUrl: view.photoUrl,
+    headline: profile.headline,
+    subjects: profile.subjects || [],
+    grades: profile.grades || [],
+    languages: profile.languages || [],
+    modes: profile.modes || [],
+    city: profile.city,
+    area: profile.area,
+    hourlyRate: profile.hourlyRate,
+    rateCurrency: profile.rateCurrency,
+    offersTrial: Boolean(profile.offersTrial),
+    experienceYears: view.experienceYears,
+    badges: view.badges,
+    rating: { average: Math.round(row.rating_average * 10) / 10, count: row.rating_count },
+    saved: row.saved,
+    connectionStatus: connectionStatus || null,
+    score: scoring.score,
+    reasons: scoring.reasons,
+  };
+}
+
+const teacherSorts = {
+  recommended: (a, b) => b.score - a.score || b.rating.average - a.rating.average,
+  rating: (a, b) => b.rating.average - a.rating.average || b.rating.count - a.rating.count,
+  experience: (a, b) => b.experienceYears - a.experienceYears,
+  fee_low: (a, b) => (a.hourlyRate ?? Infinity) - (b.hourlyRate ?? Infinity),
+  fee_high: (a, b) => (b.hourlyRate ?? -1) - (a.hourlyRate ?? -1),
+};
+
+app.get("/api/teachers", authenticate, requireRole("parent", "student"), async (req, res) => {
+  const learners = await teacherSearchLearners(req.user);
+  const selected = learners.find((learner) => String(learner.id) === String(req.query.learnerId)) || learners[0] || null;
+  const me = await pool.query("SELECT personal_profile FROM users WHERE id=$1", [req.user.id]);
+  const family = me.rows[0]?.personal_profile || {};
+  const context = learnerContext(selected || {}, family);
+  const [rows, connections] = await Promise.all([
+    publishedTeacherRows(req.user.id),
+    selected
+      ? pool.query("SELECT teacher_id,status FROM educator_connection_requests WHERE learner_id=$1", [selected.id])
+      : { rows: [] },
+  ]);
+  const statusByTeacher = new Map(connections.rows.map((row) => [row.teacher_id, row.status]));
+  const q = String(req.query.q || "").trim().toLowerCase().slice(0, 100);
+  const filter = (name) => String(req.query[name] || "").trim().toLowerCase();
+  const [subject, grade, board, mode, city, language] = ["subject", "grade", "board", "mode", "city", "language"].map(filter);
+  const maxRate = Number(req.query.maxRate) > 0 ? Number(req.query.maxRate) : null;
+  const includes = (list, value) => (list || []).some((item) => String(item).toLowerCase() === value);
+  let cards = rows
+    .filter((row) => !row.blocked_by_me)
+    .map((row) => {
+      const view = publicTeacherView(row);
+      const scoring = scoreTeacher(view.profile, context, {
+        experienceYears: view.experienceYears, ratingAverage: row.rating_average, ratingCount: row.rating_count,
+      });
+      return teacherCard(row, scoring, statusByTeacher.get(row.id));
+    })
+    .filter((card) => !q || [card.name, card.headline, ...card.subjects, card.city].join(" ").toLowerCase().includes(q))
+    .filter((card) => !subject || includes(card.subjects, subject))
+    .filter((card) => !grade || card.grades.some((item) => gradeKey(item) === gradeKey(grade)))
+    .filter((card) => !mode || card.modes.includes(mode))
+    .filter((card) => !city || String(card.city || "").toLowerCase() === city)
+    .filter((card) => !language || includes(card.languages, language))
+    .filter((card) => !maxRate || (card.hourlyRate !== null && card.hourlyRate <= maxRate))
+    .filter((card) => req.query.saved !== "1" || card.saved)
+    .filter((card) => req.query.trial !== "1" || card.offersTrial);
+  if (board) {
+    const boardRows = new Map(rows.map((row) => [row.id, publicTeacherView(row).profile.boards || []]));
+    cards = cards.filter((card) => boardRows.get(card.id).some((item) => item.toLowerCase() === board || boardMatches(item, board)));
+  }
+  const sort = Object.hasOwn(teacherSorts, String(req.query.sort)) ? String(req.query.sort) : "recommended";
+  cards.sort(teacherSorts[sort]);
+  const pageSize = 12;
+  const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+  const facets = { cities: new Set(), subjects: new Set() };
+  for (const row of rows) {
+    const profile = publicTeacherView(row).profile;
+    if (profile.city) facets.cities.add(profile.city);
+    for (const item of profile.subjects || []) facets.subjects.add(item);
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({
+    learners: learners.map(learnerSummary),
+    selectedLearnerId: selected?.id || null,
+    sort,
+    total: cards.length,
+    page,
+    pageSize,
+    teachers: cards.slice((page - 1) * pageSize, page * pageSize),
+    facets: { cities: [...facets.cities].sort(), subjects: [...facets.subjects].sort() },
+  });
+});
+
+app.get("/api/teachers/:teacherId", authenticate, requireRole("parent", "student"), async (req, res) => {
+  const teacherId = Number(req.params.teacherId);
+  if (!Number.isSafeInteger(teacherId) || teacherId < 1) return res.status(400).json({ error: "Invalid teacher." });
+  const [row] = await publishedTeacherRows(req.user.id, teacherId);
+  if (!row) return res.status(404).json({ error: "This teacher profile is not available." });
+  const learners = await teacherSearchLearners(req.user);
+  const [connections, reviews, myReview, suggestion] = await Promise.all([
+    pool.query(
+      `SELECT id,learner_id "learnerId",status,subject,wants_trial "wantsTrial",created_at "createdAt"
+       FROM educator_connection_requests WHERE teacher_id=$1 AND learner_id=ANY($2::int[])`,
+      [teacherId, learners.map((learner) => learner.id)],
+    ),
+    pool.query(
+      `SELECT r.id,r.rating,r.comment,r.created_at "createdAt",split_part(u.name,' ',1) "reviewerName"
+       FROM teacher_reviews r JOIN users u ON u.id=r.reviewer_id
+       WHERE r.teacher_id=$1 ORDER BY r.created_at DESC LIMIT 20`,
+      [teacherId],
+    ),
+    pool.query("SELECT rating,comment FROM teacher_reviews WHERE teacher_id=$1 AND reviewer_id=$2", [teacherId, req.user.id]),
+    req.user.role === "student"
+      ? pool.query("SELECT id,status,note FROM teacher_suggestions WHERE learner_id=$1 AND teacher_id=$2", [req.user.id, teacherId])
+      : { rows: [] },
+  ]);
+  const view = publicTeacherView(row);
+  view.responseStats = await teacherResponseStats(teacherId);
+  const accepted = connections.rows.some((connection) => connection.status === "accepted");
+  res.set("Cache-Control", "no-store");
+  res.json({
+    teacher: view,
+    rating: { average: Math.round(row.rating_average * 10) / 10, count: row.rating_count },
+    reviews: reviews.rows,
+    relation: {
+      saved: row.saved,
+      blockedByMe: row.blocked_by_me,
+      learners: learners.map((learner) => ({
+        ...learnerSummary(learner),
+        connection: connections.rows.find((connection) => connection.learnerId === learner.id) || null,
+      })),
+      canReview: req.user.role === "parent" && accepted,
+      myReview: myReview.rows[0] || null,
+      suggestion: suggestion.rows[0] || null,
+    },
+  });
+});
+
+app.get("/api/teachers/:teacherId/photo", authenticate, async (req, res, next) => {
+  const teacherId = Number(req.params.teacherId);
+  if (!Number.isSafeInteger(teacherId) || teacherId < 1) return res.status(400).json({ error: "Invalid teacher." });
+  const owner = await pool.query(
+    `SELECT u.tenant_id FROM users u JOIN teacher_public_profiles p ON p.user_id=u.id
+     WHERE u.id=$1 AND (p.is_published OR u.id=$2)`,
+    [teacherId, req.user.id],
+  );
+  if (!owner.rowCount) return res.status(404).json({ error: "Profile photo not found." });
+  return sendProfilePhoto(res, next, teacherId, owner.rows[0].tenant_id);
+});
+
+async function requirePublishedTeacher(req, res) {
+  const teacherId = Number(req.params.teacherId);
+  if (!Number.isSafeInteger(teacherId) || teacherId < 1 || teacherId === req.user.id) {
+    res.status(400).json({ error: "Invalid teacher." });
+    return null;
+  }
+  const found = await pool.query(
+    `SELECT u.id,u.name FROM users u JOIN teacher_public_profiles p ON p.user_id=u.id
+     WHERE u.id=$1 AND p.is_published AND u.is_active`,
+    [teacherId],
+  );
+  if (!found.rowCount) {
+    res.status(404).json({ error: "This teacher profile is not available." });
+    return null;
+  }
+  return found.rows[0];
+}
+
+app.post("/api/teachers/:teacherId/save", authenticate, requireRole("parent", "student"), async (req, res) => {
+  const teacher = await requirePublishedTeacher(req, res);
+  if (!teacher) return;
+  if (req.body?.saved === false) {
+    await pool.query("DELETE FROM teacher_saved WHERE user_id=$1 AND teacher_id=$2", [req.user.id, teacher.id]);
+  } else {
+    await pool.query("INSERT INTO teacher_saved(user_id,teacher_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [req.user.id, teacher.id]);
+  }
+  res.json({ saved: req.body?.saved !== false, message: req.body?.saved === false ? "Removed from saved teachers." : "Teacher saved." });
+});
+
+app.post("/api/teachers/:teacherId/block", authenticate, requireRole("parent", "student"), async (req, res) => {
+  const teacherId = Number(req.params.teacherId);
+  if (!Number.isSafeInteger(teacherId) || teacherId < 1 || teacherId === req.user.id) return res.status(400).json({ error: "Invalid teacher." });
+  const exists = await pool.query("SELECT 1 FROM users WHERE id=$1 AND (role IN ('teacher','tutor') OR secondary_role IN ('teacher','tutor'))", [teacherId]);
+  if (!exists.rowCount) return res.status(404).json({ error: "Teacher not found." });
+  if (req.body?.blocked !== false) await endCallsBetween(req.user.id, teacherId);
+  if (req.body?.blocked === false) {
+    await pool.query("DELETE FROM user_blocks WHERE blocker_id=$1 AND blocked_id=$2", [req.user.id, teacherId]);
+  } else {
+    await pool.query("INSERT INTO user_blocks(blocker_id,blocked_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [req.user.id, teacherId]);
+    await pool.query("DELETE FROM teacher_saved WHERE user_id=$1 AND teacher_id=$2", [req.user.id, teacherId]);
+  }
+  await audit(req, req.body?.blocked === false ? "user.unblock" : "user.block", "user", String(teacherId));
+  res.json({ blocked: req.body?.blocked !== false, message: req.body?.blocked === false ? "Teacher unblocked." : "Teacher blocked. They will no longer appear for you or be able to contact you." });
+});
+
+const teacherReportReasons = new Set([
+  "Fake or misleading profile", "Inappropriate content", "Asked for payment outside EduPilot",
+  "Harassment or unsafe behaviour", "Spam", "Other",
+]);
+
+app.post("/api/teachers/:teacherId/report", authenticate, requireRole("parent", "student"), async (req, res) => {
+  const teacherId = Number(req.params.teacherId);
+  const reason = String(req.body?.reason || "");
+  const details = String(req.body?.details || "").trim();
+  if (!Number.isSafeInteger(teacherId) || teacherId < 1 || !teacherReportReasons.has(reason) || details.length > 1500) {
+    return res.status(400).json({ error: "Choose a reason and keep details under 1,500 characters." });
+  }
+  const teacher = await pool.query("SELECT id,name FROM users WHERE id=$1 AND (role IN ('teacher','tutor') OR secondary_role IN ('teacher','tutor'))", [teacherId]);
+  if (!teacher.rowCount) return res.status(404).json({ error: "Teacher not found." });
+  if (await reportLimitReached(req.user.id)) return res.status(429).json({ error: reportLimitMessage });
+  const created = await pool.query(
+    `INSERT INTO safety_cases(tenant_id,reporter_id,category,details,people_involved,priority,reported_user_id)
+     VALUES ($1,$2,'Teacher profile concern',$3,$4,$5,$6) RETURNING id`,
+    [req.user.tenant_id, req.user.id, `${reason}${details ? `: ${details}` : ""}`,
+      `Teacher #${teacherId} ${teacher.rows[0].name}`, reason === "Harassment or unsafe behaviour" ? "urgent" : "standard", teacherId],
+  );
+  await afterReport(teacherId);
+  const reviewers = await pool.query("SELECT id FROM users WHERE role='system' AND is_demo=false AND is_active");
+  for (const reviewer of reviewers.rows) {
+    const notification = await pool.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+      [reviewer.id, "Teacher reported", `Case #${created.rows[0].id}: ${reason}.`],
+    );
+    broadcast({ type: "notification", userId: reviewer.id, notification: notification.rows[0] });
+  }
+  if (req.body?.block === true) {
+    await pool.query("INSERT INTO user_blocks(blocker_id,blocked_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [req.user.id, teacherId]);
+  }
+  await audit(req, "teacher.report", "user", String(teacherId), { caseId: created.rows[0].id, reason });
+  res.status(201).json({ caseId: created.rows[0].id, message: "Thank you. Our safety team will review this report." });
+});
+
+app.post("/api/teachers/:teacherId/reviews", authenticate, requireRole("parent"), async (req, res) => {
+  const teacher = await requirePublishedTeacher(req, res);
+  if (!teacher) return;
+  const rating = Number(req.body?.rating);
+  const comment = String(req.body?.comment || "").trim();
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5 || comment.length > 1000) {
+    return res.status(400).json({ error: "Choose 1 to 5 stars and keep the review under 1,000 characters." });
+  }
+  const connected = await pool.query(
+    `SELECT 1 FROM educator_connection_requests c JOIN family_links l ON l.learner_id=c.learner_id
+     WHERE c.teacher_id=$1 AND c.status='accepted' AND l.guardian_id=$2 AND l.revoked_at IS NULL LIMIT 1`,
+    [teacher.id, req.user.id],
+  );
+  if (!connected.rowCount) return res.status(403).json({ error: "Only families connected with this teacher can leave a review." });
+  await pool.query(
+    `INSERT INTO teacher_reviews(teacher_id,reviewer_id,rating,comment) VALUES ($1,$2,$3,$4)
+     ON CONFLICT (teacher_id,reviewer_id) DO UPDATE SET rating=EXCLUDED.rating,comment=EXCLUDED.comment,updated_at=NOW()`,
+    [teacher.id, req.user.id, rating, comment],
+  );
+  await pool.query("INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3)", [teacher.id, "New review", `A family rated you ${rating} out of 5.`]);
+  broadcast({ type: "notification", userId: teacher.id });
+  res.json({ message: "Thank you for your review." });
+});
+
+app.delete("/api/teachers/:teacherId/reviews", authenticate, requireRole("parent"), async (req, res) => {
+  const teacherId = Number(req.params.teacherId);
+  if (!Number.isSafeInteger(teacherId) || teacherId < 1) return res.status(400).json({ error: "Invalid teacher." });
+  await pool.query("DELETE FROM teacher_reviews WHERE teacher_id=$1 AND reviewer_id=$2", [teacherId, req.user.id]);
+  res.json({ message: "Review removed." });
+});
+
+// Students do not contact teachers directly: they ask their parent, who
+// decides whether to send the request.
+app.post("/api/teachers/:teacherId/suggest", authenticate, requireRole("student"), async (req, res) => {
+  const teacher = await requirePublishedTeacher(req, res);
+  if (!teacher) return;
+  const note = String(req.body?.note || "").trim();
+  if (note.length > 500) return res.status(400).json({ error: "Keep the note under 500 characters." });
+  const guardians = await pool.query("SELECT guardian_id FROM family_links WHERE learner_id=$1 AND revoked_at IS NULL", [req.user.id]);
+  if (!guardians.rowCount) return res.status(409).json({ error: "Ask a parent to link your account first." });
+  await pool.query(
+    `INSERT INTO teacher_suggestions(id,learner_id,teacher_id,note) VALUES ($1,$2,$3,$4)
+     ON CONFLICT (learner_id,teacher_id) DO UPDATE SET note=EXCLUDED.note,status='pending',updated_at=NOW()`,
+    [crypto.randomUUID(), req.user.id, teacher.id, note],
+  );
+  for (const guardian of guardians.rows) {
+    const notification = await pool.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+      [guardian.guardian_id, "Teacher suggestion", `${req.user.name} would like to learn with ${teacher.name}. Review it in My teachers.`],
+    );
+    broadcast({ type: "notification", userId: guardian.guardian_id, notification: notification.rows[0] });
+    broadcast({ type: "my-teachers-updated", userId: guardian.guardian_id });
+  }
+  res.status(201).json({ message: "Sent to your parent. They can send the request for you." });
+});
+
+app.patch("/api/teacher-suggestions/:suggestionId", authenticate, requireRole("parent"), async (req, res) => {
+  if (!isUuid(req.params.suggestionId) || !["sent", "dismissed"].includes(req.body?.status)) {
+    return res.status(400).json({ error: "Choose sent or dismissed." });
+  }
+  const updated = await pool.query(
+    `UPDATE teacher_suggestions s SET status=$1,updated_at=NOW()
+     WHERE s.id=$2 AND EXISTS (SELECT 1 FROM family_links l WHERE l.learner_id=s.learner_id AND l.guardian_id=$3 AND l.revoked_at IS NULL)
+     RETURNING learner_id`,
+    [req.body.status, req.params.suggestionId, req.user.id],
+  );
+  if (!updated.rowCount) return res.status(404).json({ error: "Suggestion not found." });
+  broadcast({ type: "my-teachers-updated", userId: updated.rows[0].learner_id });
+  res.json({ message: req.body.status === "dismissed" ? "Suggestion dismissed." : "Marked as sent." });
+});
+
+app.get("/api/my-teachers", authenticate, requireRole("parent", "student"), async (req, res) => {
+  const learners = await teacherSearchLearners(req.user);
+  const learnerIds = learners.map((learner) => learner.id);
+  const teacherCols = `t.id "teacherId",t.name "teacherName",(t.profile_photo_upload_id IS NOT NULL AND COALESCE(p.is_published,false)) "hasPhoto",
+    p.profile->>'headline' headline,COALESCE(p.is_published,false) "isPublished"`;
+  const [connections, saved, suggestions, blocked] = await Promise.all([
+    pool.query(
+      `SELECT c.id,c.status,c.subject,c.wants_trial "wantsTrial",c.request_message "note",c.created_at "createdAt",c.accepted_at "acceptedAt",
+              c.learner_id "learnerId",l.name "learnerName",${teacherCols}
+       FROM educator_connection_requests c JOIN users t ON t.id=c.teacher_id JOIN users l ON l.id=c.learner_id
+       LEFT JOIN teacher_public_profiles p ON p.user_id=t.id
+       WHERE c.learner_id=ANY($1::int[]) ORDER BY c.created_at DESC`,
+      [learnerIds],
+    ),
+    pool.query(
+      `SELECT s.created_at "savedAt",${teacherCols}
+       FROM teacher_saved s JOIN users t ON t.id=s.teacher_id LEFT JOIN teacher_public_profiles p ON p.user_id=t.id
+       WHERE s.user_id=$1 ORDER BY s.created_at DESC`,
+      [req.user.id],
+    ),
+    pool.query(
+      `SELECT s.id,s.status,s.note,s.created_at "createdAt",s.learner_id "learnerId",l.name "learnerName",${teacherCols}
+       FROM teacher_suggestions s JOIN users t ON t.id=s.teacher_id JOIN users l ON l.id=s.learner_id
+       LEFT JOIN teacher_public_profiles p ON p.user_id=t.id
+       WHERE s.learner_id=ANY($1::int[]) AND s.status='pending' ORDER BY s.created_at DESC`,
+      [learnerIds],
+    ),
+    pool.query(
+      `SELECT b.created_at "blockedAt",${teacherCols}
+       FROM user_blocks b JOIN users t ON t.id=b.blocked_id LEFT JOIN teacher_public_profiles p ON p.user_id=t.id
+       WHERE b.blocker_id=$1 AND t.role IN ('teacher','tutor') ORDER BY b.created_at DESC`,
+      [req.user.id],
+    ),
+  ]);
+  const withPhoto = (row) => ({ ...row, photoUrl: row.hasPhoto ? `/api/teachers/${row.teacherId}/photo` : null });
+  res.set("Cache-Control", "no-store");
+  res.json({
+    learners: learners.map(learnerSummary),
+    connected: connections.rows.filter((row) => row.status === "accepted").map(withPhoto),
+    requests: connections.rows.filter((row) => row.status !== "accepted").map(withPhoto),
+    saved: saved.rows.map(withPhoto),
+    suggestions: suggestions.rows.map(withPhoto),
+    blocked: blocked.rows.map((row) => ({ ...row, photoUrl: null })),
+  });
+});
+
+/* ---------- Teacher Connect phase 3: message requests and teacher Requests ---------- */
+
+const chatMessageColumns = `m.id,m.sender_id "senderId",m.body,m.created_at "createdAt"`;
+
+async function conversationMessages(conversationId, limit = 200) {
+  const result = await pool.query(
+    `SELECT * FROM (SELECT ${chatMessageColumns} FROM conversation_messages m
+       WHERE m.conversation_id=$1 ORDER BY m.created_at DESC,m.id DESC LIMIT $2) recent
+     ORDER BY "createdAt",id`,
+    [conversationId, limit],
+  );
+  return result.rows;
+}
+
+async function familyMessageCount(conversation) {
+  const result = await pool.query(
+    "SELECT COUNT(*)::int count FROM conversation_messages WHERE conversation_id=$1 AND sender_id<>$2",
+    [conversation.id, conversation.teacher_id],
+  );
+  return result.rows[0].count;
+}
+
+// Can this parent or student write to this teacher at all? Returns
+// { teacher, connected } or { error, status }.
+async function familyMessagingAccess(user, teacherId) {
+  const teacher = await pool.query(
+    `SELECT u.id,u.name,COALESCE(p.is_published,false) published FROM users u
+     LEFT JOIN teacher_public_profiles p ON p.user_id=u.id
+     WHERE u.id=$1 AND u.is_active AND u.is_demo=false
+       AND (u.role IN ('teacher','tutor') OR u.secondary_role IN ('teacher','tutor'))`,
+    [teacherId],
+  );
+  if (!teacher.rowCount) return { status: 404, error: "This teacher is not available." };
+  if (await isBlockedEitherWay(user.id, teacherId)) return { status: 403, error: "You can't message this teacher." };
+  const connected = await pool.query(
+    `SELECT 1 FROM educator_connection_requests c
+     WHERE c.teacher_id=$1 AND c.status='accepted' AND (
+       c.learner_id=$2 OR ($3='parent' AND EXISTS (
+         SELECT 1 FROM family_links l WHERE l.guardian_id=$2 AND l.learner_id=c.learner_id AND l.revoked_at IS NULL)))
+     LIMIT 1`,
+    [teacherId, user.id, user.role],
+  );
+  const isConnected = connected.rowCount > 0;
+  if (user.role === "student" && !isConnected) {
+    return { status: 403, error: "You can message a teacher after your parent connects you. Use \"Ask my parent\"." };
+  }
+  if (!isConnected && !teacher.rows[0].published) return { status: 404, error: "This teacher is not available." };
+  return { teacher: teacher.rows[0], connected: isConnected };
+}
+
+async function findConversation(teacherId, familyId) {
+  const result = await pool.query("SELECT * FROM conversations WHERE teacher_id=$1 AND family_id=$2", [teacherId, familyId]);
+  return result.rows[0] || null;
+}
+
+function conversationSummary(conversation, count) {
+  if (!conversation) return null;
+  return {
+    id: conversation.id,
+    status: conversation.status,
+    createdAt: conversation.created_at,
+    acceptedAt: conversation.accepted_at,
+    messagesLeft: messagesLeft(conversation, count),
+  };
+}
+
+app.get("/api/teachers/:teacherId/conversation", authenticate, requireRole("parent", "student"), async (req, res) => {
+  const teacherId = Number(req.params.teacherId);
+  if (!Number.isSafeInteger(teacherId) || teacherId < 1) return res.status(400).json({ error: "Invalid teacher." });
+  const access = await familyMessagingAccess(req.user, teacherId);
+  const conversation = await findConversation(teacherId, req.user.id);
+  const count = conversation ? await familyMessageCount(conversation) : 0;
+  const decision = access.error ? { ok: false, error: access.error } : familySendDecision(conversation, count);
+  if (conversation) {
+    await pool.query("UPDATE conversation_members SET last_read_at=NOW() WHERE conversation_id=$1 AND user_id=$2", [conversation.id, req.user.id]);
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({
+    conversation: conversationSummary(conversation, count),
+    messages: conversation ? await conversationMessages(conversation.id) : [],
+    canSend: decision.ok,
+    reason: decision.ok ? "" : decision.error,
+    connected: Boolean(access.connected),
+    messagesLeft: access.error ? 0 : messagesLeft(conversation, count),
+  });
+});
+
+app.post("/api/teachers/:teacherId/messages", authenticate, requireRole("parent", "student"), async (req, res) => {
+  const teacherId = Number(req.params.teacherId);
+  if (!Number.isSafeInteger(teacherId) || teacherId < 1) return res.status(400).json({ error: "Invalid teacher." });
+  const body = normalizeChatText(req.body?.body);
+  if (!body) return res.status(400).json({ error: "Write a message of up to 2,000 characters." });
+  const access = await familyMessagingAccess(req.user, teacherId);
+  if (access.error) return res.status(access.status).json({ error: access.error });
+  const client = await pool.connect();
+  let conversation;
+  let created = false;
+  let message;
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock($1)", [req.user.id]);
+    conversation = (await client.query("SELECT * FROM conversations WHERE teacher_id=$1 AND family_id=$2 FOR UPDATE", [teacherId, req.user.id])).rows[0] || null;
+    if (!conversation) {
+      if (await isLimitedUser(req.user.id)) {
+        await client.query("ROLLBACK");
+        return res.status(403).json({ error: limitedMessage });
+      }
+      const status = access.connected ? "accepted" : "request";
+      if (status === "request") {
+        const recent = await client.query(
+          "SELECT COUNT(*)::int count FROM conversations WHERE started_by=$1 AND status<>'accepted' AND created_at > NOW() - INTERVAL '24 hours'",
+          [req.user.id],
+        );
+        if (recent.rows[0].count >= DAILY_NEW_MESSAGE_REQUESTS) {
+          await client.query("ROLLBACK");
+          return res.status(429).json({ error: `You can start up to ${DAILY_NEW_MESSAGE_REQUESTS} new message requests a day. Try again tomorrow.` });
+        }
+      }
+      conversation = (await client.query(
+        `INSERT INTO conversations(id,teacher_id,family_id,started_by,status,accepted_at)
+         VALUES ($1,$2,$3,$3,$4,CASE WHEN $4='accepted' THEN NOW() END) RETURNING *`,
+        [crypto.randomUUID(), teacherId, req.user.id, status],
+      )).rows[0];
+      await client.query(
+        "INSERT INTO conversation_members(conversation_id,user_id,last_read_at) VALUES ($1,$2,NOW()),($1,$3,NULL)",
+        [conversation.id, req.user.id, teacherId],
+      );
+      created = true;
+    } else {
+      if (conversation.status === "request" && access.connected) {
+        conversation = (await client.query(
+          "UPDATE conversations SET status='accepted',accepted_at=NOW(),updated_at=NOW() WHERE id=$1 RETURNING *",
+          [conversation.id],
+        )).rows[0];
+      }
+      const count = (await client.query(
+        "SELECT COUNT(*)::int count FROM conversation_messages WHERE conversation_id=$1 AND sender_id<>$2",
+        [conversation.id, teacherId],
+      )).rows[0].count;
+      const decision = familySendDecision(conversation, count);
+      if (!decision.ok) {
+        await client.query("ROLLBACK");
+        return res.status(decision.status).json({ error: decision.error });
+      }
+    }
+    message = (await client.query(
+      `INSERT INTO conversation_messages(id,conversation_id,sender_id,body) VALUES ($1,$2,$3,$4)
+       RETURNING id,sender_id "senderId",body,created_at "createdAt"`,
+      [crypto.randomUUID(), conversation.id, req.user.id, body],
+    )).rows[0];
+    await client.query("UPDATE conversations SET last_message_at=NOW(),updated_at=NOW() WHERE id=$1", [conversation.id]);
+    await client.query(
+      "UPDATE conversation_members SET hidden_at=NULL,last_read_at=CASE WHEN user_id=$2 THEN NOW() ELSE last_read_at END WHERE conversation_id=$1",
+      [conversation.id, req.user.id],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (created) {
+    const notice = await pool.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING id,user_id,title,body,read_at,created_at",
+      [teacherId, conversation.status === "request" ? "New message request" : "New message",
+        conversation.status === "request"
+          ? `${req.user.name} sent you a message request. Open Requests to read it.`
+          : `${req.user.name} sent you a message.`],
+    );
+    broadcast({ type: "notification", userId: teacherId, notification: notice.rows[0] });
+    await audit(req, "conversation.start", "conversation", conversation.id, { teacherId, status: conversation.status });
+  }
+  broadcast({ type: "teacher-requests-updated", userId: teacherId });
+  broadcast({ type: "conversation-updated", userId: teacherId, conversationId: conversation.id });
+  const count = await familyMessageCount(conversation);
+  res.status(201).json({
+    message,
+    conversation: conversationSummary(conversation, count),
+    notice: conversation.status === "request"
+      ? "Message request sent. The teacher will see it in their requests."
+      : "Message sent.",
+  });
+});
+
+async function learnerAcademic(learnerId) {
+  const result = await pool.query(
+    `SELECT fa.profile->'academicProfile' "academicProfile",fa.profile->>'gradeLevel' "gradeLevel"
+     FROM family_account_applications fa WHERE fa.user_id=$1 LIMIT 1`,
+    [learnerId],
+  );
+  const academic = result.rows[0]?.academicProfile || {};
+  return {
+    grade: academic.grade ? `Class ${academic.grade}`.replace(/^Class (\D)/, "$1") : result.rows[0]?.gradeLevel || "",
+    board: academic.board || "",
+  };
+}
+
+app.get("/api/teacher/requests", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const [connections, conversations] = await Promise.all([
+    pool.query(
+      `SELECT c.id,c.status,c.subject,c.wants_trial "wantsTrial",c.request_message note,c.created_at "createdAt",
+              c.learner_id "learnerId",l.name "learnerName",c.requested_by "requestedById",r.name "requestedByName",r.role "requestedByRole"
+       FROM educator_connection_requests c JOIN users l ON l.id=c.learner_id JOIN users r ON r.id=c.requested_by
+       WHERE c.teacher_id=$1 AND c.status='pending'
+         AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.blocker_id=$1 AND b.blocked_id=c.requested_by)
+       ORDER BY c.created_at DESC LIMIT 200`,
+      [req.user.id],
+    ),
+    pool.query(
+      `SELECT c.id,c.created_at "createdAt",c.last_message_at "lastMessageAt",c.family_id "familyId",f.name "familyName",f.role "familyRole",
+              (m.last_read_at IS NULL OR m.last_read_at < c.last_message_at) unread,
+              (SELECT COUNT(*)::int FROM family_links fl WHERE fl.guardian_id=f.id AND fl.revoked_at IS NULL) "childCount"
+       FROM conversations c JOIN users f ON f.id=c.family_id
+       JOIN conversation_members m ON m.conversation_id=c.id AND m.user_id=$1
+       WHERE c.teacher_id=$1 AND c.status='request' AND m.hidden_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.blocker_id=$1 AND b.blocked_id=c.family_id)
+       ORDER BY c.last_message_at DESC LIMIT 200`,
+      [req.user.id],
+    ),
+  ]);
+  const connectionRequests = await Promise.all(connections.rows.map(async (row) => ({ ...row, ...(await learnerAcademic(row.learnerId)) })));
+  const messageRequests = await Promise.all(conversations.rows.map(async (row) => ({ ...row, messages: await conversationMessages(row.id, 20) })));
+  res.set("Cache-Control", "no-store");
+  res.json({
+    connectionRequests,
+    messageRequests,
+    counts: {
+      connections: connectionRequests.length,
+      messages: messageRequests.length,
+      unreadMessages: messageRequests.filter((row) => row.unread).length,
+    },
+    reportReasons: familyReportReasons,
+  });
+});
+
+app.post("/api/teacher/message-requests/read", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  await pool.query(
+    `UPDATE conversation_members m SET last_read_at=NOW() FROM conversations c
+     WHERE c.id=m.conversation_id AND m.user_id=$1 AND c.teacher_id=$1 AND c.status='request'`,
+    [req.user.id],
+  );
+  res.json({ ok: true });
+});
+
+async function teacherRequestConversation(req, res) {
+  if (!isUuid(req.params.conversationId)) {
+    res.status(400).json({ error: "Invalid message request." });
+    return null;
+  }
+  const result = await pool.query(
+    "SELECT c.*,f.name family_name FROM conversations c JOIN users f ON f.id=c.family_id WHERE c.id=$1 AND c.teacher_id=$2 AND c.status='request'",
+    [req.params.conversationId, req.user.id],
+  );
+  if (!result.rowCount) {
+    res.status(404).json({ error: "This message request is no longer waiting." });
+    return null;
+  }
+  return result.rows[0];
+}
+
+async function notifyFamily(userId, title, body, conversationId) {
+  const notice = await pool.query(
+    "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING id,user_id,title,body,read_at,created_at",
+    [userId, title, body],
+  );
+  broadcast({ type: "notification", userId, notification: notice.rows[0] });
+  broadcast({ type: "conversation-updated", userId, conversationId });
+}
+
+app.post("/api/teacher/message-requests/:conversationId/accept", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const conversation = await teacherRequestConversation(req, res);
+  if (!conversation) return;
+  const body = req.body?.body === undefined || req.body?.body === "" ? "" : normalizeChatText(req.body.body);
+  if (body === null) return res.status(400).json({ error: "Write a reply of up to 2,000 characters." });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("UPDATE conversations SET status='accepted',accepted_at=NOW(),updated_at=NOW() WHERE id=$1", [conversation.id]);
+    if (body) {
+      await client.query("INSERT INTO conversation_messages(id,conversation_id,sender_id,body) VALUES ($1,$2,$3,$4)", [crypto.randomUUID(), conversation.id, req.user.id, body]);
+      await client.query("UPDATE conversations SET last_message_at=NOW() WHERE id=$1", [conversation.id]);
+    }
+    await client.query("UPDATE conversation_members SET last_read_at=NOW(),hidden_at=NULL WHERE conversation_id=$1 AND user_id=$2", [conversation.id, req.user.id]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await notifyFamily(conversation.family_id, "Message request accepted",
+    body ? `${req.user.name} accepted your message request and replied.` : `${req.user.name} accepted your message request.`, conversation.id);
+  await audit(req, "conversation.request.accept", "conversation", conversation.id, { replied: Boolean(body) });
+  broadcast({ type: "teacher-requests-updated", userId: req.user.id });
+  res.json({ message: body ? "Reply sent. Continue the chat in Messages." : "Message request accepted. The chat is now in Messages." });
+});
+
+app.post("/api/teacher/message-requests/:conversationId/delete", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const conversation = await teacherRequestConversation(req, res);
+  if (!conversation) return;
+  await pool.query("UPDATE conversations SET status='declined',updated_at=NOW() WHERE id=$1", [conversation.id]);
+  await pool.query("UPDATE conversation_members SET hidden_at=NOW() WHERE conversation_id=$1 AND user_id=$2", [conversation.id, req.user.id]);
+  await audit(req, "conversation.request.delete", "conversation", conversation.id);
+  broadcast({ type: "conversation-updated", userId: conversation.family_id, conversationId: conversation.id });
+  broadcast({ type: "teacher-requests-updated", userId: req.user.id });
+  res.json({ message: "Message request deleted." });
+});
+
+// The teacher blocks the family member behind a request: pending requests
+// from them are declined and their message request is closed.
+async function teacherBlockUser(teacherId, userId) {
+  await pool.query("INSERT INTO user_blocks(blocker_id,blocked_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [teacherId, userId]);
+  await endCallsBetween(teacherId, userId);
+  await pool.query(
+    "UPDATE educator_connection_requests SET status='declined',updated_at=NOW() WHERE teacher_id=$1 AND requested_by=$2 AND status='pending'",
+    [teacherId, userId],
+  );
+  const closed = await pool.query(
+    "UPDATE conversations SET status='declined',updated_at=NOW() WHERE teacher_id=$1 AND family_id=$2 AND status='request' RETURNING id",
+    [teacherId, userId],
+  );
+  await pool.query(
+    `UPDATE conversation_members m SET hidden_at=NOW() FROM conversations c
+     WHERE c.id=m.conversation_id AND c.teacher_id=$1 AND c.family_id=$2 AND m.user_id=$1 AND c.status='declined'`,
+    [teacherId, userId],
+  );
+  for (const row of closed.rows) broadcast({ type: "conversation-updated", userId, conversationId: row.id });
+  broadcast({ type: "educator-connections-updated", userId });
+}
+
+async function teacherRequestPerson(teacherId, userId) {
+  const result = await pool.query(
+    `SELECT u.id,u.name,u.role FROM users u WHERE u.id=$2 AND u.role IN ('parent','student') AND (
+       EXISTS (SELECT 1 FROM educator_connection_requests c WHERE c.teacher_id=$1 AND (c.requested_by=u.id OR c.learner_id=u.id))
+       OR EXISTS (SELECT 1 FROM conversations c WHERE c.teacher_id=$1 AND c.family_id=u.id))`,
+    [teacherId, userId],
+  );
+  return result.rows[0] || null;
+}
+
+app.post("/api/teacher/requests/block", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const userId = Number(req.body?.userId);
+  if (!Number.isSafeInteger(userId) || userId < 1) return res.status(400).json({ error: "Choose who to block." });
+  const person = await teacherRequestPerson(req.user.id, userId);
+  if (!person) return res.status(404).json({ error: "This person has not contacted you." });
+  if (req.body?.blocked === false) {
+    await pool.query("DELETE FROM user_blocks WHERE blocker_id=$1 AND blocked_id=$2", [req.user.id, userId]);
+    await audit(req, "user.unblock", "user", String(userId));
+    return res.json({ message: `${person.name} unblocked.` });
+  }
+  await teacherBlockUser(req.user.id, userId);
+  await audit(req, "user.block", "user", String(userId));
+  broadcast({ type: "teacher-requests-updated", userId: req.user.id });
+  res.json({ message: `${person.name} blocked. Their requests were declined and they can't contact you.` });
+});
+
+app.post("/api/teacher/requests/report", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const userId = Number(req.body?.userId);
+  const reason = String(req.body?.reason || "");
+  const details = String(req.body?.details || "").trim();
+  if (!Number.isSafeInteger(userId) || userId < 1 || !familyReportReasons.includes(reason) || details.length > 1000) {
+    return res.status(400).json({ error: "Choose a reason and keep details under 1,000 characters." });
+  }
+  const person = await teacherRequestPerson(req.user.id, userId);
+  if (!person) return res.status(404).json({ error: "This person has not contacted you." });
+  if (await reportLimitReached(req.user.id)) return res.status(429).json({ error: reportLimitMessage });
+  // Only the reported conversation goes to the safety team: its last 10 messages.
+  const conversation = await findConversation(req.user.id, userId);
+  const context = conversation
+    ? (await conversationMessages(conversation.id, 10)).map((m) => `${m.senderId === req.user.id ? "Teacher" : person.name}: ${m.body}`).join("\n")
+    : "";
+  const request = await pool.query(
+    "SELECT request_message FROM educator_connection_requests WHERE teacher_id=$1 AND requested_by=$2 ORDER BY created_at DESC LIMIT 1",
+    [req.user.id, userId],
+  );
+  const text = [
+    `${reason}${details ? `: ${details}` : ""}`,
+    request.rows[0]?.request_message ? `Request note: ${request.rows[0].request_message}` : "",
+    context ? `Messages:\n${context}` : "",
+  ].filter(Boolean).join("\n\n").slice(0, 2000);
+  const created = await pool.query(
+    `INSERT INTO safety_cases(tenant_id,reporter_id,category,details,people_involved,priority,reported_user_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+    [req.user.tenant_id, req.user.id, conversation ? "Message request concern" : "Connection request concern", text,
+      `${person.role === "parent" ? "Parent" : "Student"} #${person.id} ${person.name}; Teacher #${req.user.id} ${req.user.name}`,
+      reason === "Harassment or unsafe behaviour" ? "urgent" : "standard", userId],
+  );
+  if (conversation) await snapshotCaseMessages(created.rows[0].id, conversation.id, [], 10);
+  await afterReport(userId);
+  const reviewers = await pool.query("SELECT id FROM users WHERE role='system' AND is_demo=false AND is_active");
+  for (const reviewer of reviewers.rows) {
+    const notification = await pool.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+      [reviewer.id, "Family reported by a teacher", `Case #${created.rows[0].id}: ${reason}.`],
+    );
+    broadcast({ type: "notification", userId: reviewer.id, notification: notification.rows[0] });
+  }
+  if (req.body?.block === true) await teacherBlockUser(req.user.id, userId);
+  await audit(req, "family.report", "user", String(userId), { caseId: created.rows[0].id, reason });
+  broadcast({ type: "teacher-requests-updated", userId: req.user.id });
+  res.status(201).json({ caseId: created.rows[0].id, message: "Thank you. Our safety team will review this report." });
+});
+
+app.get("/api/teacher/blocked", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT u.id,u.name,u.role,b.created_at "blockedAt" FROM user_blocks b JOIN users u ON u.id=b.blocked_id
+     WHERE b.blocker_id=$1 ORDER BY b.created_at DESC`,
+    [req.user.id],
+  );
+  res.json({ blocked: result.rows });
+});
+
+/* ---------- Teacher Connect phase 4 & 5: Messages, calls and safety ---------- */
+
+const LIMIT_REPORTERS = 3;
+const limitedMessage = "Your account can't start new conversations or requests while our safety team reviews reports about it.";
+const reportLimitMessage = "You have sent many reports today. Our safety team is reviewing them; try again tomorrow.";
+const chatReportReasons = [...new Set([...familyReportReasons, ...teacherReportReasons])];
+const callTimers = new Map();
+const CALL_RING_MS = 45000;
+
+function chatOnlineUsers() {
+  return new Set([...clients.values()].map((entry) => entry.user.id));
+}
+
+async function isLimitedUser(userId) {
+  const result = await pool.query(
+    `SELECT COUNT(DISTINCT reporter_id)::int count FROM safety_cases
+     WHERE reported_user_id=$1 AND status IN ('open','in_review') AND created_at > NOW() - INTERVAL '30 days'`,
+    [userId],
+  );
+  return result.rows[0].count >= LIMIT_REPORTERS;
+}
+
+async function reportLimitReached(reporterId) {
+  const result = await pool.query(
+    "SELECT COUNT(*)::int count FROM safety_cases WHERE reporter_id=$1 AND created_at > NOW() - INTERVAL '24 hours'",
+    [reporterId],
+  );
+  return result.rows[0].count >= 10;
+}
+
+// Called after every Teacher Connect report: tell Super Admins the first time
+// an account reaches the automatic limit.
+async function afterReport(reportedUserId) {
+  const result = await pool.query(
+    `SELECT COUNT(DISTINCT reporter_id)::int count FROM safety_cases
+     WHERE reported_user_id=$1 AND status IN ('open','in_review') AND created_at > NOW() - INTERVAL '30 days'`,
+    [reportedUserId],
+  );
+  if (result.rows[0].count !== LIMIT_REPORTERS) return;
+  const person = await pool.query("SELECT name FROM users WHERE id=$1", [reportedUserId]);
+  const reviewers = await pool.query("SELECT id FROM users WHERE role='system' AND is_demo=false AND is_active");
+  for (const reviewer of reviewers.rows) {
+    const notification = await pool.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+      [reviewer.id, "Account limited after reports",
+        `${person.rows[0]?.name || "An account"} was reported by ${LIMIT_REPORTERS} people and can no longer start new conversations until the reports are resolved.`],
+    );
+    broadcast({ type: "notification", userId: reviewer.id, notification: notification.rows[0] });
+  }
+}
+
+// Copies reported messages into the case, so Super Admin sees only these.
+async function snapshotCaseMessages(caseId, conversationId, messageIds, fallbackCount = 10) {
+  const ids = (messageIds || []).filter(isUuid).slice(0, 20);
+  await pool.query(
+    `INSERT INTO safety_case_messages(case_id,message_id,sender_id,sender_name,kind,body,upload_id,file_name,mime_type,sent_at)
+     SELECT $1,m.id,m.sender_id,s.name,m.kind,m.body,m.upload_id,COALESCE(up.original_name,''),COALESCE(up.mime_type,''),m.created_at
+     FROM (
+       SELECT * FROM conversation_messages
+       WHERE conversation_id=$2 AND (CASE WHEN cardinality($3::uuid[])>0 THEN id=ANY($3::uuid[]) ELSE true END)
+       ORDER BY created_at DESC LIMIT CASE WHEN cardinality($3::uuid[])>0 THEN 20 ELSE $4::int END
+     ) m
+     JOIN users s ON s.id=m.sender_id LEFT JOIN uploads up ON up.id=m.upload_id
+     ON CONFLICT DO NOTHING`,
+    [caseId, conversationId, ids, fallbackCount],
+  );
+}
+
+async function teacherResponseStats(teacherId) {
+  const result = await pool.query(
+    `WITH asked AS (
+       SELECT created_at, CASE WHEN status<>'pending' THEN COALESCE(accepted_at,updated_at) END responded_at
+       FROM educator_connection_requests WHERE teacher_id=$1 AND created_at > NOW() - INTERVAL '90 days'
+       UNION ALL
+       SELECT created_at, CASE WHEN status<>'request' THEN COALESCE(accepted_at,updated_at) END
+       FROM conversations WHERE teacher_id=$1 AND started_by<>$1 AND created_at > NOW() - INTERVAL '90 days'
+         AND NOT (status='accepted' AND accepted_at=created_at)
+     )
+     SELECT COUNT(*) FILTER (WHERE responded_at IS NOT NULL OR created_at < NOW() - INTERVAL '24 hours')::int total,
+            COUNT(*) FILTER (WHERE responded_at IS NOT NULL)::int responded,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM responded_at-created_at))
+              FILTER (WHERE responded_at IS NOT NULL) median_seconds
+     FROM asked`,
+    [teacherId],
+  );
+  const { total, responded, median_seconds: median } = result.rows[0];
+  if (total < 3) return null;
+  const seconds = Number(median);
+  const label = !responded ? "" : seconds < 3600 ? "within an hour" : seconds < 6 * 3600 ? "within a few hours"
+    : seconds < 24 * 3600 ? "within a day" : "in a few days";
+  return { rate: Math.round((responded / total) * 100), repliesIn: label, requests: total };
+}
+
+async function chatSettingsFor(userIds) {
+  const result = await pool.query(
+    `SELECT u.id,COALESCE(s.show_last_seen,true) "showLastSeen",COALESCE(s.read_receipts,true) "readReceipts",s.last_seen_at "lastSeenAt"
+     FROM users u LEFT JOIN user_chat_settings s ON s.user_id=u.id WHERE u.id=ANY($1::int[])`,
+    [userIds],
+  );
+  return new Map(result.rows.map((row) => [row.id, row]));
+}
+
+// Every block between the teacher and the family side (the family member and,
+// for a student, each guardian) closes the chat.
+async function chatBlockState(conversation, viewerId) {
+  const result = await pool.query(
+    `SELECT blocker_id,blocked_id FROM user_blocks
+     WHERE (blocker_id=$1 AND blocked_id=ANY($2::int[])) OR (blocked_id=$1 AND blocker_id=ANY($2::int[]))`,
+    [conversation.teacher_id, [conversation.family_id, ...(conversation.guardianIds || [])]],
+  );
+  return {
+    blocked: result.rowCount > 0,
+    byMe: result.rows.some((row) => row.blocker_id === viewerId),
+  };
+}
+
+// Loads a chat and how the viewer relates to it: teacher, family (the parent
+// or student in it) or guardian (a parent reading their child's chat).
+async function loadChat(user, conversationId) {
+  if (!isUuid(conversationId)) return null;
+  const result = await pool.query(
+    `SELECT c.*,t.name teacher_name,t.role teacher_role,f.name family_name,f.role family_role,
+            (t.profile_photo_upload_id IS NOT NULL AND COALESCE(tp.is_published,false)) teacher_has_photo,
+            COALESCE((SELECT array_agg(l.guardian_id) FROM family_links l WHERE l.learner_id=c.family_id AND l.revoked_at IS NULL),'{}') guardian_ids
+     FROM conversations c JOIN users t ON t.id=c.teacher_id JOIN users f ON f.id=c.family_id
+     LEFT JOIN teacher_public_profiles tp ON tp.user_id=t.id
+     WHERE c.id=$1`,
+    [conversationId],
+  );
+  const conversation = result.rows[0];
+  if (!conversation) return null;
+  conversation.guardianIds = conversation.family_role === "student" ? conversation.guardian_ids.map(Number) : [];
+  let role = null;
+  if (conversation.teacher_id === user.id) role = "teacher";
+  else if (conversation.family_id === user.id) role = "family";
+  else if (user.role === "parent" && conversation.guardianIds.includes(user.id) && conversation.status === "accepted") role = "guardian";
+  if (!role) return null;
+  if (role === "teacher" && conversation.status !== "accepted") {
+    const member = await pool.query("SELECT hidden_at FROM conversation_members WHERE conversation_id=$1 AND user_id=$2", [conversation.id, user.id]);
+    if (conversation.status === "declined" || member.rows[0]?.hidden_at) return null;
+  }
+  const otherId = role === "teacher" ? conversation.family_id : conversation.teacher_id;
+  const otherName = role === "teacher" ? conversation.family_name : conversation.teacher_name;
+  const otherRole = role === "teacher" ? conversation.family_role : conversation.teacher_role;
+  return { conversation, role, otherId, otherName, otherRole, readOnly: role === "guardian" };
+}
+
+// Who gets live updates about a chat: both sides and a student's guardians.
+function chatAudience(conversation) {
+  return [...new Set([conversation.teacher_id, conversation.family_id, ...(conversation.guardianIds || [])])];
+}
+
+function chatBroadcast(conversation, event, except = null) {
+  for (const userId of chatAudience(conversation)) {
+    if (userId !== except) broadcast({ ...event, userId, conversationId: conversation.id });
+  }
+}
+
+async function chatSendState(chat, user) {
+  const { conversation, role } = chat;
+  if (chat.readOnly) return { canSend: false, reason: "You are viewing your child's chat. Only your child and the teacher can write here." };
+  const block = await chatBlockState(conversation, user.id);
+  if (block.blocked) {
+    return { canSend: false, blockedByMe: block.byMe, reason: block.byMe ? `You blocked ${chat.otherName}. Unblock to send messages.` : "You can't reply to this chat." };
+  }
+  if (conversation.status === "declined") return { canSend: false, reason: "This teacher is not accepting messages from you." };
+  if (role === "family" && conversation.family_role === "student") {
+    const access = await familyMessagingAccess(user, conversation.teacher_id);
+    if (access.error) return { canSend: false, reason: access.error };
+  }
+  if (role === "family" && conversation.status === "request") {
+    const count = await familyMessageCount(conversation);
+    const decision = familySendDecision(conversation, count);
+    return { canSend: decision.ok, reason: decision.ok ? "" : decision.error, messagesLeft: messagesLeft(conversation, count), textOnly: true };
+  }
+  return { canSend: true, reason: "" };
+}
+
+function callAllowed(chat, send) {
+  if (chat.readOnly || !send.canSend || chat.conversation.status !== "accepted") return { canCall: false, callReason: send.reason || "Calls are available once the chat is accepted." };
+  if (chat.conversation.family_role !== "parent") return { canCall: false, callReason: "Calls are available between teachers and parents." };
+  return { canCall: true, callReason: "" };
+}
+
+async function chatRateLimited(userId, interval, max, extra = "") {
+  const result = await pool.query(
+    `SELECT COUNT(*)::int count FROM conversation_messages WHERE sender_id=$1 AND created_at > NOW() - $2::interval ${extra}`,
+    [userId, interval],
+  );
+  return result.rows[0].count >= max;
+}
+
+function chatPreview(message) {
+  if (!message || !message.id) return null;
+  if (message.deleted_at) return { kind: "deleted", text: "This message was deleted" };
+  const labels = { image: "📷 Photo", video: "🎬 Video", document: "📄 Document", voice: "🎤 Voice message" };
+  if (message.kind === "call") {
+    const meta = message.meta || {};
+    return { kind: "call", text: `${meta.video ? "📹 Video" : "📞 Voice"} call · ${meta.status === "ended" ? "ended" : meta.status === "declined" ? "declined" : "missed"}` };
+  }
+  const text = labels[message.kind] ? `${labels[message.kind]}${message.body ? ` · ${message.body}` : ""}` : message.body;
+  return { kind: message.kind, text: String(text || "").slice(0, 120) };
+}
+
+function chatPresence(otherSettings, mySettings, otherId) {
+  if (!otherSettings?.showLastSeen || !mySettings?.showLastSeen) return { online: null, lastSeenAt: null };
+  const online = chatOnlineUsers().has(otherId);
+  return { online, lastSeenAt: online ? null : otherSettings.lastSeenAt };
+}
+
+async function notifyOfflineChatRecipient(conversation, recipientId, senderName, preview) {
+  if (chatOnlineUsers().has(recipientId)) return;
+  const member = await pool.query("SELECT muted_until FROM conversation_members WHERE conversation_id=$1 AND user_id=$2", [conversation.id, recipientId]);
+  const mutedUntil = member.rows[0]?.muted_until;
+  if (mutedUntil && new Date(mutedUntil) > new Date()) return;
+  const title = `New message from ${senderName}`;
+  const recent = await pool.query(
+    "SELECT 1 FROM notifications WHERE user_id=$1 AND title=$2 AND read_at IS NULL AND created_at > NOW() - INTERVAL '30 minutes' LIMIT 1",
+    [recipientId, title],
+  );
+  if (recent.rowCount) return;
+  await pool.query("INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3)", [recipientId, title, String(preview || "").slice(0, 200) || "Open Messages to read it."]);
+}
+
+async function insertChatMessage(chat, user, { kind = "text", body = "", uploadId = null, durationMs = null, replyToId = null, meta = {} }) {
+  const { conversation } = chat;
+  const client = await pool.connect();
+  let message;
+  let acceptedNow = false;
+  try {
+    await client.query("BEGIN");
+    if (replyToId) {
+      const target = await client.query("SELECT 1 FROM conversation_messages WHERE id=$1 AND conversation_id=$2", [replyToId, conversation.id]);
+      if (!target.rowCount) replyToId = null;
+    }
+    if (chat.role === "teacher" && conversation.status === "request") {
+      await client.query("UPDATE conversations SET status='accepted',accepted_at=NOW(),updated_at=NOW() WHERE id=$1 AND status='request'", [conversation.id]);
+      conversation.status = "accepted";
+      acceptedNow = true;
+    }
+    message = (await client.query(
+      `INSERT INTO conversation_messages(id,conversation_id,sender_id,body,kind,upload_id,duration_ms,reply_to_id,meta)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id,created_at`,
+      [crypto.randomUUID(), conversation.id, user.id, body, kind, uploadId, durationMs, replyToId, meta],
+    )).rows[0];
+    await client.query("UPDATE conversations SET last_message_at=NOW(),updated_at=NOW() WHERE id=$1", [conversation.id]);
+    await client.query(
+      `UPDATE conversation_members SET hidden_at=NULL,archived_at=CASE WHEN user_id=$2 THEN archived_at ELSE NULL END,
+         last_read_at=CASE WHEN user_id=$2 THEN NOW() ELSE last_read_at END,
+         last_delivered_at=CASE WHEN user_id=$2 THEN NOW() ELSE last_delivered_at END
+       WHERE conversation_id=$1`,
+      [conversation.id, user.id],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (acceptedNow) {
+    await notifyFamily(conversation.family_id, "Message request accepted", `${user.name} accepted your message request and replied.`, conversation.id);
+    broadcast({ type: "teacher-requests-updated", userId: user.id });
+  }
+  chatBroadcast(conversation, { type: "chat-message", messageId: message.id, from: user.id });
+  const recipient = chat.role === "teacher" ? conversation.family_id : conversation.teacher_id;
+  await notifyOfflineChatRecipient(conversation, recipient, user.name, chatPreview({ id: message.id, kind, body, meta })?.text);
+  return message;
+}
+
+async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
+  const member = chat.readOnly ? null
+    : (await pool.query("SELECT cleared_at FROM conversation_members WHERE conversation_id=$1 AND user_id=$2", [chat.conversation.id, user.id])).rows[0];
+  const result = await pool.query(
+    `SELECT m.id,m.sender_id "senderId",s.name "senderName",m.kind,
+            CASE WHEN m.deleted_at IS NULL THEN m.body ELSE '' END body,
+            m.created_at "createdAt",m.deleted_at "deletedAt",m.duration_ms "durationMs",
+            CASE WHEN m.deleted_at IS NULL THEN m.meta ELSE '{}'::jsonb END meta,
+            (m.upload_id IS NOT NULL AND m.deleted_at IS NULL) "hasMedia",
+            CASE WHEN m.deleted_at IS NULL THEN up.mime_type END "mimeType",
+            CASE WHEN m.deleted_at IS NULL THEN up.size_bytes END "sizeBytes",
+            CASE WHEN m.deleted_at IS NULL THEN up.original_name END "fileName",
+            CASE WHEN r.id IS NULL THEN NULL ELSE jsonb_build_object(
+              'id',r.id,'senderId',r.sender_id,'senderName',rs.name,'kind',r.kind,
+              'body',CASE WHEN r.deleted_at IS NULL THEN LEFT(r.body,200) ELSE '' END,'deleted',r.deleted_at IS NOT NULL) END "replyTo",
+            COALESCE((SELECT jsonb_agg(jsonb_build_object('emoji',x.emoji,'userId',x.user_id,'name',xu.name) ORDER BY x.created_at)
+              FROM message_reactions x JOIN users xu ON xu.id=x.user_id WHERE x.message_id=m.id),'[]'::jsonb) reactions,
+            EXISTS (SELECT 1 FROM message_stars st WHERE st.message_id=m.id AND st.user_id=$3) starred
+     FROM conversation_messages m
+     JOIN users s ON s.id=m.sender_id
+     LEFT JOIN uploads up ON up.id=m.upload_id
+     LEFT JOIN conversation_messages r ON r.id=m.reply_to_id
+     LEFT JOIN users rs ON rs.id=r.sender_id
+     WHERE m.conversation_id=$1 AND m.created_at > COALESCE($2::timestamptz,'-infinity')
+       AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$3)
+       AND ($4::timestamptz IS NULL OR m.created_at < $4)
+     ORDER BY m.created_at DESC,m.id DESC LIMIT $5`,
+    [chat.conversation.id, member?.cleared_at || null, user.id, before, limit + 1],
+  );
+  const hasMore = result.rows.length > limit;
+  const messages = result.rows.slice(0, limit).reverse();
+  if (!chat.readOnly) {
+    const states = await pool.query(
+      `SELECT user_id,last_read_at "lastReadAt",last_delivered_at "lastDeliveredAt" FROM conversation_members WHERE conversation_id=$1 AND user_id=$2`,
+      [chat.conversation.id, chat.otherId],
+    );
+    const settings = await chatSettingsFor([user.id, chat.otherId]);
+    const shared = settings.get(user.id)?.readReceipts !== false && settings.get(chat.otherId)?.readReceipts !== false;
+    const other = states.rows[0] || {};
+    for (const message of messages) {
+      if (message.senderId === user.id && message.kind !== "call") message.tick = messageTick(message.createdAt, other, shared);
+      message.canDeleteForEveryone = canDeleteForEveryone(message, user.id);
+    }
+  }
+  return { messages, hasMore };
+}
+
+async function chatHeader(chat, user) {
+  const { conversation } = chat;
+  const settings = await chatSettingsFor([user.id, chat.otherId]);
+  const send = await chatSendState(chat, user);
+  const member = chat.readOnly ? {} : (await pool.query(
+    `SELECT pinned_at "pinnedAt",archived_at "archivedAt",muted_until "mutedUntil" FROM conversation_members WHERE conversation_id=$1 AND user_id=$2`,
+    [conversation.id, user.id],
+  )).rows[0] || {};
+  let learners = [];
+  if (chat.role === "teacher") {
+    const linked = await pool.query(
+      `SELECT l.name FROM educator_connection_requests c JOIN users l ON l.id=c.learner_id
+       WHERE c.teacher_id=$1 AND c.status='accepted' AND (c.learner_id=$2 OR c.learner_id IN (
+         SELECT learner_id FROM family_links WHERE guardian_id=$2 AND revoked_at IS NULL))
+       ORDER BY l.name`,
+      [conversation.teacher_id, conversation.family_id],
+    );
+    learners = linked.rows.map((row) => row.name);
+  }
+  return {
+    id: conversation.id,
+    status: conversation.status,
+    role: chat.role,
+    readOnly: chat.readOnly,
+    other: {
+      id: chat.otherId,
+      name: chat.readOnly ? `${conversation.family_name} ↔ ${conversation.teacher_name}` : chat.otherName,
+      role: chat.otherRole,
+      photoUrl: chat.role !== "teacher" && conversation.teacher_has_photo ? `/api/teachers/${conversation.teacher_id}/photo` : null,
+      teacherId: chat.role !== "teacher" ? conversation.teacher_id : null,
+      learners,
+      ...(chat.readOnly ? { online: null, lastSeenAt: null } : chatPresence(settings.get(chat.otherId), settings.get(user.id), chat.otherId)),
+    },
+    ...send,
+    ...callAllowed(chat, send),
+    canMedia: send.canSend && !send.textOnly && conversation.status === "accepted",
+    pinned: Boolean(member.pinnedAt),
+    archived: Boolean(member.archivedAt),
+    mutedUntil: member.mutedUntil || null,
+    reportReasons: chatReportReasons,
+  };
+}
+
+app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const me = req.user.id;
+  // Arriving messages count as delivered once the list loads.
+  const delivered = await pool.query(
+    `UPDATE conversation_members m SET last_delivered_at=NOW() FROM conversations c
+     WHERE c.id=m.conversation_id AND m.user_id=$1 AND c.last_message_at > COALESCE(m.last_delivered_at,'-infinity')
+     RETURNING c.id,c.teacher_id,c.family_id`,
+    [me],
+  );
+  for (const row of delivered.rows) {
+    broadcast({ type: "chat-receipt", userId: row.teacher_id === me ? row.family_id : row.teacher_id, conversationId: row.id });
+  }
+  const chats = await pool.query(
+    `SELECT c.id,c.status,c.teacher_id,c.family_id,c.last_message_at "lastMessageAt",
+            me.pinned_at "pinnedAt",me.archived_at "archivedAt",me.muted_until "mutedUntil",
+            t.name teacher_name,t.role teacher_role,f.name family_name,f.role family_role,
+            (t.profile_photo_upload_id IS NOT NULL AND COALESCE(tp.is_published,false)) teacher_has_photo,
+            (SELECT COUNT(*)::int FROM conversation_messages m
+              WHERE m.conversation_id=c.id AND m.sender_id<>$1
+                AND m.created_at > GREATEST(COALESCE(me.last_read_at,'-infinity'),COALESCE(me.cleared_at,'-infinity'))
+                AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$1)) unread,
+            lm.id lm_id,lm.kind lm_kind,lm.body lm_body,lm.sender_id lm_sender,lm.created_at lm_at,lm.deleted_at lm_deleted,lm.meta lm_meta
+     FROM conversation_members me
+     JOIN conversations c ON c.id=me.conversation_id
+     JOIN users t ON t.id=c.teacher_id JOIN users f ON f.id=c.family_id
+     LEFT JOIN teacher_public_profiles tp ON tp.user_id=t.id
+     LEFT JOIN LATERAL (
+       SELECT m.* FROM conversation_messages m
+       WHERE m.conversation_id=c.id AND m.created_at > COALESCE(me.cleared_at,'-infinity')
+         AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$1)
+       ORDER BY m.created_at DESC,m.id DESC LIMIT 1) lm ON true
+     WHERE me.user_id=$1 AND me.hidden_at IS NULL
+       AND (c.status='accepted' OR c.family_id=$1)
+     ORDER BY me.pinned_at DESC NULLS LAST,c.last_message_at DESC
+     LIMIT 500`,
+    [me],
+  );
+  const childChats = req.user.role === "parent" ? await pool.query(
+    `SELECT c.id,c.last_message_at "lastMessageAt",t.name teacher_name,f.name family_name,
+            (t.profile_photo_upload_id IS NOT NULL AND COALESCE(tp.is_published,false)) teacher_has_photo,c.teacher_id,
+            lm.id lm_id,lm.kind lm_kind,lm.body lm_body,lm.sender_id lm_sender,lm.created_at lm_at,lm.deleted_at lm_deleted,lm.meta lm_meta
+     FROM conversations c JOIN users t ON t.id=c.teacher_id JOIN users f ON f.id=c.family_id
+     LEFT JOIN teacher_public_profiles tp ON tp.user_id=t.id
+     LEFT JOIN LATERAL (SELECT m.* FROM conversation_messages m WHERE m.conversation_id=c.id ORDER BY m.created_at DESC,m.id DESC LIMIT 1) lm ON true
+     WHERE c.status='accepted' AND c.family_id IN (SELECT learner_id FROM family_links WHERE guardian_id=$1 AND revoked_at IS NULL)
+     ORDER BY c.last_message_at DESC LIMIT 200`,
+    [me],
+  ) : { rows: [] };
+  const ids = [...new Set(chats.rows.map((row) => (row.teacher_id === me ? row.family_id : row.teacher_id)))];
+  const settings = await chatSettingsFor([me, ...ids]);
+  const last = (row) => (row.lm_id ? {
+    ...chatPreview({ id: row.lm_id, kind: row.lm_kind, body: row.lm_body, deleted_at: row.lm_deleted, meta: row.lm_meta }),
+    mine: row.lm_sender === me,
+    createdAt: row.lm_at,
+  } : null);
+  res.set("Cache-Control", "no-store");
+  res.json({
+    chats: chats.rows.map((row) => {
+      const iAmTeacher = row.teacher_id === me;
+      const otherId = iAmTeacher ? row.family_id : row.teacher_id;
+      return {
+        id: row.id,
+        status: row.status,
+        other: {
+          id: otherId,
+          name: iAmTeacher ? row.family_name : row.teacher_name,
+          role: iAmTeacher ? row.family_role : row.teacher_role,
+          photoUrl: !iAmTeacher && row.teacher_has_photo ? `/api/teachers/${row.teacher_id}/photo` : null,
+          online: chatPresence(settings.get(otherId), settings.get(me), otherId).online,
+        },
+        lastMessage: last(row),
+        lastMessageAt: row.lastMessageAt,
+        unread: row.unread,
+        pinned: Boolean(row.pinnedAt),
+        archived: Boolean(row.archivedAt),
+        muted: Boolean(row.mutedUntil && new Date(row.mutedUntil) > new Date()),
+      };
+    }),
+    childChats: childChats.rows.map((row) => ({
+      id: row.id,
+      readOnly: true,
+      child: row.family_name,
+      other: { name: row.teacher_name, photoUrl: row.teacher_has_photo ? `/api/teachers/${row.teacher_id}/photo` : null },
+      lastMessage: last(row),
+      lastMessageAt: row.lastMessageAt,
+    })),
+    settings: { showLastSeen: settings.get(me)?.showLastSeen !== false, readReceipts: settings.get(me)?.readReceipts !== false },
+  });
+});
+
+app.get("/api/chats/starred", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT m.id,m.conversation_id "conversationId",m.kind,m.body,m.created_at "createdAt",s.name "senderName",
+            CASE WHEN c.teacher_id=$1 THEN f.name ELSE t.name END "chatName"
+     FROM message_stars st JOIN conversation_messages m ON m.id=st.message_id
+     JOIN conversations c ON c.id=m.conversation_id JOIN users s ON s.id=m.sender_id
+     JOIN users t ON t.id=c.teacher_id JOIN users f ON f.id=c.family_id
+     JOIN conversation_members me ON me.conversation_id=c.id AND me.user_id=$1
+     WHERE st.user_id=$1 AND m.deleted_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$1)
+     ORDER BY st.created_at DESC LIMIT 200`,
+    [req.user.id],
+  );
+  res.json({ messages: result.rows.map((row) => ({ ...row, preview: chatPreview({ id: row.id, kind: row.kind, body: row.body })?.text })) });
+});
+
+app.get("/api/chats/:conversationId", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const chat = await loadChat(req.user, req.params.conversationId);
+  if (!chat) return res.status(404).json({ error: "This chat is not available." });
+  const before = req.query.before && !Number.isNaN(Date.parse(req.query.before)) ? new Date(req.query.before).toISOString() : null;
+  const [header, page] = await Promise.all([chatHeader(chat, req.user), chatMessagesFor(chat, req.user, { before })]);
+  if (!chat.readOnly && !before) {
+    const marked = await pool.query(
+      `UPDATE conversation_members SET last_read_at=NOW(),last_delivered_at=NOW()
+       WHERE conversation_id=$1 AND user_id=$2 AND COALESCE(last_read_at,'-infinity') < (SELECT last_message_at FROM conversations WHERE id=$1)
+       RETURNING 1`,
+      [chat.conversation.id, req.user.id],
+    );
+    if (marked.rowCount) broadcast({ type: "chat-receipt", userId: chat.otherId, conversationId: chat.conversation.id });
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({ chat: header, ...page, reactions: chatReactions });
+});
+
+app.post("/api/chats/:conversationId/messages", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const chat = await loadChat(req.user, req.params.conversationId);
+  if (!chat) return res.status(404).json({ error: "This chat is not available." });
+  const body = normalizeChatText(req.body?.body);
+  if (!body) return res.status(400).json({ error: "Write a message of up to 2,000 characters." });
+  const send = await chatSendState(chat, req.user);
+  if (!send.canSend) return res.status(403).json({ error: send.reason });
+  if (await chatRateLimited(req.user.id, "1 minute", 30)) return res.status(429).json({ error: "You're sending messages too fast. Wait a moment." });
+  const replyToId = isUuid(req.body?.replyToId) ? req.body.replyToId : null;
+  const message = await insertChatMessage(chat, req.user, { body, replyToId });
+  res.status(201).json({ id: message.id, createdAt: message.created_at });
+});
+
+// Streams one chat file into the upload folder; returns the first bytes for type checking.
+async function receiveChatFile(req, maxBytes) {
+  const storedName = crypto.randomBytes(16).toString("hex");
+  const storedPath = path.join(uploadDirectory, storedName);
+  let header = Buffer.alloc(0);
+  let sizeBytes = 0;
+  const limiter = new Transform({
+    transform(chunk, encoding, callback) {
+      sizeBytes += chunk.length;
+      if (sizeBytes > maxBytes) {
+        callback(Object.assign(new Error(`This file is too large. The limit is ${formatAttachmentLimit(maxBytes)}.`), { status: 413 }));
+        return;
+      }
+      if (header.length < chatHeaderBytes) header = Buffer.concat([header, chunk.subarray(0, chatHeaderBytes - header.length)]);
+      callback(null, chunk);
+    },
+  });
+  try {
+    await pipeline(req, limiter, fs.createWriteStream(storedPath, { flags: "wx", mode: 0o600 }));
+  } catch (error) {
+    await fs.promises.unlink(storedPath).catch(() => {});
+    if (error.status) throw error;
+    throw Object.assign(new Error("The upload was interrupted. Try again."), { status: 400 });
+  }
+  return { storedName, storedPath, header, sizeBytes };
+}
+
+app.post("/api/chats/:conversationId/media", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const chat = await loadChat(req.user, req.params.conversationId);
+  if (!chat) return res.status(404).json({ error: "This chat is not available." });
+  const kind = String(req.headers["x-chat-kind"] || "");
+  if (!chatMediaKinds[kind]) return res.status(400).json({ error: "Choose a photo, video, document or voice message." });
+  const send = await chatSendState(chat, req.user);
+  if (!send.canSend) return res.status(403).json({ error: send.reason });
+  if (send.textOnly || chat.conversation.status !== "accepted") {
+    return res.status(403).json({ error: "Photos, files and voice messages can be sent once the teacher accepts your message request." });
+  }
+  if (await chatRateLimited(req.user.id, "1 hour", 40, "AND upload_id IS NOT NULL")) {
+    return res.status(429).json({ error: "You've shared many files in the last hour. Try again later." });
+  }
+  const durationMs = kind === "voice" ? Number(req.headers["x-duration-ms"]) : null;
+  if (kind === "voice" && (!Number.isFinite(durationMs) || durationMs < 300 || durationMs > MAX_VOICE_MS)) {
+    return res.status(400).json({ error: "Voice messages can be up to 5 minutes long." });
+  }
+  let name = kind === "voice" ? "voice-message" : normalizeAttachmentName(req.headers["x-original-name"]);
+  if (!name) return res.status(400).json({ error: "Choose a file with a valid name." });
+  let caption = "";
+  try {
+    caption = normalizeChatText(decodeURIComponent(String(req.headers["x-caption"] || ""))) || "";
+  } catch {
+    caption = "";
+  }
+  const file = await receiveChatFile(req, chatMediaKinds[kind].maxBytes);
+  const detected = detectChatMedia(file.header, kind, name);
+  if (!file.sizeBytes || detected.error) {
+    await fs.promises.unlink(file.storedPath).catch(() => {});
+    return res.status(415).json({ error: detected.error || "The file is empty." });
+  }
+  if (kind === "voice") name = `voice-message.${{ "audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a" }[detected.mimeType]}`;
+  let upload;
+  try {
+    upload = await pool.query(
+      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+       VALUES ($1,$2,$3,$4,$5,$6,'unscanned') RETURNING id`,
+      [req.user.id, req.user.tenant_id, name, file.storedName, detected.mimeType, file.sizeBytes],
+    );
+  } catch (error) {
+    await fs.promises.unlink(file.storedPath).catch(() => {});
+    throw error;
+  }
+  const replyToId = isUuid(req.headers["x-reply-to"]) ? req.headers["x-reply-to"] : null;
+  const message = await insertChatMessage(chat, req.user, {
+    kind, body: caption, uploadId: upload.rows[0].id, durationMs: kind === "voice" ? Math.round(durationMs) : null, replyToId,
+  });
+  res.status(201).json({ id: message.id, createdAt: message.created_at });
+});
+
+function sendChatFile(res, next, row, inline) {
+  res.set({ "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store", "Content-Security-Policy": "sandbox; default-src 'none'" });
+  const file = path.join(uploadDirectory, path.basename(row.stored_name));
+  if (inline) {
+    res.type(row.mime_type);
+    res.set("Content-Disposition", "inline");
+    return res.sendFile(file, (error) => { if (error && !res.headersSent) next(error); });
+  }
+  return res.download(file, row.original_name, (error) => { if (error && !res.headersSent) next(error); });
+}
+
+app.get("/api/chat-media/:messageId", authenticate, async (req, res, next) => {
+  if (!isUuid(req.params.messageId)) return res.status(400).json({ error: "Invalid file." });
+  const found = await pool.query(
+    `SELECT m.conversation_id,up.stored_name,up.mime_type,up.original_name FROM conversation_messages m JOIN uploads up ON up.id=m.upload_id
+     WHERE m.id=$1 AND m.deleted_at IS NULL AND up.scan_status IN ('clean','unscanned')`,
+    [req.params.messageId],
+  );
+  if (!found.rowCount) return res.status(404).json({ error: "File not found." });
+  const chat = await loadChat(req.user, found.rows[0].conversation_id);
+  if (!chat) return res.status(404).json({ error: "File not found." });
+  const row = found.rows[0];
+  const inline = /^(image|video|audio)\//.test(row.mime_type) && req.query.download !== "1";
+  return sendChatFile(res, next, row, inline);
+});
+
+app.get("/api/safety/cases/:caseId/media/:messageId", authenticate, requireRole("system"), requireRealSuperAdmin, async (req, res, next) => {
+  if (!isUuid(req.params.messageId) || !/^\d+$/.test(req.params.caseId)) return res.status(400).json({ error: "Invalid file." });
+  const found = await pool.query(
+    `SELECT up.stored_name,up.mime_type,up.original_name FROM safety_case_messages s JOIN uploads up ON up.id=s.upload_id
+     WHERE s.case_id=$1 AND s.message_id=$2`,
+    [req.params.caseId, req.params.messageId],
+  );
+  if (!found.rowCount) return res.status(404).json({ error: "File not found." });
+  await audit(req, "safety.case.media_view", "safety_case", String(req.params.caseId), { messageId: req.params.messageId });
+  return sendChatFile(res, next, found.rows[0], /^(image|video|audio)\//.test(found.rows[0].mime_type) && req.query.download !== "1");
+});
+
+async function loadChatMessage(user, messageId) {
+  if (!isUuid(messageId)) return null;
+  const found = await pool.query("SELECT * FROM conversation_messages WHERE id=$1", [messageId]);
+  if (!found.rowCount) return null;
+  const chat = await loadChat(user, found.rows[0].conversation_id);
+  if (!chat) return null;
+  const hidden = await pool.query("SELECT 1 FROM message_hidden WHERE message_id=$1 AND user_id=$2", [messageId, user.id]);
+  if (hidden.rowCount) return null;
+  return { chat, message: found.rows[0] };
+}
+
+app.post("/api/chat-messages/:messageId/react", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const found = await loadChatMessage(req.user, req.params.messageId);
+  if (!found || found.chat.readOnly || found.message.deleted_at) return res.status(404).json({ error: "Message not found." });
+  const send = await chatSendState(found.chat, req.user);
+  if (!send.canSend || found.chat.conversation.status !== "accepted") return res.status(403).json({ error: send.reason || "You can react once the chat is accepted." });
+  const emoji = String(req.body?.emoji || "");
+  if (!emoji) {
+    await pool.query("DELETE FROM message_reactions WHERE message_id=$1 AND user_id=$2", [found.message.id, req.user.id]);
+  } else {
+    if (!chatReactions.includes(emoji)) return res.status(400).json({ error: "Choose one of the reactions." });
+    await pool.query(
+      `INSERT INTO message_reactions(message_id,user_id,emoji) VALUES ($1,$2,$3)
+       ON CONFLICT (message_id,user_id) DO UPDATE SET emoji=EXCLUDED.emoji,created_at=NOW()`,
+      [found.message.id, req.user.id, emoji],
+    );
+  }
+  chatBroadcast(found.chat.conversation, { type: "chat-updated" });
+  res.json({ ok: true });
+});
+
+app.post("/api/chat-messages/:messageId/star", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const found = await loadChatMessage(req.user, req.params.messageId);
+  if (!found || found.chat.readOnly) return res.status(404).json({ error: "Message not found." });
+  if (req.body?.starred === false) await pool.query("DELETE FROM message_stars WHERE message_id=$1 AND user_id=$2", [found.message.id, req.user.id]);
+  else await pool.query("INSERT INTO message_stars(message_id,user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [found.message.id, req.user.id]);
+  res.json({ starred: req.body?.starred !== false, message: req.body?.starred === false ? "Unstarred." : "Message starred." });
+});
+
+app.post("/api/chat-messages/:messageId/delete", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const found = await loadChatMessage(req.user, req.params.messageId);
+  if (!found || found.chat.readOnly) return res.status(404).json({ error: "Message not found." });
+  const { message, chat } = found;
+  if (req.body?.scope === "everyone") {
+    const shape = { senderId: message.sender_id, kind: message.kind, createdAt: message.created_at, deletedAt: message.deleted_at };
+    if (!canDeleteForEveryone(shape, req.user.id)) {
+      return res.status(403).json({ error: "You can delete your own messages for everyone within 1 hour of sending them." });
+    }
+    await pool.query(
+      "UPDATE conversation_messages SET deleted_at=NOW(),body='',upload_id=NULL,meta='{}'::jsonb WHERE id=$1",
+      [message.id],
+    );
+    await pool.query("DELETE FROM message_reactions WHERE message_id=$1", [message.id]);
+    // A file copied into a safety report stays for the safety team.
+    const reported = message.upload_id
+      ? (await pool.query("SELECT 1 FROM safety_case_messages WHERE upload_id=$1 LIMIT 1", [message.upload_id])).rowCount
+      : 0;
+    if (message.upload_id && !reported) await deleteUnusedUpload(message.upload_id);
+    await audit(req, "chat.message.delete_for_everyone", "conversation", chat.conversation.id, { messageId: message.id });
+    chatBroadcast(chat.conversation, { type: "chat-updated" });
+    return res.json({ message: "Deleted for everyone." });
+  }
+  await pool.query("INSERT INTO message_hidden(message_id,user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [message.id, req.user.id]);
+  res.json({ message: "Deleted for you." });
+});
+
+app.patch("/api/chats/:conversationId", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const chat = await loadChat(req.user, req.params.conversationId);
+  if (!chat || chat.readOnly) return res.status(404).json({ error: "This chat is not available." });
+  const sets = [];
+  const values = [chat.conversation.id, req.user.id];
+  const param = (value) => { values.push(value); return `$${values.length}`; };
+  if (typeof req.body?.pinned === "boolean") sets.push(`pinned_at=CASE WHEN ${param(req.body.pinned)}::boolean THEN NOW() END`);
+  if (typeof req.body?.archived === "boolean") sets.push(`archived_at=CASE WHEN ${param(req.body.archived)}::boolean THEN NOW() END`);
+  if (req.body?.mutedHours !== undefined) {
+    const hours = Number(req.body.mutedHours);
+    if (![0, 8, 168, -1].includes(hours)) return res.status(400).json({ error: "Choose how long to mute." });
+    // "Always" is stored as 100 years.
+    sets.push(`muted_until=CASE WHEN ${param(hours)}::int=0 THEN NULL ELSE NOW() + make_interval(hours => ${param(hours === -1 ? 876000 : hours)}::int) END`);
+  }
+  if (req.body?.clear === true) sets.push("cleared_at=NOW()");
+  if (!sets.length) return res.status(400).json({ error: "Nothing to change." });
+  await pool.query(`UPDATE conversation_members SET ${sets.join(",")} WHERE conversation_id=$1 AND user_id=$2`, values);
+  const labels = { pinned: req.body?.pinned ? "Chat pinned." : "Chat unpinned.", archived: req.body?.archived ? "Chat archived." : "Chat moved back to your chats.", mutedHours: Number(req.body?.mutedHours) === 0 ? "Notifications on." : "Chat muted.", clear: "Chat cleared." };
+  const key = Object.keys(labels).find((name) => req.body?.[name] !== undefined);
+  res.json({ message: labels[key] || "Saved." });
+});
+
+app.post("/api/chats/:conversationId/typing", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const chat = await loadChat(req.user, req.params.conversationId);
+  if (!chat || chat.readOnly) return res.status(404).json({ error: "This chat is not available." });
+  const block = await chatBlockState(chat.conversation, req.user.id);
+  if (!block.blocked) chatBroadcast(chat.conversation, { type: "chat-typing", from: req.user.id, name: req.user.name.split(" ")[0] }, req.user.id);
+  res.json({ ok: true });
+});
+
+app.post("/api/chats/delivered", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const delivered = await pool.query(
+    `UPDATE conversation_members m SET last_delivered_at=NOW() FROM conversations c
+     WHERE c.id=m.conversation_id AND m.user_id=$1 AND c.last_message_at > COALESCE(m.last_delivered_at,'-infinity')
+     RETURNING c.id,c.teacher_id,c.family_id`,
+    [req.user.id],
+  );
+  for (const row of delivered.rows) {
+    broadcast({ type: "chat-receipt", userId: row.teacher_id === req.user.id ? row.family_id : row.teacher_id, conversationId: row.id });
+  }
+  res.json({ ok: true });
+});
+
+app.get("/api/chat-settings", authenticate, async (req, res) => {
+  const settings = await chatSettingsFor([req.user.id]);
+  const mine = settings.get(req.user.id);
+  res.json({ showLastSeen: mine?.showLastSeen !== false, readReceipts: mine?.readReceipts !== false });
+});
+
+app.put("/api/chat-settings", authenticate, async (req, res) => {
+  if (typeof req.body?.showLastSeen !== "boolean" || typeof req.body?.readReceipts !== "boolean") {
+    return res.status(400).json({ error: "Choose both privacy settings." });
+  }
+  await pool.query(
+    `INSERT INTO user_chat_settings(user_id,show_last_seen,read_receipts) VALUES ($1,$2,$3)
+     ON CONFLICT (user_id) DO UPDATE SET show_last_seen=EXCLUDED.show_last_seen,read_receipts=EXCLUDED.read_receipts,updated_at=NOW()`,
+    [req.user.id, req.body.showLastSeen, req.body.readReceipts],
+  );
+  await audit(req, "chat.settings.update", "user", String(req.user.id), { showLastSeen: req.body.showLastSeen, readReceipts: req.body.readReceipts });
+  res.json({ showLastSeen: req.body.showLastSeen, readReceipts: req.body.readReceipts, message: "Privacy settings saved." });
+});
+
+async function chatPresenceChanged(userId, online) {
+  await pool.query(
+    `INSERT INTO user_chat_settings(user_id,last_seen_at) VALUES ($1,NOW())
+     ON CONFLICT (user_id) DO UPDATE SET last_seen_at=NOW()`,
+    [userId],
+  );
+  const settings = await chatSettingsFor([userId]);
+  if (settings.get(userId)?.showLastSeen === false) return;
+  const partners = await pool.query(
+    `SELECT DISTINCT CASE WHEN teacher_id=$1 THEN family_id ELSE teacher_id END partner
+     FROM conversations WHERE (teacher_id=$1 OR family_id=$1) AND status='accepted'`,
+    [userId],
+  );
+  for (const row of partners.rows) {
+    broadcast({ type: "chat-presence", userId: row.partner, who: userId, online, lastSeenAt: online ? null : new Date().toISOString() });
+  }
+}
+
+app.post("/api/chats/:conversationId/block", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const chat = await loadChat(req.user, req.params.conversationId);
+  if (!chat) return res.status(404).json({ error: "This chat is not available." });
+  const target = chat.role === "teacher" ? chat.conversation.family_id : chat.conversation.teacher_id;
+  if (req.body?.blocked === false) {
+    await pool.query("DELETE FROM user_blocks WHERE blocker_id=$1 AND blocked_id=$2", [req.user.id, target]);
+    await audit(req, "user.unblock", "user", String(target));
+    chatBroadcast(chat.conversation, { type: "chat-updated" });
+    return res.json({ message: `${chat.role === "guardian" ? chat.conversation.teacher_name : chat.otherName} unblocked.` });
+  }
+  if (chat.role === "teacher") await teacherBlockUser(req.user.id, target);
+  else {
+    await pool.query("INSERT INTO user_blocks(blocker_id,blocked_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [req.user.id, target]);
+    await pool.query("DELETE FROM teacher_saved WHERE user_id=$1 AND teacher_id=$2", [req.user.id, target]);
+    await endCallsBetween(req.user.id, target);
+  }
+  await audit(req, "user.block", "user", String(target), { conversationId: chat.conversation.id });
+  chatBroadcast(chat.conversation, { type: "chat-updated" });
+  res.json({ message: "Blocked. They can't message or call you." });
+});
+
+app.post("/api/chats/:conversationId/report", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const chat = await loadChat(req.user, req.params.conversationId);
+  if (!chat) return res.status(404).json({ error: "This chat is not available." });
+  const reason = String(req.body?.reason || "");
+  const details = String(req.body?.details || "").trim();
+  const messageIds = Array.isArray(req.body?.messageIds) ? req.body.messageIds.filter(isUuid) : [];
+  if (!chatReportReasons.includes(reason) || details.length > 1000 || messageIds.length > 20) {
+    return res.status(400).json({ error: "Choose a reason, up to 20 messages, and keep details under 1,000 characters." });
+  }
+  if (await reportLimitReached(req.user.id)) return res.status(429).json({ error: reportLimitMessage });
+  const { conversation } = chat;
+  const target = chat.role === "teacher" ? conversation.family_id : conversation.teacher_id;
+  const targetName = chat.role === "teacher" ? conversation.family_name : conversation.teacher_name;
+  const created = await pool.query(
+    `INSERT INTO safety_cases(tenant_id,reporter_id,category,details,people_involved,priority,reported_user_id)
+     VALUES ($1,$2,'Chat report',$3,$4,$5,$6) RETURNING id`,
+    [req.user.tenant_id, req.user.id, `${reason}${details ? `: ${details}` : ""}`,
+      `Reported: #${target} ${targetName}. Chat between ${conversation.teacher_name} (teacher) and ${conversation.family_name} (${conversation.family_role})${chat.role === "guardian" ? `; reported by ${req.user.name}, parent` : ""}.`,
+      reason === "Harassment or unsafe behaviour" ? "urgent" : "standard", target],
+  );
+  await snapshotCaseMessages(created.rows[0].id, conversation.id, messageIds, 10);
+  const reviewers = await pool.query("SELECT id FROM users WHERE role='system' AND is_demo=false AND is_active");
+  for (const reviewer of reviewers.rows) {
+    const notification = await pool.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+      [reviewer.id, "Chat reported", `Case #${created.rows[0].id}: ${reason}.`],
+    );
+    broadcast({ type: "notification", userId: reviewer.id, notification: notification.rows[0] });
+  }
+  if (req.body?.block === true) {
+    if (chat.role === "teacher") await teacherBlockUser(req.user.id, target);
+    else {
+      await pool.query("INSERT INTO user_blocks(blocker_id,blocked_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [req.user.id, target]);
+      await endCallsBetween(req.user.id, target);
+    }
+    chatBroadcast(conversation, { type: "chat-updated" });
+  }
+  await afterReport(target);
+  await audit(req, "chat.report", "conversation", conversation.id, { caseId: created.rows[0].id, reason, messages: messageIds.length });
+  res.status(201).json({ caseId: created.rows[0].id, message: "Thank you. Our safety team will review this report." });
+});
+
+/* ---------- Calls (LiveKit) ---------- */
+
+function callToken(callId, user) {
+  const config = getLiveKitConfig();
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    url: config.liveKitUrl,
+    token: jwt.sign(
+      {
+        iss: config.apiKey, sub: String(user.id), name: user.name, nbf: now, exp: now + 2 * 60 * 60,
+        video: { roomJoin: true, room: `call-${callId}`, canPublish: true, canSubscribe: true, canPublishData: false },
+      },
+      config.apiSecret,
+      { algorithm: "HS256" },
+    ),
+  };
+}
+
+async function finishCall(callId, status) {
+  clearTimeout(callTimers.get(callId));
+  callTimers.delete(callId);
+  const ended = await pool.query(
+    `UPDATE conversation_calls SET status=$2,ended_at=NOW() WHERE id=$1 AND status IN ('ringing','accepted')
+     RETURNING *`,
+    [callId, status],
+  );
+  const call = ended.rows[0];
+  if (!call) return null;
+  const durationSec = call.answered_at ? Math.max(0, Math.round((new Date(call.ended_at) - new Date(call.answered_at)) / 1000)) : 0;
+  const finalStatus = status === "cancelled" ? "missed" : status;
+  await pool.query(
+    `INSERT INTO conversation_messages(id,conversation_id,sender_id,kind,meta) VALUES ($1,$2,$3,'call',$4)`,
+    [crypto.randomUUID(), call.conversation_id, call.caller_id, { status: finalStatus, video: call.video, durationSec, callId }],
+  );
+  await pool.query("UPDATE conversations SET last_message_at=NOW() WHERE id=$1", [call.conversation_id]);
+  for (const userId of [call.caller_id, call.callee_id]) {
+    broadcast({ type: "call-updated", userId, callId, status: finalStatus, conversationId: call.conversation_id });
+    broadcast({ type: "chat-message", userId, conversationId: call.conversation_id });
+  }
+  if (finalStatus === "missed") {
+    const caller = await pool.query("SELECT name FROM users WHERE id=$1", [call.caller_id]);
+    await pool.query("INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3)",
+      [call.callee_id, `Missed ${call.video ? "video" : "voice"} call`, `${caller.rows[0]?.name || "Someone"} called you. Open Messages to call back.`]);
+  }
+  if (call.answered_at) endLiveKitRoom(`call-${call.id}`).catch(() => {});
+  return call;
+}
+
+async function endCallsBetween(userA, userB) {
+  const active = await pool.query(
+    `SELECT id FROM conversation_calls WHERE status IN ('ringing','accepted')
+       AND ((caller_id=$1 AND callee_id=$2) OR (caller_id=$2 AND callee_id=$1))`,
+    [userA, userB],
+  );
+  for (const row of active.rows) await finishCall(row.id, "ended");
+}
+
+app.post("/api/chats/:conversationId/calls", authenticate, requireRole("parent", "teacher", "tutor"), async (req, res) => {
+  const chat = await loadChat(req.user, req.params.conversationId);
+  if (!chat || chat.readOnly) return res.status(404).json({ error: "This chat is not available." });
+  const send = await chatSendState(chat, req.user);
+  const allowed = callAllowed(chat, send);
+  if (!allowed.canCall) return res.status(403).json({ error: allowed.callReason });
+  const recent = await pool.query(
+    "SELECT COUNT(*)::int count FROM conversation_calls WHERE caller_id=$1 AND created_at > NOW() - INTERVAL '1 hour'",
+    [req.user.id],
+  );
+  if (recent.rows[0].count >= 15) return res.status(429).json({ error: "You've started many calls in the last hour. Try again later." });
+  const busy = await pool.query(
+    `SELECT 1 FROM conversation_calls WHERE status IN ('ringing','accepted') AND created_at > NOW() - INTERVAL '4 hours'
+       AND (caller_id=ANY($1::int[]) OR callee_id=ANY($1::int[])) LIMIT 1`,
+    [[req.user.id, chat.otherId]],
+  );
+  if (busy.rowCount) return res.status(409).json({ error: `${chat.otherName} is on another call. Try again soon.` });
+  const callId = crypto.randomUUID();
+  const credentials = callToken(callId, req.user);
+  const video = req.body?.video === true;
+  await pool.query(
+    "INSERT INTO conversation_calls(id,conversation_id,caller_id,callee_id,video) VALUES ($1,$2,$3,$4,$5)",
+    [callId, chat.conversation.id, req.user.id, chat.otherId, video],
+  );
+  callTimers.set(callId, setTimeout(() => { void finishCall(callId, "missed").catch(() => {}); }, CALL_RING_MS));
+  broadcast({
+    type: "call-incoming", userId: chat.otherId,
+    call: { id: callId, conversationId: chat.conversation.id, video, callerId: req.user.id, callerName: req.user.name },
+  });
+  await audit(req, "chat.call.start", "conversation", chat.conversation.id, { callId, video });
+  res.status(201).json({ call: { id: callId, video, status: "ringing", otherName: chat.otherName, conversationId: chat.conversation.id }, ...credentials });
+});
+
+async function loadCall(req, res) {
+  if (!isUuid(req.params.callId)) {
+    res.status(400).json({ error: "Invalid call." });
+    return null;
+  }
+  const result = await pool.query(
+    `SELECT k.*,caller.name caller_name,callee.name callee_name FROM conversation_calls k
+     JOIN users caller ON caller.id=k.caller_id JOIN users callee ON callee.id=k.callee_id
+     WHERE k.id=$1 AND (k.caller_id=$2 OR k.callee_id=$2)`,
+    [req.params.callId, req.user.id],
+  );
+  if (!result.rowCount) {
+    res.status(404).json({ error: "Call not found." });
+    return null;
+  }
+  return result.rows[0];
+}
+
+app.post("/api/calls/:callId/accept", authenticate, async (req, res) => {
+  const call = await loadCall(req, res);
+  if (!call) return;
+  if (call.callee_id !== req.user.id) return res.status(403).json({ error: "Only the person being called can answer." });
+  const credentials = callToken(call.id, req.user);
+  const updated = await pool.query(
+    "UPDATE conversation_calls SET status='accepted',answered_at=NOW() WHERE id=$1 AND status='ringing' RETURNING id",
+    [call.id],
+  );
+  if (!updated.rowCount) return res.status(409).json({ error: "This call has ended." });
+  clearTimeout(callTimers.get(call.id));
+  callTimers.delete(call.id);
+  broadcast({ type: "call-updated", userId: call.caller_id, callId: call.id, status: "accepted", conversationId: call.conversation_id });
+  res.json({ call: { id: call.id, video: call.video, status: "accepted", otherName: call.caller_name, conversationId: call.conversation_id }, ...credentials });
+});
+
+app.post("/api/calls/:callId/decline", authenticate, async (req, res) => {
+  const call = await loadCall(req, res);
+  if (!call) return;
+  if (call.status !== "ringing") return res.json({ status: call.status });
+  await finishCall(call.id, call.callee_id === req.user.id ? "declined" : "cancelled");
+  res.json({ status: "declined" });
+});
+
+app.post("/api/calls/:callId/end", authenticate, async (req, res) => {
+  const call = await loadCall(req, res);
+  if (!call) return;
+  if (!["ringing", "accepted"].includes(call.status)) return res.json({ status: call.status });
+  await finishCall(call.id, call.status === "ringing" ? (call.caller_id === req.user.id ? "cancelled" : "declined") : "ended");
+  res.json({ status: "ended" });
+});
+
+app.get("/api/calls/incoming", authenticate, async (req, res) => {
+  const result = await pool.query(
+    `SELECT k.id,k.conversation_id "conversationId",k.video,k.caller_id "callerId",u.name "callerName"
+     FROM conversation_calls k JOIN users u ON u.id=k.caller_id
+     WHERE k.callee_id=$1 AND k.status='ringing' AND k.created_at > NOW() - INTERVAL '45 seconds'
+     ORDER BY k.created_at DESC LIMIT 1`,
+    [req.user.id],
+  );
+  res.json({ call: result.rows[0] || null });
+});
+
+/* ---------- Old educator-connection messages move into the new chats ---------- */
+
+async function syncConnectionChats() {
+  await pool.query(
+    `INSERT INTO conversations(id,teacher_id,family_id,started_by,status,accepted_at,created_at,last_message_at)
+     SELECT gen_random_uuid(),r.teacher_id,r.requested_by,r.requested_by,'accepted',MIN(COALESCE(r.accepted_at,r.created_at)),MIN(m.created_at),MAX(m.created_at)
+     FROM educator_connection_requests r JOIN educator_connection_messages m ON m.connection_id=r.id
+     WHERE r.status='accepted' AND r.teacher_id<>r.requested_by
+     GROUP BY r.teacher_id,r.requested_by
+     ON CONFLICT (teacher_id,family_id) DO NOTHING`,
+  );
+  await pool.query(
+    `INSERT INTO conversation_members(conversation_id,user_id)
+     SELECT c.id,x.user_id FROM conversations c CROSS JOIN LATERAL (VALUES (c.teacher_id),(c.family_id)) x(user_id)
+     WHERE EXISTS (SELECT 1 FROM educator_connection_requests r JOIN educator_connection_messages m ON m.connection_id=r.id
+                   WHERE r.teacher_id=c.teacher_id AND r.requested_by=c.family_id)
+     ON CONFLICT DO NOTHING`,
+  );
+  const moved = await pool.query(
+    `INSERT INTO conversation_messages(id,conversation_id,sender_id,body,created_at)
+     SELECT m.id,c.id,m.sender_id,LEFT(m.message,4000),m.created_at
+     FROM educator_connection_messages m
+     JOIN educator_connection_requests r ON r.id=m.connection_id
+     JOIN conversations c ON c.teacher_id=r.teacher_id AND c.family_id=r.requested_by
+     ON CONFLICT (id) DO NOTHING
+     RETURNING conversation_id`,
+  );
+  if (moved.rowCount) {
+    await pool.query(
+      `UPDATE conversations c SET last_message_at=GREATEST(c.last_message_at,(SELECT MAX(created_at) FROM conversation_messages WHERE conversation_id=c.id))
+       WHERE c.id=ANY($1::uuid[])`,
+      [[...new Set(moved.rows.map((row) => row.conversation_id))]],
+    );
+  }
+}
+
 app.get("/api/educator-directory", authenticate, requireRole("student", "parent"), async (req, res) => {
   if (req.user.account_approval_status !== "approved") {
     return res.status(403).json({ error: "Account approval is required before requesting an educator connection." });
@@ -2382,15 +4537,15 @@ app.get("/api/educator-connections", authenticate, requireRole("student", "paren
      LEFT JOIN educator_applications educator ON educator.user_id=t.id AND educator.tenant_id=t.tenant_id
      LEFT JOIN family_account_applications application ON application.user_id=l.id
        AND application.tenant_id=l.tenant_id AND application.role='student'
-     WHERE r.tenant_id=$1 AND (
-       r.teacher_id=$2
-       OR r.learner_id=$2
-       OR ($3='parent' AND EXISTS (
-         SELECT 1 FROM family_links fl
-         WHERE fl.tenant_id=r.tenant_id AND fl.guardian_id=$2
-           AND fl.learner_id=r.learner_id AND fl.revoked_at IS NULL
+     WHERE ($3 IN ('teacher','tutor') AND r.teacher_id=$2)
+       OR (r.tenant_id=$1 AND (
+         r.learner_id=$2
+         OR ($3='parent' AND EXISTS (
+           SELECT 1 FROM family_links fl
+           WHERE fl.tenant_id=r.tenant_id AND fl.guardian_id=$2
+             AND fl.learner_id=r.learner_id AND fl.revoked_at IS NULL
+         ))
        ))
-     )
      ORDER BY r.created_at DESC`,
     [req.user.tenant_id, req.user.id, req.user.role],
   );
@@ -2398,7 +4553,12 @@ app.get("/api/educator-connections", authenticate, requireRole("student", "paren
 });
 
 app.post("/api/educator-connections", authenticate, requireRole("student", "parent"), async (req, res) => {
+  if (req.user.role === "student") {
+    return res.status(403).json({ error: "Ask your parent to send teacher requests. Use \"Ask my parent\" on the teacher's profile." });
+  }
   const teacherId = Number(req.body.teacherId);
+  const requestSubject = String(req.body.subject || "").trim().slice(0, 80);
+  const wantsTrial = req.body.wantsTrial === true;
   const learnerId = req.user.role === "student" ? req.user.id : Number(req.body.learnerId);
   const requestMessage = normalizeConnectionMessage(req.body.message);
   if (req.user.account_approval_status !== "approved"
@@ -2408,12 +4568,17 @@ app.post("/api/educator-connections", authenticate, requireRole("student", "pare
     return res.status(400).json({ error: "Choose an approved educator and learner." });
   }
   const educator = await pool.query(
-    `SELECT id FROM users WHERE id=$1 AND tenant_id=$2 AND is_demo=false
+    `SELECT id FROM users u WHERE id=$1 AND is_demo=false AND is_active
        AND account_approval_status='approved' AND educator_approval_status='approved'
-       AND (role IN ('teacher','tutor') OR secondary_role IN ('teacher','tutor'))`,
+       AND (role IN ('teacher','tutor') OR secondary_role IN ('teacher','tutor'))
+       AND (tenant_id=$2 OR EXISTS (
+         SELECT 1 FROM teacher_public_profiles p WHERE p.user_id=u.id AND p.is_published))`,
     [teacherId, req.user.tenant_id],
   );
-  if (!educator.rowCount) return res.status(404).json({ error: "Approved educator not found in your workspace." });
+  if (!educator.rowCount) return res.status(404).json({ error: "This teacher is not available." });
+  if (await isBlockedEitherWay(req.user.id, teacherId)) {
+    return res.status(403).json({ error: "You can't send a request to this teacher." });
+  }
   const learner = await pool.query(
     `SELECT id,name FROM users WHERE id=$1 AND tenant_id=$2 AND role='student'
        AND is_demo=false AND account_approval_status='approved'`,
@@ -2428,25 +4593,36 @@ app.post("/api/educator-connections", authenticate, requireRole("student", "pare
     );
     if (!familyLink.rowCount) return res.status(403).json({ error: "You can request connections only for your actively linked learners." });
   }
+  const recent = await pool.query(
+    "SELECT COUNT(*)::int count FROM educator_connection_requests WHERE requested_by=$1 AND created_at > NOW() - INTERVAL '24 hours'",
+    [req.user.id],
+  );
+  if (recent.rows[0].count >= DAILY_CONNECTION_REQUESTS) {
+    return res.status(429).json({ error: `You can send up to ${DAILY_CONNECTION_REQUESTS} teacher requests a day. Try again tomorrow.` });
+  }
+  if (await isLimitedUser(req.user.id)) return res.status(403).json({ error: limitedMessage });
   const inserted = await pool.query(
-    `INSERT INTO educator_connection_requests(id,tenant_id,teacher_id,learner_id,requested_by,request_message)
-     VALUES ($1,$2,$3,$4,$5,$6)
+    `INSERT INTO educator_connection_requests(id,tenant_id,teacher_id,learner_id,requested_by,request_message,subject,wants_trial)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
      ON CONFLICT (teacher_id,learner_id) DO UPDATE SET
        status='pending',requested_by=EXCLUDED.requested_by,request_message=EXCLUDED.request_message,
+       subject=EXCLUDED.subject,wants_trial=EXCLUDED.wants_trial,
        created_at=NOW(),updated_at=NOW(),accepted_at=NULL
      WHERE educator_connection_requests.status='declined'
      RETURNING id,status`,
-    [crypto.randomUUID(), req.user.tenant_id, teacherId, learnerId, req.user.id, requestMessage],
+    [crypto.randomUUID(), req.user.tenant_id, teacherId, learnerId, req.user.id, requestMessage, requestSubject, wantsTrial],
   );
   if (!inserted.rowCount) {
     return res.status(409).json({ error: "A request or accepted connection already exists for this educator and learner." });
   }
   await pool.query(
     "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3)",
-    [teacherId, "Educator connection request", `${req.user.name} requested a teacher connection for ${learner.rows[0].name}.`],
+    [teacherId, "Educator connection request", `${req.user.name} requested a teacher connection for ${learner.rows[0].name}${requestSubject ? ` (${requestSubject})` : ""}${wantsTrial ? " and would like a free trial class" : ""}.`],
   );
+  await pool.query("UPDATE teacher_suggestions SET status='sent',updated_at=NOW() WHERE learner_id=$1 AND teacher_id=$2 AND status='pending'", [learnerId, teacherId]);
   broadcast({ type: "notification", userId: teacherId });
   broadcast({ type: "educator-connections-updated", userId: teacherId });
+  broadcast({ type: "teacher-requests-updated", userId: teacherId });
   broadcast({ type: "educator-connections-updated", userId: req.user.id });
   if (req.user.role === "parent") broadcast({ type: "educator-connections-updated", userId: learnerId });
   await audit(req, "educator_connection.requested", "educator_connection", inserted.rows[0].id);
@@ -2461,9 +4637,9 @@ app.put("/api/educator-connections/:connectionId", authenticate, requireRole("te
   const updated = await pool.query(
     `UPDATE educator_connection_requests SET status=$1,updated_at=NOW(),
        accepted_at=CASE WHEN $1='accepted' THEN NOW() ELSE NULL END
-     WHERE id=$2 AND tenant_id=$3 AND teacher_id=$4 AND status='pending'
-     RETURNING id,learner_id,requested_by`,
-    [decision, req.params.connectionId, req.user.tenant_id, req.user.id],
+     WHERE id=$2 AND teacher_id=$3 AND status='pending'
+     RETURNING id,learner_id,requested_by,tenant_id`,
+    [decision, req.params.connectionId, req.user.id],
   );
   if (!updated.rowCount) return res.status(404).json({ error: "Pending connection request not found for this educator." });
   const connection = updated.rows[0];
@@ -2472,7 +4648,7 @@ app.put("/api/educator-connections/:connectionId", authenticate, requireRole("te
     const guardians = await pool.query(
       `SELECT guardian_id FROM family_links
        WHERE tenant_id=$1 AND learner_id=$2 AND revoked_at IS NULL`,
-      [req.user.tenant_id, connection.learner_id],
+      [connection.tenant_id, connection.learner_id],
     );
     for (const guardian of guardians.rows) recipients.add(guardian.guardian_id);
   }
@@ -2488,11 +4664,11 @@ app.put("/api/educator-connections/:connectionId", authenticate, requireRole("te
     broadcast({ type: "educator-connections-updated", userId: recipientId });
   }
   await audit(req, `educator_connection.${decision}`, "educator_connection", connection.id);
-  await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, connection.learner_id);
+  await broadcastFamilyStudyPlanUpdate(connection.tenant_id, connection.learner_id);
   if (decision === "declined") {
     broadcast({
       type: "learning-study-plan-updated",
-      tenantId: req.user.tenant_id,
+      tenantId: connection.tenant_id,
       userId: req.user.id,
       learnerId: connection.learner_id,
     });
@@ -2507,12 +4683,12 @@ async function findAccessibleEducatorConnection(req, connectionId, client = pool
        teacher.name AS teacher_name
      FROM educator_connection_requests connection
      JOIN users learner ON learner.id=connection.learner_id AND learner.tenant_id=connection.tenant_id
-     JOIN users teacher ON teacher.id=connection.teacher_id AND teacher.tenant_id=connection.tenant_id
-     WHERE connection.id=$1 AND connection.tenant_id=$2 AND connection.status='accepted'
+     JOIN users teacher ON teacher.id=connection.teacher_id
+     WHERE connection.id=$1 AND connection.status='accepted'
        AND (
          ($3 IN ('teacher','tutor') AND connection.teacher_id=$4)
-         OR ($3='student' AND connection.learner_id=$4)
-         OR ($3='parent' AND EXISTS (
+         OR (connection.tenant_id=$2 AND $3='student' AND connection.learner_id=$4)
+         OR (connection.tenant_id=$2 AND $3='parent' AND EXISTS (
            SELECT 1 FROM family_links link
            WHERE link.tenant_id=connection.tenant_id AND link.guardian_id=$4
              AND link.learner_id=connection.learner_id AND link.revoked_at IS NULL
@@ -2533,13 +4709,13 @@ app.post("/api/educator-connections/:connectionId/messages", authenticate, requi
     `INSERT INTO educator_connection_messages(id,connection_id,tenant_id,sender_id,message)
      VALUES ($1,$2,$3,$4,$5)
      RETURNING id,connection_id,sender_id,message,created_at`,
-    [crypto.randomUUID(), connection.id, req.user.tenant_id, req.user.id, message],
+    [crypto.randomUUID(), connection.id, connection.tenant_id, req.user.id, message],
   );
   const recipients = new Set([connection.teacher_id, connection.learner_id]);
   const guardians = await pool.query(
     `SELECT guardian_id FROM family_links
      WHERE tenant_id=$1 AND learner_id=$2 AND revoked_at IS NULL`,
-    [req.user.tenant_id, connection.learner_id],
+    [connection.tenant_id, connection.learner_id],
   );
   for (const guardian of guardians.rows) recipients.add(Number(guardian.guardian_id));
   recipients.delete(Number(req.user.id));
@@ -2551,6 +4727,7 @@ app.post("/api/educator-connections/:connectionId/messages", authenticate, requi
     [[...recipients], `${req.user.name} sent a message about ${connection.learner_name}.`],
   );
   await audit(req, "educator_connection.message", "educator_connection", connection.id);
+  await syncConnectionChats().catch((error) => console.error("[chats] sync failed:", error.message));
   for (const notification of notifications.rows) {
     broadcast({ type: "notification", userId: notification.user_id, notification });
     broadcast({ type: "educator-connections-updated", userId: notification.user_id });
@@ -2572,7 +4749,7 @@ app.post("/api/educator-connections/:connectionId/demo-classes", authenticate, r
        id,connection_id,tenant_id,learner_id,requested_by,teacher_id,subject,preferred_at,note
      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
      RETURNING id,status,subject,preferred_at AS "preferredAt",note,created_at AS "createdAt"`,
-    [crypto.randomUUID(), connection.id, req.user.tenant_id, connection.learner_id, req.user.id,
+    [crypto.randomUUID(), connection.id, connection.tenant_id, connection.learner_id, req.user.id,
       connection.teacher_id, request.subject, request.preferredAt, request.note],
   );
   const notice = await pool.query(
@@ -2602,7 +4779,7 @@ app.patch("/api/educator-demo-classes/:requestId", authenticate, requireRole("te
        FROM educator_demo_class_requests demo
        JOIN educator_connection_requests connection ON connection.id=demo.connection_id
        JOIN users learner ON learner.id=demo.learner_id
-       WHERE demo.id=$1 AND demo.tenant_id=$2 AND demo.teacher_id=$3 AND demo.status='pending'
+       WHERE demo.id=$1 AND ($2::int IS NOT NULL) AND demo.teacher_id=$3 AND demo.status='pending'
        FOR UPDATE OF demo`,
       [req.params.requestId, req.user.tenant_id, req.user.id],
     );
@@ -2639,7 +4816,7 @@ app.patch("/api/educator-demo-classes/:requestId", authenticate, requireRole("te
     const family = await client.query(
       `SELECT guardian_id FROM family_links
        WHERE tenant_id=$1 AND learner_id=$2 AND revoked_at IS NULL`,
-      [req.user.tenant_id, record.learner_id],
+      [record.tenant_id, record.learner_id],
     );
     recipients = new Set([Number(record.requested_by), Number(record.learner_id)]);
     for (const guardian of family.rows) recipients.add(Number(guardian.guardian_id));
@@ -2991,6 +5168,17 @@ async function leaveLiveClassSocket(socket, classId) {
   }
 }
 
+const joinSources = new Set(["qr_code", "social_media", "referral", "direct"]);
+
+// How a self-signed-up account found EduPilot. Both values are optional; an
+// unknown source is saved as "direct" so a bad link never blocks sign-up.
+function parseJoinSource(body) {
+  const raw = String(body?.joinSource || "").trim();
+  const source = joinSources.has(raw) ? raw : "direct";
+  const detail = String(body?.joinDetail || "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 80);
+  return { source, detail: detail || null };
+}
+
 function isUuid(value) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
@@ -3141,7 +5329,8 @@ function getAiConfiguration() {
   };
 }
 
-async function requestAiCompletion(systemPrompt, conversation) {
+// json: ask the provider for a JSON object reply (OpenAI-style response_format), for features that parse the reply.
+async function requestAiCompletion(systemPrompt, conversation, { maxTokens = 1200, maxChars = 8000, temperature = 0.3, json = false } = {}) {
   if (!aiApiKey) {
     throw new AIProviderError("The AI service is currently unavailable. Try again later.", 503);
   }
@@ -3160,8 +5349,9 @@ async function requestAiCompletion(systemPrompt, conversation) {
           { role: "system", content: systemPrompt },
           ...conversation,
         ],
-        temperature: 0.3,
-        max_tokens: 1200,
+        temperature,
+        max_tokens: maxTokens,
+        ...(json ? { response_format: { type: "json_object" } } : {}),
       }),
     });
   } catch (error) {
@@ -3188,7 +5378,7 @@ async function requestAiCompletion(systemPrompt, conversation) {
   if (typeof response !== "string" || !response.trim()) {
     throw new AIProviderError("The AI service returned an empty response. Try again later.");
   }
-  return response.trim().slice(0, 8000);
+  return response.trim().slice(0, maxChars);
 }
 
 async function requestTutorResponse(conversation, agent = "personal_tutor", subject = "general learning", lessonContext = "") {
@@ -3261,11 +5451,12 @@ app.post("/api/auth/account-applications", async (req, res) => {
     const tenant = isProduction
       ? await client.query("INSERT INTO tenants(name) VALUES ($1) RETURNING id", [`${name}'s family workspace`])
       : { rows: [{ id: 1 }] };
+    const join = parseJoinSource(req.body);
     const createdUser = await client.query(
-      `INSERT INTO users(name,email,password_hash,role,tenant_id,is_demo,terms_accepted_at,account_approval_status)
-       VALUES ($1,$2,$3,'parent',$4,false,NOW(),'pending_verification')
+      `INSERT INTO users(name,email,password_hash,role,tenant_id,is_demo,terms_accepted_at,account_approval_status,join_source,join_detail)
+       VALUES ($1,$2,$3,'parent',$4,false,NOW(),'pending_verification',$5,$6)
        RETURNING id,name,email,role,tenant_id`,
-      [name, email, passwordHash, tenant.rows[0].id],
+      [name, email, passwordHash, tenant.rows[0].id, join.source, join.detail],
     );
     user = createdUser.rows[0];
     await client.query(
@@ -4159,16 +6350,17 @@ app.post("/api/auth/educator-applications", async (req, res) => {
   let user;
   try {
     const passwordHash = await bcrypt.hash(password, 10);
+    const joinSource = parseJoinSource(req.body);
     await client.query("BEGIN");
     const tenant = isProduction
       ? await client.query("INSERT INTO tenants(name) VALUES ($1) RETURNING id", [`${name}'s educator workspace`])
       : { rows: [{ id: 1 }] };
     const secondaryRole = dualEducator ? (role === "teacher" ? "tutor" : "teacher") : null;
     const createdUser = await client.query(
-      `INSERT INTO users(name,email,password_hash,role,secondary_role,educator_approval_status,tenant_id,is_demo,terms_accepted_at)
-       VALUES ($1,$2,$3,$4,$5,'pending_verification',$6,false,NOW())
+      `INSERT INTO users(name,email,password_hash,role,secondary_role,educator_approval_status,tenant_id,is_demo,terms_accepted_at,join_source,join_detail)
+       VALUES ($1,$2,$3,$4,$5,'pending_verification',$6,false,NOW(),$7,$8)
        RETURNING id,name,email,role,secondary_role,tenant_id`,
-      [name, email, passwordHash, role, secondaryRole, tenant.rows[0].id],
+      [name, email, passwordHash, role, secondaryRole, tenant.rows[0].id, joinSource.source, joinSource.detail],
     );
     user = createdUser.rows[0];
     await client.query(
@@ -4596,10 +6788,20 @@ app.patch("/api/access/users/:userId/status", authenticate, requireRole("admin",
   res.json({ user: { id: targetId, is_active: isActive }, message: `Account ${isActive ? "activated" : "deactivated"}.` });
 });
 
-app.get("/api/admin/applicants", authenticate, requireRole("system"), async (req, res) => {
+app.get("/api/admin/applicants", authenticate, requireRole("admin", "system"), async (req, res) => {
   if (req.user.is_demo) return res.status(403).json({ error: "Real administrator access is required." });
-  const systemWide = true;
-  const [parents, students, educators] = await Promise.all([
+  const systemWide = req.user.role === "system";
+  const [totals, parents, students, educators] = await Promise.all([
+    pool.query(
+      `SELECT COUNT(*)::int total,
+              COUNT(*) FILTER (WHERE role='parent')::int parents,
+              COUNT(*) FILTER (WHERE role='student')::int students,
+              COUNT(*) FILTER (WHERE role='teacher')::int teachers,
+              COUNT(*) FILTER (WHERE role='tutor')::int tutors
+       FROM users WHERE role IN ('parent','student','teacher','tutor') AND is_demo=false
+         AND ($1::boolean OR tenant_id=$2)`,
+      [systemWide, req.user.tenant_id],
+    ),
     pool.query(
       `SELECT id,name,email,account_approval_status AS status,is_active AS "isActive",created_at AS "createdAt"
        FROM users WHERE role='parent' AND is_demo=false AND ($1::boolean OR tenant_id=$2)
@@ -4638,10 +6840,221 @@ app.get("/api/admin/applicants", authenticate, requireRole("system"), async (req
     })),
     students: students.rows,
     educators: educators.rows,
+    totals: totals.rows[0],
   });
 });
 
-app.post("/api/admin/users/:userId/message", authenticate, requireRole("system"), async (req, res) => {
+const peopleRoles = ["parent", "student", "teacher", "tutor"];
+const peopleSorts = {
+  newest: "\"createdAt\" DESC, id DESC",
+  oldest: "\"createdAt\" ASC, id ASC",
+  name: "lower(name) ASC, id ASC",
+  last_sign_in: "last_sign_in_at DESC NULLS LAST, id DESC",
+};
+const peopleColumns = {
+  teacher: `e.subject_specialization "subject",e.qualification,e.institution,e.experience_years "experienceYears",
+    u.secondary_role "secondaryRole",
+    (SELECT COUNT(*)::int FROM educator_connection_requests c WHERE c.teacher_id=u.id AND c.status='accepted') "learners",
+    (SELECT COUNT(*)::int FROM live_classes lc WHERE lc.teacher_id=u.id) "classes"`,
+  parent: `(SELECT COUNT(*)::int FROM family_links l WHERE l.guardian_id=u.id AND l.revoked_at IS NULL) "children"`,
+  student: `fa.profile->'academicProfile'->>'grade' "grade",fa.profile->'academicProfile'->>'board' "board",
+    (SELECT g.id FROM family_links l JOIN users g ON g.id=l.guardian_id
+     WHERE l.learner_id=u.id AND l.revoked_at IS NULL ORDER BY l.created_at LIMIT 1) "guardianId",
+    (SELECT g.name FROM family_links l JOIN users g ON g.id=l.guardian_id
+     WHERE l.learner_id=u.id AND l.revoked_at IS NULL ORDER BY l.created_at LIMIT 1) "guardianName"`,
+};
+peopleColumns.tutor = peopleColumns.teacher;
+const peopleCsvColumns = {
+  teacher: [["subject", "Subject"], ["qualification", "Qualification"], ["institution", "Institution"], ["experienceYears", "Experience (years)"], ["learners", "Connected learners"], ["classes", "Live classes"]],
+  parent: [["children", "Children"]],
+  student: [["grade", "Grade"], ["board", "Board"], ["guardianName", "Parent / guardian"]],
+};
+peopleCsvColumns.tutor = peopleCsvColumns.teacher;
+
+function csvCell(value) {
+  let text = value === null || value === undefined ? "" : String(value);
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  return /[",\n\r]/.test(text) ? `"${text.replaceAll("\"", "\"\"")}"` : text;
+}
+
+// Teachers, tutors, parents and students for the Admin (own organization)
+// and Super Admin (all organizations) people screens. format=csv exports the
+// same filtered list.
+app.get("/api/admin/people", authenticate, requireRole("admin", "system"), async (req, res) => {
+  if (req.user.is_demo) return res.status(403).json({ error: "Real administrator access is required." });
+  const role = String(req.query.role || "");
+  if (!peopleRoles.includes(role)) return res.status(400).json({ error: "Choose teachers, tutors, parents or students." });
+  const systemWide = req.user.role === "system";
+  const search = String(req.query.q || "").trim().slice(0, 100);
+  const status = ["active", "suspended"].includes(String(req.query.status)) ? String(req.query.status) : "all";
+  const source = applicantSourceFilters.has(String(req.query.source)) ? String(req.query.source) : "all";
+  const sortKey = Object.hasOwn(peopleSorts, String(req.query.sort)) ? String(req.query.sort) : "newest";
+  const csv = req.query.format === "csv";
+  const pageSize = 25;
+  const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
+  const pattern = search ? `%${search.replace(/[\\%_]/g, (character) => `\\${character}`)}%` : "";
+  const educator = ["teacher", "tutor"].includes(role);
+  const scope = "u.is_demo=false AND u.role=$1 AND ($2::boolean OR u.tenant_id=$3)";
+  const filters = `AND ($4::text='' OR u.name ILIKE $4 OR u.email ILIKE $4${educator ? " OR e.subject_specialization ILIKE $4" : ""})
+    AND ($5::text='all' OR ($5='active' AND u.is_active) OR ($5='suspended' AND NOT u.is_active))
+    AND ($6::text='all' OR ${applicantSourceSql}=$6)`;
+  const joins = `${educator ? "LEFT JOIN educator_applications e ON e.user_id=u.id" : ""}
+    ${role === "student" ? "LEFT JOIN family_account_applications fa ON fa.user_id=u.id" : ""}`;
+  const limit = csv ? 5000 : pageSize;
+  const offset = csv ? 0 : (page - 1) * pageSize;
+  const [counts, rows] = await Promise.all([
+    pool.query(
+      `SELECT COUNT(*)::int total,COUNT(*) FILTER (WHERE u.is_active)::int active,
+              COUNT(*) FILTER (WHERE NOT u.is_active)::int suspended,
+              COUNT(*) FILTER (WHERE u.created_at >= NOW() - INTERVAL '30 days')::int "last30Days"
+       FROM users u WHERE ${scope}`,
+      [role, systemWide, req.user.tenant_id],
+    ),
+    pool.query(
+      `SELECT * FROM (
+         SELECT u.id,u.name,u.email,u.is_active "isActive",u.created_at "createdAt",u.phone_e164 "phone",
+                u.email_verified_at "emailVerifiedAt",t.name "organization",
+                ${applicantSourceSql} "source",u.join_detail "sourceDetail",
+                GREATEST(
+                  (SELECT MAX(s.created_at) FROM user_sessions s WHERE s.user_id=u.id),
+                  (SELECT MAX(a.created_at) FROM audit_events a WHERE a.actor_id=u.id
+                     AND a.action IN ('account.login','account.login.password','account.login.otp'))
+                ) last_sign_in_at,
+                ${peopleColumns[role]},
+                COUNT(*) OVER()::int "matchCount"
+         FROM users u JOIN tenants t ON t.id=u.tenant_id ${joins}
+         WHERE ${scope} ${filters}
+       ) listed ORDER BY ${peopleSorts[sortKey]} LIMIT ${limit} OFFSET ${offset}`,
+      [role, systemWide, req.user.tenant_id, pattern, status, source],
+    ),
+  ]);
+  const people = rows.rows.map(({ matchCount, last_sign_in_at: lastSignInAt, ...row }) => ({ ...row, lastSignInAt }));
+  if (csv) {
+    const columns = [["name", "Name"], ["email", "Email"], ["phone", "Phone"], ["organization", "Organization"],
+      ...peopleCsvColumns[role], ["source", "How they joined"], ["sourceDetail", "Referral / platform"],
+      ["isActive", "Active"], ["createdAt", "Joined"], ["lastSignInAt", "Last sign-in"]];
+    const lines = [columns.map(([, label]) => csvCell(label)).join(",")];
+    for (const person of people) {
+      lines.push(columns.map(([key]) => {
+        const value = person[key];
+        if (value instanceof Date) return csvCell(value.toISOString());
+        if (key === "isActive") return csvCell(value ? "Yes" : "No");
+        return csvCell(value);
+      }).join(","));
+    }
+    await audit(req, "people.export", "user_list", role, { count: people.length, search, status, source });
+    res.set({
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="edupilot-${role}s-${new Date().toISOString().slice(0, 10)}.csv"`,
+      "Cache-Control": "no-store",
+    });
+    return res.send(`\uFEFF${lines.join("\r\n")}\r\n`);
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({
+    scope: systemWide ? "system" : "tenant",
+    role,
+    filters: { q: search, status, source, sort: sortKey, page },
+    counts: counts.rows[0],
+    matchCount: rows.rows[0]?.matchCount ?? 0,
+    page,
+    pageSize,
+    people,
+  });
+});
+
+// One person's full profile for the Admin (own organization) and Super Admin
+// people and applicants screens.
+app.get("/api/admin/applicants/:userId", authenticate, requireRole("admin", "system"), async (req, res) => {
+  if (req.user.is_demo) return res.status(403).json({ error: "Real administrator access is required." });
+  const userId = Number(req.params.userId);
+  if (!Number.isSafeInteger(userId) || userId < 1) return res.status(400).json({ error: "Invalid applicant." });
+  const found = await pool.query(
+    `SELECT u.id,u.name,u.email,u.role,u.secondary_role "secondaryRole",u.is_active "isActive",
+            u.deactivated_at "deactivatedAt",u.created_at "createdAt",u.email_verified_at "emailVerifiedAt",
+            u.phone_e164 "phone",u.phone_verified_at "phoneVerifiedAt",u.terms_accepted_at "termsAcceptedAt",
+            u.account_approval_status "accountStatus",u.educator_approval_status "educatorStatus",
+            u.join_source "joinSource",u.join_detail "joinDetail",u.personal_profile,
+            (u.profile_photo_upload_id IS NOT NULL) "hasProfilePhoto",t.name "organization",
+            fa.profile family_profile,
+            GREATEST(
+              (SELECT MAX(s.created_at) FROM user_sessions s WHERE s.user_id=u.id),
+              (SELECT MAX(a.created_at) FROM audit_events a WHERE a.actor_id=u.id AND a.action IN ('account.login','account.login.password','account.login.otp'))
+            ) "lastSignInAt",
+            (SELECT COUNT(*)::int FROM user_sessions s WHERE s.user_id=u.id AND s.expires_at>NOW()) "activeSessions"
+     FROM users u JOIN tenants t ON t.id=u.tenant_id
+     LEFT JOIN family_account_applications fa ON fa.user_id=u.id
+     WHERE u.id=$1 AND u.is_demo=false AND u.role IN ('parent','student','teacher','tutor')
+       AND ($2::boolean OR u.tenant_id=$3)`,
+    [userId, req.user.role === "system", req.user.tenant_id],
+  );
+  if (!found.rowCount) return res.status(404).json({ error: "Applicant not found." });
+  const { personal_profile: savedPersonal, family_profile: familyProfile, ...user } = found.rows[0];
+  const educatorRole = ["teacher", "tutor"].includes(user.role);
+  const [educator, children, guardians, activity] = await Promise.all([
+    educatorRole ? pool.query(
+      `SELECT id,status,teacher_registration_id "registrationId",qualification,institution,
+              subject_specialization "subjectSpecialization",experience_years "experienceYears",
+              professional_profile "professionalProfile",review_note "reviewNote",reviewed_at "reviewedAt",
+              profile_submitted_at "profileSubmittedAt",
+              (qualification_upload_id IS NOT NULL) "hasQualificationDocument",
+              (educator_id_upload_id IS NOT NULL) "hasEducatorIdDocument",
+              (identity_document_upload_id IS NOT NULL) "hasIdentityDocument",
+              (background_check_upload_id IS NOT NULL) "hasBackgroundCheckDocument"
+       FROM educator_applications WHERE user_id=$1`,
+      [userId],
+    ) : { rows: [] },
+    user.role === "parent" ? pool.query(
+      `SELECT u.id,u.name,u.email,l.relationship,u.is_active "isActive",u.account_approval_status status,u.created_at "createdAt"
+       FROM family_links l JOIN users u ON u.id=l.learner_id
+       WHERE l.guardian_id=$1 AND l.revoked_at IS NULL ORDER BY u.name`,
+      [userId],
+    ) : { rows: [] },
+    user.role === "student" ? pool.query(
+      `SELECT u.id,u.name,u.email,l.relationship
+       FROM family_links l JOIN users u ON u.id=l.guardian_id
+       WHERE l.learner_id=$1 AND l.revoked_at IS NULL ORDER BY u.name`,
+      [userId],
+    ) : { rows: [] },
+    pool.query(
+      `SELECT a.action,a.target_type "targetType",a.created_at "createdAt",
+              actor.name "actorName",(a.actor_id=$1) "bySelf"
+       FROM audit_events a LEFT JOIN users actor ON actor.id=a.actor_id
+       WHERE a.actor_id=$1 OR (a.target_type='user' AND a.target_id=$1::text)
+          OR (a.target_type='educator_application'
+              AND a.target_id IN (SELECT e.id::text FROM educator_applications e WHERE e.user_id=$1))
+       ORDER BY a.created_at DESC LIMIT 25`,
+      [userId],
+    ),
+  ]);
+  const application = educator.rows[0] || null;
+  res.set("Cache-Control", "no-store");
+  res.json({
+    user: {
+      ...user,
+      status: educatorRole ? user.educatorStatus : user.accountStatus,
+      personal: resolvePersonalProfile(savedPersonal, familyProfile || {}, application?.professionalProfile || {}),
+    },
+    educator: application,
+    children: children.rows,
+    guardians: guardians.rows,
+    activity: activity.rows,
+  });
+});
+
+app.get("/api/admin/applicants/:userId/photo", authenticate, requireRole("admin", "system"), async (req, res, next) => {
+  if (req.user.is_demo) return res.status(403).json({ error: "Real administrator access is required." });
+  const userId = Number(req.params.userId);
+  if (!Number.isSafeInteger(userId) || userId < 1) return res.status(400).json({ error: "Invalid applicant." });
+  const owner = await pool.query(
+    "SELECT tenant_id FROM users WHERE id=$1 AND is_demo=false AND ($2::boolean OR tenant_id=$3)",
+    [userId, req.user.role === "system", req.user.tenant_id],
+  );
+  if (!owner.rowCount) return res.status(404).json({ error: "Profile photo not found." });
+  return sendProfilePhoto(res, next, userId, owner.rows[0].tenant_id);
+});
+
+app.post("/api/admin/users/:userId/message", authenticate, requireRole("admin", "system"), async (req, res) => {
   if (req.user.is_demo) return res.status(403).json({ error: "Demo accounts cannot send messages." });
   const targetId = Number(req.params.userId);
   const title = String(req.body.title || "").trim();
@@ -4650,8 +7063,9 @@ app.post("/api/admin/users/:userId/message", authenticate, requireRole("system")
     return res.status(400).json({ error: "Enter a title (max 120 characters) and a message (max 2000 characters)." });
   }
   const target = await pool.query(
-    "SELECT id FROM users WHERE id=$1 AND role<>'system' AND is_demo=false",
-    [targetId],
+    `SELECT id FROM users WHERE id=$1 AND role<>'system' AND is_demo=false
+       AND ($2::boolean OR (tenant_id=$3 AND role IN ('parent','student','teacher','tutor')))`,
+    [targetId, req.user.role === "system", req.user.tenant_id],
   );
   if (!target.rowCount) return res.status(404).json({ error: "Account not found." });
   const notification = await pool.query(
@@ -10135,6 +12549,15 @@ app.get("/api/academy/curriculum-objectives", authenticate, requireRole("content
   res.json({ objectives: result.rows });
 });
 
+registerCurriculumRoutes(app, {
+  pool, authenticate, requireRole, audit, broadcast, requestAiCompletion, storeAiInteraction, fetchStbbCurriculumDrafts, rateLimit,
+});
+registerLearningRoutes(app, {
+  pool, authenticate, requireRole, audit, broadcast, requestAiCompletion, storeAiInteraction, rateLimit,
+  canAccessFamilyLearner: (req, learnerId) => canAccessFamilyLearner(req, learnerId),
+});
+registerMaterialRoutes(app, { pool, authenticate, requireRole, audit, broadcast, rateLimit, uploadDirectory });
+
 app.get("/api/academy/curricula", authenticate, requireRole("content", "admin", "system"), async (req, res) => {
   const result = await pool.query(
     `SELECT entry.id,entry.board,entry.curriculum,entry.grade,entry.academic_year,
@@ -13189,13 +15612,32 @@ app.patch("/api/family/learners/:learnerId/status", authenticate, requireRole("p
   res.json({ active: isActive, message: `Student account ${isActive ? "activated" : "deactivated"}.` });
 });
 
+// Date of birth, gender and leaderboard details checked as before, with the
+// board / class / subjects taken from the curriculum library choice.
+// Returns { profile, request } or { error }.
+async function studentProfileFromChoice(req, input = req.body) {
+  const checked = await checkLearnerCurriculum(pool, req.user.tenant_id, input.curriculumChoice);
+  if (checked.error) return { error: checked.error };
+  const profile = normalizeStudentProfile({ ...input, board: "-", curriculum: "-", grade: "-", subjects: "-" });
+  if (!profile) return { error: "Enter a valid date of birth and leaderboard name." };
+  profile.academicProfile = checked.academicProfile;
+  return { profile, request: checked.request };
+}
+
 app.post("/api/family/learners", authenticate, requireRole("parent"), async (req, res) => {
   const name = String(req.body.name || "").trim();
   const email = String(req.body.email || "").trim().toLowerCase();
   const password = String(req.body.password || "");
   const relationship = String(req.body.relationship || "");
-  let profile = normalizeStudentProfile(req.body);
-  const curriculumEntryId = String(req.body.curriculumEntryId || "").trim();
+  let profile = req.body.curriculumChoice ? null : normalizeStudentProfile(req.body);
+  let curriculumRequest = null;
+  if (req.body.curriculumChoice) {
+    const chosen = await studentProfileFromChoice(req);
+    if (chosen.error) return res.status(400).json({ error: chosen.error });
+    profile = chosen.profile;
+    curriculumRequest = chosen.request;
+  }
+  const curriculumEntryId = req.body.curriculumChoice ? "" : String(req.body.curriculumEntryId || "").trim();
   if (curriculumEntryId) {
       const curriculum = isUuid(curriculumEntryId)
         ? await pool.query(
@@ -13322,6 +15764,9 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
         [learner.rows[0].id, req.user.tenant_id, profile.leaderboardDisplayName],
       );
     }
+    await recordCurriculumRequest(client, {
+      tenantId: req.user.tenant_id, userId: req.user.id, learnerId: learner.rows[0].id, request: curriculumRequest,
+    });
     const notification = await client.query(
       `INSERT INTO notifications(user_id,title,body)
        VALUES ($1,'Student account created',$2) RETURNING *`,
@@ -13368,7 +15813,10 @@ app.patch("/api/family/learners/:learnerId", authenticate, requireRole("parent")
   const learnerId = Number(req.params.learnerId);
   const name = String(req.body.name || "").trim();
   const relationship = String(req.body.relationship || "").trim();
-  const profile = normalizeStudentProfile(req.body);
+  // Board, class and subjects are changed in the curriculum section; this
+  // form keeps them as they are unless it sends them.
+  const keepAcademic = req.body.board === undefined && req.body.curriculum === undefined;
+  const profile = normalizeStudentProfile(keepAcademic ? { ...req.body, board: "-", curriculum: "-", grade: "-", subjects: "-" } : req.body);
   if (!Number.isSafeInteger(learnerId) || learnerId < 1
       || !name || name.length > 100
       || !["Parent", "Legal guardian", "Caregiver"].includes(relationship)
@@ -13419,7 +15867,9 @@ app.patch("/api/family/learners/:learnerId", authenticate, requireRole("parent")
        ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
       [req.user.tenant_id, learnerId],
     );
-    const academicProfile = selectedCurriculum.rowCount
+    const academicProfile = keepAcademic
+      ? existingProfile.academicProfile ?? null
+      : selectedCurriculum.rowCount
       ? {
         board: selectedCurriculum.rows[0].board,
         curriculum: selectedCurriculum.rows[0].curriculum,
@@ -13626,19 +16076,41 @@ async function updateStudentAcademicProfile(req, res, studentId, tenantId) {
       source: selectedCurriculum.rows[0].catalog_entry_id ? "approved-catalog" : "parent-custom-syllabus",
     }
     : null;
+  if (req.body.curriculumChoice && selectedAcademicProfile) {
+    return res.status(409).json({ error: "The parent chose this learner's class and subjects in Child access, so change them there." });
+  }
+  // A choice from the curriculum library replaces the typed board, class and subjects.
+  let curriculumRequest = null;
+  let libraryProfile = null;
+  if (req.body.curriculumChoice) {
+    const checked = await checkLearnerCurriculum(pool, tenantId, req.body.curriculumChoice);
+    if (checked.error) return res.status(400).json({ error: checked.error });
+    libraryProfile = checked.academicProfile;
+    curriculumRequest = checked.request;
+  }
+  const placeholder = libraryProfile ? "-" : null;
   const profile = normalizeStudentProfile({
     dateOfBirth: req.body.dateOfBirth,
     gender: req.body.gender,
-    board: selectedAcademicProfile?.board || req.body.board,
-    curriculum: selectedAcademicProfile?.curriculum || req.body.curriculum,
-    grade: selectedAcademicProfile?.grade || req.body.grade,
-    academicYear: selectedAcademicProfile?.academicYear || req.body.academicYear,
-    subjects: selectedAcademicProfile?.subjects || req.body.subjects,
+    board: placeholder || selectedAcademicProfile?.board || req.body.board,
+    curriculum: placeholder || selectedAcademicProfile?.curriculum || req.body.curriculum,
+    grade: placeholder || selectedAcademicProfile?.grade || req.body.grade,
+    academicYear: libraryProfile ? "" : selectedAcademicProfile?.academicYear || req.body.academicYear,
+    subjects: placeholder || selectedAcademicProfile?.subjects || req.body.subjects,
   }, { optional: studentId === req.user.id });
   if (!profile) {
     return res.status(400).json({ error: studentId === req.user.id
       ? "Check the date of birth and the length of the academic details."
       : "Enter a valid date of birth, board, curriculum, grade, and at least one subject." });
+  }
+  if (libraryProfile) profile.academicProfile = libraryProfile;
+  if (selectedAcademicProfile) {
+    // Keep the parent's library choice (with its subject links) as saved.
+    const current = await pool.query(
+      "SELECT profile->'academicProfile' academic FROM family_account_applications WHERE user_id=$1 AND tenant_id=$2 AND role='student'",
+      [studentId, tenantId],
+    );
+    if (current.rows[0]?.academic?.source === "library") profile.academicProfile = current.rows[0].academic;
   }
   const updated = await pool.query(
     `UPDATE family_account_applications a
@@ -13665,6 +16137,7 @@ async function updateStudentAcademicProfile(req, res, studentId, tenantId) {
     dateOfBirth: profile.dateOfBirth || "",
     gender: profile.gender || "",
   });
+  await recordCurriculumRequest(pool, { tenantId, userId: req.user.id, learnerId: studentId, request: curriculumRequest });
   await audit(req, "student.profile.update", "user", String(studentId));
   res.json({
     profile: updated.rows[0].profile,
@@ -13766,9 +16239,20 @@ app.put("/api/family/learners/:learnerId/curriculum-selection", authenticate, re
   );
   if (!linked.rowCount) return res.status(404).json({ error: "Actively linked learner not found." });
 
-  let selection = normalizeFamilyCurriculumSelection(req.body);
+  let selection = req.body.curriculumChoice ? null : normalizeFamilyCurriculumSelection(req.body);
   let catalogId = null;
-  if (catalogEntryId) {
+  let libraryProfile = null;
+  let curriculumRequest = null;
+  if (req.body.curriculumChoice) {
+    const checked = await checkLearnerCurriculum(pool, req.user.tenant_id, req.body.curriculumChoice);
+    if (checked.error) return res.status(400).json({ error: checked.error });
+    libraryProfile = { ...checked.academicProfile, setBy: "parent" };
+    curriculumRequest = checked.request;
+    selection = normalizeFamilyCurriculumSelection({
+      board: libraryProfile.board, curriculum: libraryProfile.curriculum, grade: libraryProfile.grade,
+      academicYear: libraryProfile.academicYear, subjects: libraryProfile.subjects,
+    });
+  } else if (catalogEntryId) {
     if (!isUuid(catalogEntryId)) return res.status(400).json({ error: "Choose a valid approved curriculum entry." });
     const catalog = await pool.query(
       `SELECT id,board,curriculum,grade,academic_year,subjects
@@ -13823,12 +16307,13 @@ app.put("/api/family/learners/:learnerId/curriculum-selection", authenticate, re
       `UPDATE family_account_applications
        SET profile=jsonb_set(COALESCE(profile,'{}'::jsonb),'{academicProfile}',$1::jsonb,true),updated_at=NOW()
        WHERE user_id=$2 AND tenant_id=$3 AND role='student'`,
-      [JSON.stringify({
+      [JSON.stringify(libraryProfile || {
         ...selection,
         ...(catalogId ? { catalogEntryId: catalogId } : {}),
         source: catalogId ? "approved-catalog" : "parent-custom-syllabus",
       }), learnerId, req.user.tenant_id],
     );
+    await recordCurriculumRequest(client, { tenantId: req.user.tenant_id, userId: req.user.id, learnerId, request: curriculumRequest });
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -14752,6 +17237,38 @@ app.get("/api/support/requests/:requestId/files/:uploadId", authenticate, async 
 
 app.get("/api/safety/cases", authenticate, async (req, res) => {
   const isReviewer = req.user.role === "system" && !req.user.is_demo;
+  if (isReviewer) {
+    const cases = await pool.query(
+      `SELECT c.id,c.reporter_id,c.category,c.details,c.people_involved,c.priority,c.status,c.reviewer_note,
+              c.created_at,c.updated_at,reporter.name AS reporter_name,reporter.role AS reporter_role,
+              reviewer.name AS reviewer_name,t.name AS organization_name,
+              c.reported_user_id,reported.name AS reported_user_name,reported.role AS reported_user_role,reported.is_active AS reported_user_active,
+              COALESCE((SELECT COUNT(DISTINCT o.reporter_id)::int FROM safety_cases o
+                WHERE o.reported_user_id=c.reported_user_id AND o.status IN ('open','in_review')
+                  AND o.created_at > NOW() - INTERVAL '30 days'),0) AS reported_open_reporters,
+              COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                'id',m.message_id,'senderId',m.sender_id,'senderName',m.sender_name,'kind',m.kind,'body',m.body,
+                'fileName',m.file_name,'mimeType',m.mime_type,'hasMedia',m.upload_id IS NOT NULL,'sentAt',m.sent_at
+              ) ORDER BY m.sent_at) FROM safety_case_messages m WHERE m.case_id=c.id),'[]'::jsonb) AS messages,
+              COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                  'status',event.status,'note',event.note,'reviewerName',author.name,'createdAt',event.created_at
+                ) ORDER BY event.created_at,event.id)
+                FROM safety_case_reviews event JOIN users author ON author.id=event.reviewer_id
+                WHERE event.case_id=c.id
+              ),'[]'::jsonb) AS history
+       FROM safety_cases c
+       JOIN users reporter ON reporter.id=c.reporter_id
+       LEFT JOIN users reviewer ON reviewer.id=c.reviewer_id
+       LEFT JOIN users reported ON reported.id=c.reported_user_id
+       LEFT JOIN tenants t ON t.id=c.tenant_id
+       ORDER BY CASE WHEN c.status IN ('open','in_review','referred') THEN 0 ELSE 1 END,
+                c.priority='urgent' DESC,c.updated_at DESC,c.id DESC
+       LIMIT 300`,
+    );
+    for (const item of cases.rows) item.reported_user_limited = item.reported_open_reporters >= LIMIT_REPORTERS;
+    return res.json({ cases: cases.rows, canReview: true, limitReporters: LIMIT_REPORTERS });
+  }
   const result = await pool.query(
     `SELECT c.id,c.reporter_id,c.category,c.details,c.people_involved,c.priority,c.status,
             CASE WHEN $2::boolean THEN c.reviewer_note ELSE '' END AS reviewer_note,
@@ -14826,9 +17343,9 @@ app.patch("/api/safety/cases/:caseId", authenticate, requireRole("system"), requ
     await client.query("BEGIN");
     const updated = await client.query(
       `UPDATE safety_cases SET status=$1,reviewer_note=$2,reviewer_id=$3,updated_at=NOW()
-       WHERE id=$4 AND tenant_id=$5
-       RETURNING id,reporter_id,status,updated_at`,
-      [decision.status, decision.reviewerNote, req.user.id, caseId, req.user.tenant_id],
+       WHERE id=$4
+       RETURNING id,reporter_id,status,updated_at,tenant_id`,
+      [decision.status, decision.reviewerNote, req.user.id, caseId],
     );
     if (!updated.rowCount) {
       await client.query("ROLLBACK");
@@ -14838,7 +17355,7 @@ app.patch("/api/safety/cases/:caseId", authenticate, requireRole("system"), requ
     await client.query(
       `INSERT INTO safety_case_reviews(case_id,tenant_id,reviewer_id,status,note)
        VALUES ($1,$2,$3,$4,$5)`,
-      [caseId, req.user.tenant_id, req.user.id, decision.status, decision.reviewerNote],
+      [caseId, safetyCase.tenant_id, req.user.id, decision.status, decision.reviewerNote],
     );
     notification = await client.query(
       "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
@@ -15117,6 +17634,90 @@ app.get("/api/audit", authenticate, requireRole("admin", "system"), async (req, 
     [req.user.tenant_id],
   );
   res.json({ events: result.rows });
+});
+
+const applicantRoles = ["parent", "student", "teacher", "tutor"];
+const applicantSourceFilters = new Set([...joinSources, "parent_added", "not_recorded"]);
+const applicantSourceSql = `CASE WHEN u.join_source IS NOT NULL THEN u.join_source
+  WHEN u.role='student' THEN 'parent_added' ELSE 'not_recorded' END`;
+const applicantStatusSql = `CASE WHEN u.role IN ('teacher','tutor') THEN u.educator_approval_status
+  ELSE u.account_approval_status END`;
+
+// Applicant totals for Admin (own organization) and Super Admin (all
+// organizations). Super Admin also gets monthly growth, a join-source
+// breakdown and an applicant audit list, filtered by source, role and period.
+app.get("/api/analytics/growth", authenticate, requireRole("admin", "system"), async (req, res) => {
+  if (req.user.is_demo) return res.status(403).json({ error: "Real administrator access is required." });
+  const systemWide = req.user.role === "system";
+  const scope = "u.is_demo=false AND ($1::boolean OR u.tenant_id=$2)";
+  const totals = await pool.query(
+    `SELECT COUNT(*)::int total,
+            COUNT(*) FILTER (WHERE u.role='parent')::int parents,
+            COUNT(*) FILTER (WHERE u.role='student')::int students,
+            COUNT(*) FILTER (WHERE u.role='teacher')::int teachers,
+            COUNT(*) FILTER (WHERE u.role='tutor')::int tutors,
+            COUNT(*) FILTER (WHERE u.is_active AND ${applicantStatusSql} IN ('approved','not_required'))::int approved,
+            COUNT(*) FILTER (WHERE u.is_active AND ${applicantStatusSql} IN
+              ('pending_verification','profile_incomplete','pending_phone_verification','pending_review'))::int pending,
+            COUNT(*) FILTER (WHERE ${applicantStatusSql}='rejected')::int rejected,
+            COUNT(*) FILTER (WHERE NOT u.is_active)::int inactive,
+            COUNT(*) FILTER (WHERE u.created_at >= NOW() - INTERVAL '7 days')::int "last7Days",
+            COUNT(*) FILTER (WHERE u.created_at >= NOW() - INTERVAL '30 days')::int "last30Days",
+            COUNT(*) FILTER (WHERE u.created_at >= NOW() - INTERVAL '60 days'
+              AND u.created_at < NOW() - INTERVAL '30 days')::int "previous30Days"
+     FROM users u WHERE ${scope} AND u.role = ANY($3::text[])`,
+    [systemWide, req.user.tenant_id, applicantRoles],
+  );
+  res.set("Cache-Control", "no-store");
+  if (!systemWide) return res.json({ scope: "tenant", totals: totals.rows[0] });
+
+  const source = applicantSourceFilters.has(String(req.query.source)) ? String(req.query.source) : "all";
+  const role = applicantRoles.includes(String(req.query.role)) ? String(req.query.role) : "all";
+  const months = [3, 6, 12, 24].includes(Number(req.query.months)) ? Number(req.query.months) : 12;
+  const roles = role === "all" ? applicantRoles : [role];
+  const periodStart = "date_trunc('month', NOW()) - ($5::int - 1) * INTERVAL '1 month'";
+  const filtered = `${scope} AND u.role = ANY($3::text[]) AND ($4::text='all' OR ${applicantSourceSql}=$4)`;
+  const args = [true, req.user.tenant_id, roles, source, months];
+  const [growth, sources, details, applicants] = await Promise.all([
+    pool.query(
+      `SELECT to_char(m.bucket,'YYYY-MM') AS month, COUNT(u.id)::int AS count
+       FROM generate_series(${periodStart}, date_trunc('month', NOW()), INTERVAL '1 month') m(bucket)
+       LEFT JOIN users u ON date_trunc('month', u.created_at)=m.bucket AND ${filtered}
+       GROUP BY m.bucket ORDER BY m.bucket`,
+      args,
+    ),
+    pool.query(
+      `SELECT ${applicantSourceSql} source, COUNT(*)::int count
+       FROM users u WHERE ${scope} AND u.role = ANY($3::text[]) AND u.created_at >= ${periodStart.replace("$5", "$4")}
+       GROUP BY 1 ORDER BY 2 DESC`,
+      [true, req.user.tenant_id, roles, months],
+    ),
+    pool.query(
+      `SELECT u.join_source source, u.join_detail detail, COUNT(*)::int count
+       FROM users u WHERE ${filtered} AND u.created_at >= ${periodStart}
+         AND u.join_source IN ('qr_code','social_media','referral') AND u.join_detail IS NOT NULL
+       GROUP BY 1,2 ORDER BY 3 DESC, 2 LIMIT 15`,
+      args,
+    ),
+    pool.query(
+      `SELECT u.id,u.name,u.email,u.role,${applicantStatusSql} status,u.is_active "isActive",
+              u.created_at "createdAt",${applicantSourceSql} source,u.join_detail detail,
+              COUNT(*) OVER()::int "matchCount"
+       FROM users u WHERE ${filtered} AND u.created_at >= ${periodStart}
+       ORDER BY u.created_at DESC LIMIT 200`,
+      args,
+    ),
+  ]);
+  res.json({
+    scope: "system",
+    filters: { source, role, months },
+    totals: totals.rows[0],
+    growth: growth.rows,
+    sources: sources.rows,
+    topDetails: details.rows,
+    matchCount: applicants.rows[0]?.matchCount ?? 0,
+    applicants: applicants.rows.map(({ matchCount, ...row }) => row),
+  });
 });
 
 app.get("/api/analytics/summary", authenticate, async (req, res) => {
@@ -15508,6 +18109,9 @@ wss.on("connection", (socket, request) => {
     clearTimeout(authTimeout);
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
     clients.set(socket, { user, tokenHash, liveRooms: new Set() });
+    if ([...clients.values()].filter((entry) => entry.user.id === user.id).length === 1) {
+      void chatPresenceChanged(user.id, true).catch(() => {});
+    }
     sessionExpiryTimeout = setTimeout(() => closeUserSockets(user.id, tokenHash), expiresIn);
     socket.send(JSON.stringify({ type: "connected", message: "EduPilot realtime channel connected." }));
   }).catch((error) => {
@@ -15743,6 +18347,12 @@ wss.on("connection", (socket, request) => {
     clearTimeout(sessionExpiryTimeout);
     const session = clients.get(socket);
     if (session) {
+      const closingUserId = session.user.id;
+      setTimeout(() => {
+        if (!chatOnlineUsers().has(closingUserId)) void chatPresenceChanged(closingUserId, false).catch(() => {});
+      }, 1500);
+    }
+    if (session) {
       void Promise.all([...session.liveRooms].map((classId) => leaveLiveClassSocket(socket, classId)))
         .catch((error) => console.error("Unable to finalize live-class attendance after disconnect:", error.message))
         .finally(() => clients.delete(socket));
@@ -15824,7 +18434,12 @@ async function start() {
       console.warn("Home School database is not initialized. Run npm run homeschool:init-db to enable Super Admin operations.");
     }
   }
+  await seedCurriculumLibrary(pool);
+  await convertLegacyCurriculumValues(pool);
+  await setupLearning(pool);
+  await setupMaterials(pool);
   const host = process.env.HOST || (isProduction ? "0.0.0.0" : "127.0.0.1");
+  void syncConnectionChats().catch((error) => console.error("[chats] start-up sync failed:", error.message));
   server.listen(port, host, () => {
     const protocol = tlsConfigured ? "https" : "http";
     console.log(`EduPilot is listening at ${protocol}://${host}:${port}`);

@@ -1,4 +1,5 @@
-import { icon, escapeHtml } from "../utils.js";
+import { icon, escapeHtml, classText } from "../utils.js";
+import { loadCurriculumOptions, curriculumPicker, pickerStateFrom, readCurriculumChoice } from "../components/curriculum-picker.js";
 import { currentApiUser } from "../session.js";
 import { epBadge, epNotice, epPage, epProgress } from "../components/ui-kit.js";
 
@@ -176,18 +177,19 @@ function renderRolePanel(data) {
     const guardians = data.guardians.length
       ? `<p class="ep-caption">${icon("users")} Linked parent or guardian: ${data.guardians.map((guardian) => `${escapeHtml(guardian.name)} (${escapeHtml(guardian.relationship)})`).join(", ")}</p>`
       : "";
-    const managed = academic.source === "approved-catalog" || academic.source === "parent-custom-syllabus";
-    return panel("School Details", "graduation-cap", `${guardians}<form class="ep-form" data-form="my-profile-academic">
-      ${managed ? '<p class="ep-caption">Your parent chose your board and subjects, so those are set from Child access.</p>' : ""}
-      <div class="ep-fields">
-        ${field("Board / pathway", "board", academic.board, { placeholder: "e.g. Sindh Board", attrs: managed ? "readonly" : "" })}
-        ${field("Curriculum / stream", "curriculum", academic.curriculum, { attrs: managed ? "readonly" : "" })}
-        ${field("Grade / class", "grade", academic.grade, { maxLength: 40, attrs: managed ? "readonly" : "" })}
-        ${field("Academic year", "academicYear", academic.academicYear, { maxLength: 20, placeholder: "e.g. 2026-27", attrs: managed ? "readonly" : "" })}
-      </div>
-      <label class="ep-field"><span>Subjects <em class="ep-optional">Optional</em></span><textarea name="subjects" rows="2" maxlength="1600" placeholder="Separate subjects with commas" ${managed ? "readonly" : ""}>${escapeHtml(Array.isArray(academic.subjects) ? academic.subjects.join(", ") : "")}</textarea></label>
+    const managed = academic.setBy === "parent" || academic.source === "approved-catalog" || academic.source === "parent-custom-syllabus";
+    const summary = academic.board
+      ? `<p class="ep-profile-class">${icon("graduation-cap")}<span><strong>${escapeHtml(academic.board)} · ${escapeHtml(classText(academic.grade))}</strong><small>${escapeHtml([academic.medium && `${academic.medium} medium`, academic.group, academic.academicYear].filter(Boolean).join(" · "))}</small><small>${escapeHtml((academic.subjects || []).join(", "))}</small></span></p>`
+      : "";
+    if (managed) {
+      return panel("School Details", "graduation-cap", `${guardians}${summary}
+        <p class="ep-caption">Your parent chose your board, class and subjects, so they change them in Child access.</p>`,
+      `<a class="ep-pill-link" href="#my-subjects">My subjects ${icon("arrow")}</a>`);
+    }
+    return panel("School Details", "graduation-cap", `${guardians}${summary}<form class="ep-form" data-form="my-profile-academic">
+      ${curriculumPicker(pickerStateFrom(academic))}
       ${formFooter('<button class="ep-button ep-button-primary" type="submit">Save school details</button>')}
-    </form>`);
+    </form>`, `<a class="ep-pill-link" href="#my-subjects">My subjects ${icon("arrow")}</a>`);
   }
   const educator = data.educator;
   if (!educator) return "";
@@ -266,7 +268,10 @@ export async function renderMyProfilePage() {
     app.innerHTML = shell(window.appShared.renderLoadingPanel("Loading your profile…"));
   }
   try {
-    profileData = await window.edupilotApi.request("/api/auth/my-profile");
+    [profileData] = await Promise.all([
+      window.edupilotApi.request("/api/auth/my-profile"),
+      (account.primary_role || account.role) === "student" ? loadCurriculumOptions().catch(() => null) : null,
+    ]);
     if (window.location.hash.slice(1) !== "my-profile") return;
     app.innerHTML = shell(renderProfile(profileData));
   } catch (error) {
@@ -333,11 +338,7 @@ async function handleProfileForm(form) {
         body: JSON.stringify({
           dateOfBirth: personal.dateOfBirth || "",
           gender: personal.gender || "",
-          board: text(values, "board"),
-          curriculum: text(values, "curriculum"),
-          grade: text(values, "grade"),
-          academicYear: text(values, "academicYear"),
-          subjects: text(values, "subjects"),
+          curriculumChoice: readCurriculumChoice(form),
         }),
       });
       return result.message;

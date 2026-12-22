@@ -1,4 +1,4 @@
-import { icon, escapeHtml } from "../utils.js";
+import { icon, escapeHtml, classText } from "../utils.js";
 import { currentApiUser, currentApiUserId } from "../session.js";
 import { readLearningDemoState, renderLocalTimedExamPanel, learningServiceError, renderLearningStudyPlan } from "./student.js";
 import { formatPublicPlanPrice, formatInvoiceStatus, invoiceStatusClass, publicPageData, editablePublicPageRoutes } from "./public.js";
@@ -1722,7 +1722,7 @@ function studyPlanRow(plan, subjects, learnerId) {
   return `<article class="ep-item-card ep-plan-card">
     ${epRecord({
     title: plan.title,
-    detail: `${plan.subject} · ${plan.topic} · ${Number.isNaN(day.getTime()) ? date : day.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" })} · ${plan.durationMinutes} min${plan.board ? ` · ${plan.board} · Grade ${plan.grade}` : ""}`,
+    detail: `${plan.subject} · ${plan.topic} · ${Number.isNaN(day.getTime()) ? date : day.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" })} · ${plan.durationMinutes} min${plan.board ? ` · ${plan.board} · ${classText(plan.grade)}` : ""}`,
     iconName, tone, badge: plan.status.replaceAll("_", " "),
   })}
     ${plan.notes ? `<p class="ep-caption">${escapeHtml(plan.notes)}</p>` : ""}
@@ -1779,7 +1779,7 @@ export async function renderFamilyStudyPlanService() {
       : `<section class="ep-card ep-learner-switch">${epAvatar(learners.find((learner) => String(learner.id) === learnerId)?.name)}<span class="ep-record-copy"><strong>${escapeHtml(learners.find((learner) => String(learner.id) === learnerId)?.name || "")}</strong><small>Study plan shown for this ${isParent ? "child" : "learner"}</small></span><label class="ep-field"><span>${isParent ? "Switch child" : "Switch learner"}</span><select data-action="choose-study-plan-learner">${learners.map((learner) => `<option value="${escapeHtml(learner.id)}" ${String(learner.id) === learnerId ? "selected" : ""}>${escapeHtml(learner.name)}</option>`).join("")}</select></label></section>`;
     const selectionPanel = `<section class="ep-panel">${panelHeader("Board and syllabus", "", "curriculum")}<div class="ep-card ep-panel-body">${selection
       ? `<div class="ep-record-list">
-          ${epRecord({ title: `${selection.board} · Grade ${selection.grade}`, detail: [selection.curriculum, selection.academicYear].filter(Boolean).join(" · "), iconName: "graduation-cap" })}
+          ${epRecord({ title: `${selection.board} · ${classText(selection.grade)}`, detail: [selection.curriculum, selection.academicYear].filter(Boolean).join(" · "), iconName: "graduation-cap" })}
           ${epRecord({ title: "Subjects", detail: subjects.join(", ") || "None selected", iconName: "book-open", tone: "purple" })}
         </div>
         ${selection.syllabusUrl || isParent ? `<div class="ep-actions">${selection.syllabusUrl ? `<a class="ep-button ep-button-secondary" href="${escapeHtml(selection.syllabusUrl)}">${icon("download")} ${escapeHtml(selection.syllabusName || "Download syllabus")}</a>` : ""}${isParent ? '<a class="ep-button ep-button-secondary" href="#family-setup">Change curriculum</a>' : ""}</div>` : ""}`

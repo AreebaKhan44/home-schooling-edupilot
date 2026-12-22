@@ -148,4 +148,4 @@ function normalizeCurriculumRows(rows) {
   return [...entries.values()];
 }
 
-module.exports = { normalizeCurriculumCsv, normalizeCurriculumRows };
+module.exports = { normalizeCurriculumCsv, normalizeCurriculumRows, parseCsvRows };

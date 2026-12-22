@@ -13,7 +13,12 @@ const curriculumHeaders = [
 
 function safePortalUrl(value, baseUrl) {
   try {
-    const url = new URL(value, baseUrl);
+    let url = new URL(value, baseUrl);
+    // The portal's pages now link to ebooks.stbb.edu.pk/<page>; the same pages
+    // are served at portal.stbb.edu.pk/ebooks/<page>, which is what we fetch.
+    if (url.protocol === "https:" && url.hostname === "ebooks.stbb.edu.pk" && !url.port && !url.username && !url.password) {
+      url = new URL(`${portalOrigin}/ebooks${url.pathname}${url.search}`);
+    }
     if (url.protocol !== "https:" || url.hostname !== "portal.stbb.edu.pk"
         || url.port || url.username || url.password) return null;
     return url;

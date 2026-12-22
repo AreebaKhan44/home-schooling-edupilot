@@ -1,4 +1,4 @@
-import { icon, escapeHtml } from "./client/utils.js";
+import { icon, escapeHtml, classText } from "./client/utils.js";
 import {
   epAvatar, epBadge, epIconBadge, epMetaChips, epNotice, epEmptyState, epLoadingState, epPage, epRecord, epStat,
 } from "./client/components/ui-kit.js";
@@ -26,6 +26,21 @@ import {
   renderPrivateStudentProfile, advancedRecommendationTypes, learningServiceError,
 } from "./client/pages/student.js";
 import { aiChatRoutes, renderAiChatPage, handleAiChatRealtime } from "./client/pages/ai-chat.js";
+import { growthFilters, growthQuery, renderApplicantGrowth } from "./client/pages/admin-growth.js";
+import { renderApplicantProfile } from "./client/pages/applicant-profile.js";
+import { peopleRoutes, peopleQuery, setPeopleFilters, renderPeoplePage } from "./client/pages/admin-people.js";
+import { teacherProfileRoutes, renderTeacherProfilePage } from "./client/pages/teacher-profile.js";
+import { findTeacherRoutes, renderFindTeachersPage, handleFindTeachersRealtime } from "./client/pages/find-teachers.js";
+import { teacherRequestRoutes, renderTeacherRequestsPage, handleTeacherRequestsRealtime } from "./client/pages/teacher-requests.js";
+import { messagesRoutes, renderMessagesPage, handleMessagesRealtime, checkIncomingCall } from "./client/pages/messages.js";
+import { curriculumRoutes, renderCurriculumPage, handleCurriculumRealtime } from "./client/pages/curriculum.js";
+import { mySubjectsRoutes, renderMySubjectsPage } from "./client/pages/my-subjects.js";
+import { learningRoutes, renderLearningPage as renderCurriculumLearningPage, handleLearningRealtime } from "./client/pages/learning.js";
+import { lessonPlanRoutes, renderLessonPlansPage, handleLessonPlansRealtime } from "./client/pages/lesson-plans.js";
+import { curriculumContentRoutes, renderCurriculumContentPage, handleCurriculumContentRealtime } from "./client/pages/curriculum-content.js";
+import { curriculumInsightRoutes, renderCurriculumInsightsPage } from "./client/pages/curriculum-insights.js";
+import { materialRoutes, renderMaterialsPage, handleMaterialsRealtime } from "./client/pages/materials.js";
+import { loadCurriculumOptions, curriculumPicker, pickerStateFrom, readCurriculumChoice, moveToNextClass } from "./client/components/curriculum-picker.js";
 import {
   readHomeschoolState, writeHomeschoolState, readHomeOperationsState, writeHomeOperationsState,
   homeOperationsId, homeOperationsProfile, homeOperationsAudit, homeOperationsFormValues,
@@ -70,6 +85,7 @@ const edupilotApi = {
       error.status = response.status;
       error.code = data.code;
       error.planCode = data.planCode;
+      error.body = data;
       throw error;
     }
     return data;
@@ -284,9 +300,35 @@ function connectRealtime() {
           void handleAiChatRealtime(message);
           return;
         }
+        if (message.type === "curriculum-library-updated") {
+          handleCurriculumRealtime(message);
+          handleCurriculumContentRealtime(message);
+          return;
+        }
+        if (message.type === "materials-updated") {
+          handleMaterialsRealtime(message);
+          handleLearningRealtime(message);
+          return;
+        }
+        if (message.type === "lesson-plans-updated" || message.type === "learning-progress-updated") {
+          handleLearningRealtime(message);
+          handleLessonPlansRealtime(message);
+          return;
+        }
+        if (typeof message.type === "string" && (message.type.startsWith("chat-") || message.type.startsWith("call-"))) {
+          handleMessagesRealtime(message);
+          return;
+        }
+        if (message.type === "teacher-requests-updated" || message.type === "conversation-updated") {
+          handleTeacherRequestsRealtime(message);
+          handleFindTeachersRealtime(message);
+          return;
+        }
+        if (message.type === "educator-connections-updated") handleTeacherRequestsRealtime(message);
         if (message.type === "connected") {
           if (realtimeSocket === socket) {
             realtimeSocketAuthenticated = true;
+            void checkIncomingCall();
             if (joinedLiveClassId) socket.send(JSON.stringify({ type: "live-class-join", classId: joinedLiveClassId }));
             if (realtimeNeedsRefresh) {
               realtimeNeedsRefresh = false;
@@ -2165,7 +2207,14 @@ async function renderOperationsAnalyticsPage(route = "analytics-overview") {
   const subtitle = "RECORDED ACTIVITY · NO PREDICTIONS";
   app.innerHTML = renderShell(renderLoadingPanel("Loading recorded analytics…"), title, subtitle);
   try {
-    const data = await edupilotApi.request("/api/analytics/summary");
+    const showGrowth = route === "analytics-overview" && ["admin", "system"].includes(currentApiUser()?.role);
+    const [data, growth] = await Promise.all([
+      edupilotApi.request("/api/analytics/summary"),
+      showGrowth ? edupilotApi.request(growthQuery()).catch((error) => ({ error: error.message })) : null,
+    ]);
+    const growthSection = !growth ? ""
+      : growth.error ? `<section class="ep-card ep-message"><h2>Applicant growth unavailable</h2><p>${escapeHtml(growth.error)}</p></section>`
+      : renderApplicantGrowth(growth);
     const isTenant = data.scope === "tenant-aggregate";
     const cards = isTenant
       ? [
@@ -2197,7 +2246,7 @@ async function renderOperationsAnalyticsPage(route = "analytics-overview") {
       ];
     const staff = ["admin", "system"].includes(currentApiUser()?.role);
     const looks = [["shield", "green"], ["chart", "blue"], ["clock", "orange"], ["clipboard-check", "purple"], ["book-open", "teal"]];
-    const content = epPage(`<div class="ep-notice ep-notice-line ep-tone-blue">${icon("chart")}<span>${isTenant ? escapeHtml(data.notice) : "These numbers come from your own saved activity. They do not predict results, grades or mastery."}</span></div>
+    const content = epPage(`${growthSection}<div class="ep-notice ep-notice-line ep-tone-blue">${icon("chart")}<span>${isTenant ? escapeHtml(data.notice) : "These numbers come from your own saved activity. They do not predict results, grades or mastery."}</span></div>
       <div class="ep-grid ep-stats">${cards.map(([value, label], index) => epStat({ value, label, iconName: looks[index % looks.length][0], tone: looks[index % looks.length][1] })).join("")}</div>
       <section class="ep-panel">${panelHeader("What these numbers mean", "", "evidence")}<div class="ep-card ep-panel-body"><p>${isTenant ? "Values are calculated from records saved in this organization." : "Only activity saved on this account is counted. A score shows a dash until there is something to average."} A zero means nothing has been recorded yet.</p>
         ${staff ? '<div class="ep-actions"><a class="ep-button ep-button-secondary" href="#analytics-studio">Open analytics detail</a><a class="ep-button ep-button-secondary" href="#audit-integrations">Open audit and backup tools</a></div>' : currentApiUser()?.role === "student" ? '<div class="ep-actions"><a class="ep-button ep-button-secondary" href="#progress">Open learning report</a></div>' : ""}</div></section>`);
@@ -2294,7 +2343,7 @@ function renderEducatorConnectionPanel() {
     const guardians = Array.isArray(connection.learner_profile?.guardians) ? connection.learner_profile.guardians : [];
     return `<article class="ep-item-card"><h3>${escapeHtml(connection.learner_name)}</h3>
       <p><strong>Parent/guardian:</strong> ${guardians.map((guardian) => `${escapeHtml(guardian.name)} · ${escapeHtml(guardian.relationship)}`).join(", ") || "No linked guardian"}</p>
-      <p><strong>Board / curriculum:</strong> ${escapeHtml(academic.board || "Not selected")} · ${escapeHtml(academic.curriculum || "Not selected")} · Grade ${escapeHtml(academic.grade || "—")}</p>
+      <p><strong>Board / curriculum:</strong> ${escapeHtml(academic.board || "Not selected")} · ${escapeHtml(academic.curriculum || "Not selected")} · ${escapeHtml(classText(academic.grade) || "—")}</p>
       <p><strong>Subjects:</strong> ${escapeHtml(subjects)}</p>
       ${renderEducatorConnectionThread(connection, true)}
       ${renderEducatorDemoRequests(connection, true)}
@@ -2650,9 +2699,12 @@ function renderShell(content, title, subtitle = "Your learning space") {
   const roleNavigation = {
     "Student learning": [
       ["Overview", "grid", "dashboard"], ["Course catalog", "book", "courses"],
-      ["My courses", "book", "learner-catalog"], ["AI tutor", "sparkles", "tutor"],
+      ["My courses", "book", "learner-catalog"], ["My subjects", "book-open", "my-subjects"],
+      ["My week", "calendar", "learning-week"], ["My syllabus", "layers", "learning-map"], ["My materials", "folder-open", "materials"],
+      ["AI tutor", "sparkles", "tutor"],
       ["Study plan", "calendar", "study-plan"], ["Assessments", "clipboard", "assessments"],
-      ["Live classes", "video", "live-classes"], ["Progress", "chart", "progress"],
+      ["Live classes", "video", "live-classes"], ["Find teachers", "search", "find-teachers"],
+      ["My teachers", "users", "my-teachers"], ["Messages", "message", "messages"], ["Progress", "chart", "progress"],
       ["Learning profile", "chart", "adaptive-profile"], ["Learning intelligence", "chart", "learning-intelligence"],
       ["Recommendations", "sparkles", "recommendation-center"], ["Learning library", "book", "learning-experience-hub"],
       ["AI assistant", "sparkles", "ai-assistant-lab"], ["Tutor agents", "sparkles", "tutor-agent-hub"],
@@ -2664,7 +2716,11 @@ function renderShell(content, title, subtitle = "Your learning space") {
     ],
     "Parent portal": [
       ["Parent & family overview", "grid", "parent-dashboard"], ["Child report", "chart", "parent-report"],
-      ["Live classes", "video", "live-classes"],
+      ["Learning week", "calendar", "learning-week"], ["Syllabus map", "layers", "learning-map"],
+      ["Progress report", "file-chart-column", "learning-report"], ["Lesson plans", "presentation", "lesson-plans"],
+      ["My materials", "folder-open", "materials"],
+      ["Live classes", "video", "live-classes"], ["Find teachers", "search", "find-teachers"],
+      ["My teachers", "users", "my-teachers"], ["Messages", "message", "messages"],
       ["Child access", "users", "family-setup"], ["Plans", "credit", "plan-subscription"],
       ["Invoices", "file", "invoices"],
       ["Home learning overview", "house", "home-parent-dashboard"], ["Home learner setup", "users", "home-onboarding"],
@@ -2676,10 +2732,14 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["My profile", "user-round", "my-profile"],
     ],
     "Tutor portal": [
-      [`${isTeacher ? "Teacher" : "Tutor"} dashboard`, "grid", "tutor-dashboard"], ["My learners", "users", "tutor-roster"],
+      [`${isTeacher ? "Teacher" : "Tutor"} dashboard`, "grid", "tutor-dashboard"], ["Requests", "user-plus", "teacher-requests"], ["Messages", "message", "messages"],
+      ["My learners", "users", "tutor-roster"], ["Lesson plans", "presentation", "lesson-plans"],
+      ["Learner progress", "chart", "teaching-progress"], ["Learning week", "calendar", "learning-week"],
+      ["My materials", "folder-open", "materials"],
       ["Classes", "video", "tutor-scheduling"], ["Marking queue", "clipboard", "marking-queue"],
       ["Rubric review", "check", "rubric-workspace"], ["Teaching studio", "book", "educator-studio"],
       ["Assessment design", "clipboard", "assessment-studio"], ["Notifications", "bell", "notifications"],
+      ["Complete profile", "file-pen-line", "teacher-profile-setup"], ["Public profile", "globe", "teacher-public-profile"],
       ["My profile", "user-round", "my-profile"], ["Support", "help", "support"],
     ],
     "Content operations": [
@@ -2689,17 +2749,22 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Approvals", "check", "content-approval"], ["Question bank", "clipboard", "question-bank"],
       ["Question editor", "file", "question-editor"], ["Blueprints", "clipboard", "assessment-blueprint"],
       ["Assessment design", "clipboard", "assessment-studio"],
-      ["Notifications", "bell", "notifications"],
+      ["My materials", "folder-open", "materials"], ["Notifications", "bell", "notifications"],
     ],
     "Academy operations": [
       ["Admin overview", "grid", "academy-overview"], ["Enrollments", "users", "enrollment-admin"],
       ["Course authoring", "book", "academic-studio"], ["Assessment design", "clipboard", "assessment-studio"],
       ["Tutor coverage", "calendar", "tutor-assignments"], ["Gamification", "sparkles", "gamification-admin"],
       ["Learning analytics", "chart", "analytics-overview"],
+      ["Applicants", "users", "applicants"], ["Teachers", "presentation", "people-teachers"],
+      ["Tutors", "book-open", "people-tutors"], ["Parents", "people", "people-parents"],
+      ["Students", "graduation-cap", "people-students"], ["Curriculum settings", "settings", "curriculum-settings"],
+      ["Lesson plans", "presentation", "lesson-plans"], ["Curriculum coverage", "chart", "curriculum-coverage"],
+      ["My materials", "folder-open", "materials"],
     ],
     "Finance operations": [
       ["Invoices", "file", "invoices"], ["Refunds", "refresh", "refund-admin"],
-      ["Learning analytics", "chart", "analytics-overview"],
+      ["Learning analytics", "chart", "analytics-overview"], ["My materials", "folder-open", "materials"],
     ],
     "System operations": [
       ["Admin overview", "grid", "academy-overview"], ["Access control", "lock", "access-admin"],
@@ -2708,8 +2773,14 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Platform controls", "settings", "platform-controls"], ["Interoperability", "grid", "interoperability-hub"],
       ["Learning analytics", "chart", "analytics-overview"],
       ["Audit & integrations", "settings", "audit-integrations"], ["Content review", "check", "content-approval"],
+      ["Curriculum library", "book-open", "curriculum-library"], ["Curriculum import", "upload", "curriculum-import"],
+      ["Curriculum review", "clipboard-check", "curriculum-review"], ["Curriculum settings", "settings", "curriculum-settings"],
+      ["Chapter content", "sparkles", "curriculum-content"], ["Sample lesson plans", "presentation", "lesson-plans"],
+      ["Curriculum coverage", "chart", "curriculum-coverage"], ["My materials", "folder-open", "materials"],
       ["Finance operations", "credit", "invoices"],
-      ["Applicants", "users", "applicants"],
+      ["Applicants", "users", "applicants"], ["Teachers", "presentation", "people-teachers"],
+      ["Tutors", "book-open", "people-tutors"], ["Parents", "people", "people-parents"],
+      ["Students", "graduation-cap", "people-students"],
       ["Plans", "credit", "plan-admin"],
       ["Home School calendar and attendance", "calendar", "homeschool-admin"],
     ],
@@ -2909,6 +2980,7 @@ let publicSiteAdminState = {
 
 let applicantsFilterState = "all";
 let applicantsMessageTargetId = null;
+let applicantsProfileId = null;
 
 
 async function loadPublicSiteAdmin(force = false) {
@@ -3905,27 +3977,11 @@ async function renderAccountServicePage(route) {
   try {
     let content = "";
     if (route === "family-setup") {
-      const [{ learners }, { curricula }] = await Promise.all([
+      const [{ learners }] = await Promise.all([
         edupilotApi.request("/api/family/learners"),
-        edupilotApi.request("/api/academy/curricula/catalog"),
+        loadCurriculumOptions().catch(() => null),
       ]);
-      const customAcademicSetupFields = `<fieldset class="custom-academic-fields" ${curricula.length ? "hidden disabled" : ""}><legend>Custom / parent-provided pathway</legend>
-          <label class="ep-field"><span>Board / pathway</span><input name="board" maxlength="120" placeholder="e.g. BSEK · Karachi Board"></label>
-          <label class="ep-field"><span>Curriculum / stream</span><input name="curriculum" maxlength="120" placeholder="e.g. Sindh Curriculum"></label>
-          <label class="ep-field"><span>Class / grade</span><input name="grade" maxlength="40"></label>
-          <label class="ep-field"><span>Selected subjects</span><textarea name="subjects" maxlength="1600" rows="2" placeholder="Separate subjects with commas"></textarea></label>
-          <label class="ep-field"><span>Academic year (optional)</span><input name="academicYear" maxlength="20" placeholder="e.g. 2026-27"></label>
-          <p class="ep-caption">Custom curriculum details are parent-provided and unverified. BSEK class-specific catalog entries are not available in this database.</p>
-        </fieldset>`;
-      const academicSetupFields = curricula.length
-        ? `<label class="ep-field"><span>Board / class pathway</span><select name="curriculumEntryId" required><option value="">Choose an approved curriculum or custom pathway</option>${curricula.map((entry) => `<option value="${escapeHtml(entry.id)}" data-board="${escapeHtml(entry.board)}" data-curriculum="${escapeHtml(entry.curriculum)}" data-grade="${escapeHtml(entry.grade)}" data-academic-year="${escapeHtml(entry.academic_year)}">${escapeHtml(entry.board)} · ${escapeHtml(entry.curriculum)} · ${escapeHtml(classLabel(entry.grade))} · ${escapeHtml(entry.academic_year)}</option>`).join("")}<option value="custom">Custom / parent-provided (unverified)</option></select></label>
-          <div class="ep-field"><span>Selected subjects</span>${curricula.map((entry) => {
-    const subjects = Array.isArray(entry.subjects)
-      ? entry.subjects.map((subject) => typeof subject === "string" ? subject : subject?.subject || subject?.name).filter(Boolean)
-      : [];
-    return `<fieldset class="catalog-subject-group" data-curriculum-entry-id="${escapeHtml(entry.id)}" hidden><legend>${escapeHtml(entry.board)} · ${escapeHtml(classLabel(entry.grade))}</legend>${subjects.map((subject) => `<label class="ep-check"><input type="checkbox" name="selectedSubjects" value="${escapeHtml(subject)}"><span>${escapeHtml(subject)}</span></label>`).join("")}</fieldset>`;
-  }).join("")}</div>${customAcademicSetupFields}`
-        : customAcademicSetupFields;
+      const academicSetupFields = curriculumPicker(pickerStateFrom(null));
       const rows = learners.map((learner) => {
         const statusLabels = {
           approved: "Approved",
@@ -3946,37 +4002,19 @@ async function renderAccountServicePage(route) {
         const personal = learner.personal || {};
         const shown = (value) => escapeHtml(value || "Not provided");
         const selectedCurriculum = learner.selected_curriculum;
-        const selectedCurriculumSubjects = Array.isArray(selectedCurriculum?.subjects)
-          ? selectedCurriculum.subjects
-          : [];
-        const selectedCatalogId = String(selectedCurriculum?.catalogEntryId || "");
-        const curriculumEditor = `<details class="ep-disclosure">
-          <summary>Board, syllabus PDF, and study access</summary>
-          <p class="ep-caption">The selected board, grade, and subjects are shared with this learner and any educator with an accepted connection. Replacing or archiving a selection preserves older study-plan references.</p>
-          ${selectedCurriculum ? `<p><strong>Current selection:</strong> ${escapeHtml(selectedCurriculum.board)} · ${escapeHtml(selectedCurriculum.curriculum)} · Grade ${escapeHtml(selectedCurriculum.grade)} · ${escapeHtml(selectedCurriculum.subjects.join(", "))}${selectedCurriculum.syllabusName ? ` · <a href="/api/family/curriculum-selections/${encodeURIComponent(selectedCurriculum.id)}/syllabus">${escapeHtml(selectedCurriculum.syllabusName)}</a>` : ""}</p>
-            <button class="ep-button ep-button-secondary" type="button" data-action="open-family-study-plan" data-learner-id="${escapeHtml(learner.learner_id)}">Open learner study plan</button>
-            <button class="ep-button ep-button-secondary" type="button" data-action="archive-family-curriculum" data-selection-id="${escapeHtml(selectedCurriculum.id)}">Archive current selection</button>` : '<p class="ep-empty-line">No board or syllabus is selected yet.</p>'}
+        const currentClass = selectedCurriculum || academicProfile;
+        const curriculumEditor = `<details class="ep-disclosure family-class-editor">
+          <summary>Class, board and subjects</summary>
+          <p class="ep-caption">Shared with this learner and with any teacher who has an accepted connection. Changing the class keeps older study-plan entries.</p>
+          ${currentClass ? `<p class="family-class-current"><strong>Now:</strong> ${escapeHtml(currentClass.board)} · ${escapeHtml(classLabel(currentClass.grade))}${academicProfile?.medium ? ` · ${escapeHtml(academicProfile.medium)} medium` : ""}${academicProfile?.group ? ` · ${escapeHtml(academicProfile.group)}` : ""} · ${escapeHtml((currentClass.subjects || []).join(", "))}${selectedCurriculum?.syllabusName ? ` · <a href="/api/family/curriculum-selections/${encodeURIComponent(selectedCurriculum.id)}/syllabus">${escapeHtml(selectedCurriculum.syllabusName)}</a>` : ""}</p>` : '<p class="ep-empty-line">No board or class is chosen yet.</p>'}
+          ${selectedCurriculum ? `<div class="ep-actions"><button class="ep-button ep-button-secondary" type="button" data-action="open-family-study-plan" data-learner-id="${escapeHtml(learner.learner_id)}">Open learner study plan</button>
+            <button class="ep-button ep-button-secondary" type="button" data-action="archive-family-curriculum" data-selection-id="${escapeHtml(selectedCurriculum.id)}">Archive current selection</button></div>` : ""}
           <form class="ep-form" data-form="family-curriculum-selection" data-learner-id="${escapeHtml(learner.learner_id)}">
-            <div class="ep-fields">
-              <label class="ep-field"><span>Search approved boards / curricula</span><input type="search" data-action="filter-family-curricula" placeholder="Type a board, curriculum, grade, or year"></label>
-              <label class="ep-field"><span>Board / curriculum / grade</span><select name="catalogEntryId" data-action="choose-family-curriculum"><option value="">Custom / parent-provided syllabus</option>${curricula.map((entry) => `<option value="${escapeHtml(entry.id)}" ${selectedCatalogId === String(entry.id) ? "selected" : ""}>${escapeHtml(entry.board)} · ${escapeHtml(entry.curriculum)} · Grade ${escapeHtml(entry.grade)} · ${escapeHtml(entry.academic_year)}</option>`).join("")}</select></label>
-              ${curricula.map((entry) => {
-                const subjects = Array.isArray(entry.subjects)
-                  ? entry.subjects.map((subject) => typeof subject === "string" ? subject : subject?.subject || subject?.name).filter(Boolean)
-                  : [];
-                const active = selectedCatalogId === String(entry.id);
-                return `<fieldset class="catalog-subject-group" data-family-curriculum-subjects="${escapeHtml(entry.id)}" ${active ? "" : "hidden disabled"}><legend>Subjects · ${escapeHtml(entry.grade)}</legend>${subjects.map((subject) => `<label class="ep-check"><input type="checkbox" name="selectedSubjects" value="${escapeHtml(subject)}" ${active && selectedCurriculumSubjects.includes(subject) ? "checked" : ""}><span>${escapeHtml(subject)}</span></label>`).join("")}</fieldset>`;
-              }).join("")}
-              <fieldset data-family-custom-curriculum ${selectedCatalogId ? "hidden disabled" : ""}><legend>Custom curriculum for this grade</legend>
-                <label class="ep-field"><span>Board / pathway</span><input name="board" maxlength="120" value="${escapeHtml(selectedCurriculum?.board || academicProfile?.board || "")}" placeholder="e.g. BSEK / Karachi Board"></label>
-                <label class="ep-field"><span>Curriculum / stream</span><input name="curriculum" maxlength="120" value="${escapeHtml(selectedCurriculum?.curriculum || academicProfile?.curriculum || "")}" placeholder="e.g. Sindh Curriculum"></label>
-                <label class="ep-field"><span>Grade / class</span><input name="grade" maxlength="60" value="${escapeHtml(selectedCurriculum?.grade || academicProfile?.grade || "")}" required></label>
-                <label class="ep-field"><span>Academic year</span><input name="academicYear" maxlength="20" value="${escapeHtml(selectedCurriculum?.academicYear || academicProfile?.academicYear || "")}" placeholder="e.g. 2026-27"></label>
-                <label class="ep-field"><span>Subjects (comma-separated)</span><textarea name="subjects" maxlength="4000" rows="3" placeholder="Mathematics, English, Science">${escapeHtml(selectedCurriculum?.subjects?.join(", ") || academicSubjects.replace("Not provided", ""))}</textarea></label>
-              </fieldset>
-              <label class="ep-field"><span>Syllabus PDF (optional)</span><input name="syllabusPdf" type="file" accept="application/pdf,.pdf"><small>PDF documents are streamed to private storage without an application-level per-file size cap. Hosting, proxy, and available-disk limits still apply. Files are not virus-scanned.</small></label>
-            </div>
-            <div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">Save and share curriculum</button></div>
+            ${curriculumPicker(pickerStateFrom(academicProfile))}
+            <label class="ep-field"><span>Syllabus PDF <em class="ep-optional">Optional</em></span><input name="syllabusPdf" type="file" accept="application/pdf,.pdf"><small>Files are not virus-scanned.</small></label>
+            <div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p>
+              <button class="ep-button ep-button-secondary" type="button" data-action="family-next-class">${icon("arrow")}Move to next class</button>
+              <button class="ep-button ep-button-primary" type="submit">Save and share</button></div>
           </form>
         </details>`;
         return `<article class="family-learner-card">
@@ -4028,7 +4066,6 @@ async function renderAccountServicePage(route) {
                 <summary>Edit learner details and sign-in</summary>
                 <div class="family-learner-editors">
           <form class="ep-form" data-form="family-learner-edit" data-learner-id="${escapeHtml(learner.learner_id)}">
-            ${selectedCurriculum ? '<p class="ep-caption">Board, curriculum, grade, and subjects are governed by the selected syllabus above. Update those in the curriculum section.</p>' : ""}
             <div class="ep-fields">
               <label class="ep-field"><span>Learner name</span><input name="name" maxlength="100" value="${escapeHtml(learner.learner_name)}" required></label>
               <label class="ep-field"><span>Sign-in email</span><input name="email" type="email" maxlength="254" autocomplete="off" value="${escapeHtml(learner.learner_email || "")}" required><small>Changes straight away. No code is sent to your child.</small></label>
@@ -4042,13 +4079,8 @@ async function renderAccountServicePage(route) {
               <label class="ep-field"><span>Preferred language (optional)</span><select name="preferredLanguage"><option value="">Not provided</option>${["English", "Urdu"].map((language) => `<option ${personal.preferredLanguage === language ? "selected" : ""}>${language}</option>`).join("")}</select></label>
               <label class="ep-field"><span>Address (optional)</span><input name="address" maxlength="240" value="${escapeHtml(personal.address || "")}"></label>
               <label class="ep-field"><span>About (optional)</span><textarea name="bio" maxlength="1500" rows="2">${escapeHtml(personal.bio || "")}</textarea></label>
-              <label class="ep-field"><span>Board / pathway</span><input name="board" maxlength="120" value="${escapeHtml(academicProfile?.board || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
-              <label class="ep-field"><span>Curriculum / stream</span><input name="curriculum" maxlength="120" value="${escapeHtml(academicProfile?.curriculum || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
-              <label class="ep-field"><span>Grade / class</span><input name="grade" maxlength="40" value="${escapeHtml(academicProfile?.grade || "")}" ${selectedCurriculum ? "readonly" : ""} required></label>
-              <label class="ep-field"><span>Academic year (optional)</span><input name="academicYear" maxlength="20" value="${escapeHtml(academicProfile?.academicYear || "")}" ${selectedCurriculum ? "readonly" : ""}></label>
-              <label class="ep-field"><span>Subjects (comma-separated)</span><textarea name="subjects" maxlength="1600" rows="3" ${selectedCurriculum ? "readonly" : ""} required>${escapeHtml(academicSubjects === "Not provided" ? "" : academicSubjects)}</textarea></label>
             </div>
-            <p class="ep-caption">Your child sees and can edit these same details in their My profile.</p>
+            <p class="ep-caption">Your child sees and can edit these same details in their My profile. Change the class, board and subjects under <strong>Class, board and subjects</strong>.</p>
             <div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-ghost" type="button" data-action="clear-family-learner-details" data-learner-id="${escapeHtml(learner.learner_id)}">Clear optional details</button><button class="ep-button ep-button-secondary" type="submit">Save learner details</button></div>
           </form>
           <form class="ep-form" data-form="family-learner-password" data-learner-id="${escapeHtml(learner.learner_id)}">
@@ -4069,7 +4101,7 @@ async function renderAccountServicePage(route) {
         ${learners.length ? `<div class="ep-grid ep-stats">${epStat({ value: String(learners.length), label: learners.length === 1 ? "Linked learner" : "Linked learners", iconName: "users", tone: "blue" })}${epStat({ value: String(learners.filter((learner) => learner.is_active !== false && (learner.account_approval_status || "approved") === "approved").length), label: "Accounts active", iconName: "circle-check", tone: "green" })}${epStat({ value: String(learners.filter((learner) => (learner.account_approval_status || "approved") !== "approved").length), label: "Still setting up", iconName: "clock", tone: "orange" })}</div>` : ""}
         <section class="ep-panel">${panelHeader(`Linked learner accounts · ${learners.length}`)}<div class="ep-card ep-panel-body"><div class="ep-record-list family-learner-list">${rows || '<p class="ep-empty-line">No learner accounts are linked to your family yet.</p>'}</div></div></section>
         <section class="ep-panel family-create-panel">${panelHeader("Create and link a learner account")}<div class="ep-card ep-panel-body"><p class="ep-caption">Set the learner's email and initial password. They can sign in straight away; no email code is needed. Age is calculated from date of birth. School name is not collected.</p>
-        <p class="ep-caption">${curricula.length ? "Choose an approved board/class catalog and then select the learner's subjects." : "No board catalog entries are approved yet. Enter the learner's current pathway and subjects; these details will be marked parent-provided and unverified."}</p>
+        <p class="ep-caption">Choose the learner's board and class; their subjects are ticked for you. If the board isn't listed, choose Other.</p>
         <form class="ep-form" data-form="family-link"><div class="family-link-grid">
           <section class="family-link-section"><h3>Account and learner details</h3><div class="ep-fields">
           <label class="ep-field"><span>Learner name</span><input name="name" maxlength="100" autocomplete="name" required></label>
@@ -4242,18 +4274,7 @@ async function handleAccountServiceForm(form) {
   if (feedback) feedback.textContent = "Saving…";
   try {
     if (formType === "family-curriculum-selection") {
-      const catalogEntryId = String(values.get("catalogEntryId") || "");
-      const payload = {
-        catalogEntryId,
-        selectedSubjects: values.getAll("selectedSubjects"),
-      };
-      if (!catalogEntryId) {
-        payload.board = String(values.get("board") || "").trim();
-        payload.curriculum = String(values.get("curriculum") || "").trim();
-        payload.grade = String(values.get("grade") || "").trim();
-        payload.academicYear = String(values.get("academicYear") || "").trim();
-        payload.subjects = String(values.get("subjects") || "").trim();
-      }
+      const payload = { curriculumChoice: readCurriculumChoice(form) };
       const saved = await edupilotApi.request(
         `/api/family/learners/${encodeURIComponent(form.dataset.learnerId)}/curriculum-selection`,
         { method: "PUT", body: JSON.stringify(payload) },
@@ -4280,40 +4301,11 @@ async function handleAccountServiceForm(form) {
       values.set("name", String(values.get("name") || "").trim());
       values.set("email", String(values.get("email") || "").trim());
       values.set("relationship", String(values.get("relationship") || ""));
-      const curriculumSelector = form.querySelector('select[name="curriculumEntryId"]');
-      if (curriculumSelector) {
-        const selectedOption = curriculumSelector.selectedOptions[0];
-        if (curriculumSelector.value === "custom") {
-          for (const field of ["board", "curriculum", "grade", "academicYear", "subjects"]) {
-            values.set(field, String(form.elements[field]?.value || "").trim());
-          }
-        } else {
-          values.set("board", selectedOption?.dataset.board || "");
-          values.set("curriculum", selectedOption?.dataset.curriculum || "");
-          values.set("grade", selectedOption?.dataset.grade || "");
-          values.set("academicYear", selectedOption?.dataset.academicYear || "");
-          values.set("subjects", values.getAll("selectedSubjects").join(","));
-        }
-      } else {
-        values.set("board", String(values.get("board") || "").trim());
-        values.set("curriculum", String(values.get("curriculum") || "").trim());
-        values.set("grade", String(values.get("grade") || "").trim());
-        values.set("academicYear", String(values.get("academicYear") || "").trim());
-        values.set("subjects", String(values.get("subjects") || "").trim());
-      }
-      if (!curriculumSelector || curriculumSelector.value === "custom") {
-        const missing = [["board", "board"], ["curriculum", "curriculum"], ["grade", "class"], ["subjects", "at least one subject"]]
-          .filter(([field]) => !String(values.get(field) || "").trim()).map(([, label]) => label);
-        if (missing.length) throw new Error(`Under Learning pathway, add the ${missing.join(", ")}.`);
-      } else if (!curriculumSelector.value) {
-        throw new Error("Under Learning pathway, choose a curriculum.");
-      }
+      const curriculumChoice = readCurriculumChoice(form);
       values.set("leaderboardDisplayName", String(values.get("leaderboardDisplayName") || "").trim());
       values.set("leaderboardOptIn", values.has("leaderboardOptIn") ? "true" : "false");
       values.set("guardianConsent", values.has("guardianConsent") ? "true" : "false");
-      const payload = Object.fromEntries(values.entries());
-      if (curriculumSelector?.value === "custom") delete payload.curriculumEntryId;
-      payload.selectedSubjects = values.getAll("selectedSubjects");
+      const payload = { ...Object.fromEntries(values.entries()), curriculumChoice };
       const data = await edupilotApi.request("/api/family/learners", {
         method: "POST",
         body: JSON.stringify(payload),
@@ -4335,11 +4327,6 @@ async function handleAccountServiceForm(form) {
           relationship: String(values.get("relationship") || ""),
           dateOfBirth: String(values.get("dateOfBirth") || ""),
           gender: String(values.get("gender") || ""),
-          board: String(values.get("board") || "").trim(),
-          curriculum: String(values.get("curriculum") || "").trim(),
-          grade: String(values.get("grade") || "").trim(),
-          academicYear: String(values.get("academicYear") || "").trim(),
-          subjects: String(values.get("subjects") || "").trim(),
           personal: Object.fromEntries(["phone", "city", "country", "timezone", "address", "bio", "preferredLanguage"]
             .map((key) => [key, String(values.get(key) || "").trim()])),
         }),
@@ -4741,8 +4728,7 @@ async function uploadAttachments(url, files) {
 
 /* "7" -> "Class 7"; "Grade 7" or "Class 7" stay as they are. */
 function classLabel(grade) {
-  const text = String(grade ?? "").trim();
-  return /^(class|grade|year|form|level|o level|a level)\b/i.test(text) ? text : `Class ${text}`;
+  return classText(grade);
 }
 
 function formatSchoolworkDate(value) {
@@ -4915,6 +4901,7 @@ async function renderAdminOperationsPage(route) {
     "safety-review": "Safety report and review",
     "plan-admin": "Plans",
     applicants: "Applicants",
+    ...Object.fromEntries(Object.entries(peopleRoutes).map(([key, config]) => [key, config.title])),
   };
   const title = titles[route];
   if (!account) {
@@ -4924,7 +4911,8 @@ async function renderAdminOperationsPage(route) {
   const allowed = route === "safety-review"
     || (route === "access-admin" && ["admin", "system"].includes(account.role))
     || (["invoices", "refund-admin"].includes(route) && ["finance", "admin", "system"].includes(account.role))
-    || (["plan-admin", "applicants"].includes(route) && account.role === "system");
+    || (route === "plan-admin" && account.role === "system")
+    || ((route === "applicants" || peopleRoutes[route]) && ["admin", "system"].includes(account.role));
   if (!allowed) {
     app.innerHTML = renderShell('<section class="panel"><h2>Authorized access required</h2><p>Your account does not have permission to view this operational workspace.</p></section>', title, "RESTRICTED OPERATIONAL RECORDS");
     return;
@@ -5012,6 +5000,12 @@ async function renderAdminOperationsPage(route) {
         <label class="mock-field"><span>Sale ends (optional)</span><input name="saleEndsAt" type="date"></label>
       </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Create plan</button></div></form></section>`;
       content = `<div class="sample-banner">${icon("shield")}<span>Changes take effect immediately on the public pricing page and the parent Plans page. Editing a plan's price does not change invoices already on record.</span></div>${createForm}<section class="learning-review-list">${planRows || '<p class="empty-state">No plans yet.</p>'}</section>`;
+    } else if ((route === "applicants" || peopleRoutes[route]) && applicantsProfileId) {
+      const profile = await edupilotApi.request(`/api/admin/applicants/${encodeURIComponent(applicantsProfileId)}`);
+      content = renderApplicantProfile(profile, account.id, route === "applicants" ? "All applicants" : `All ${peopleRoutes[route].title.toLowerCase()}`);
+    } else if (peopleRoutes[route]) {
+      const data = await edupilotApi.request(peopleQuery(route));
+      content = renderPeoplePage(route, data, { selfId: account.id, messageTargetId: applicantsMessageTargetId });
     } else if (route === "applicants") {
       const data = await edupilotApi.request("/api/admin/applicants");
       const filter = applicantsFilterState;
@@ -5019,21 +5013,23 @@ async function renderAdminOperationsPage(route) {
         ["all", "All"], ["parent", "Parents"], ["student", "Students"],
         ["teacher", "Teachers"], ["tutor", "Tutors"],
       ].map(([value, label]) => `<button class="secondary-button${filter === value ? " active-filter" : ""}" type="button" data-action="filter-applicants" data-filter="${value}" aria-pressed="${filter === value}">${escapeHtml(label)}</button>`).join(" ");
+      const openName = (user) => `<button class="applicant-open-name" type="button" data-action="open-applicant-profile" data-user-id="${escapeHtml(user.id)}">${escapeHtml(user.name)}</button>`;
       const actionButtons = (user) => `<div class="spec-record-actions">
+        <button class="button button-primary" type="button" data-action="open-applicant-profile" data-user-id="${escapeHtml(user.id)}">${icon("user-round")} View profile</button>
         <button class="secondary-button" type="button" data-action="message-applicant" data-user-id="${escapeHtml(user.id)}">${icon("mail")} Message</button>
         ${user.id === account.id ? "" : `<button class="secondary-button" type="button" data-action="toggle-user-active" data-user-id="${escapeHtml(user.id)}" data-next-active="${String(!user.isActive)}">${user.isActive ? "Suspend account" : "Reactivate account"}</button>`}
       </div>`;
-      const parentCards = data.parents.map((parent) => `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(parent.email)}</span><h2>${escapeHtml(parent.name)}</h2></div><span class="status-chip ${demoStatusClass(parent.status)}">${escapeHtml(parent.status.replaceAll("_", " "))}</span></div>
+      const parentCards = data.parents.map((parent) => `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(parent.email)}</span><h2>${openName(parent)}</h2></div><span class="status-chip ${demoStatusClass(parent.status)}">${escapeHtml(parent.status.replaceAll("_", " "))}</span></div>
         <p>${parent.isActive ? "Active" : "Suspended"} · Joined ${new Date(parent.createdAt).toLocaleDateString()}</p>
-        ${parent.children.length ? `<p><strong>Children:</strong> ${parent.children.map((child) => `${escapeHtml(child.name)} (${escapeHtml(child.status.replaceAll("_", " "))})`).join(", ")}</p>` : '<p class="field-hint">No linked children.</p>'}
+        ${parent.children.length ? `<p><strong>Children:</strong> ${parent.children.map((child) => `${openName(child)} (${escapeHtml(child.status.replaceAll("_", " "))})`).join(", ")}</p>` : '<p class="field-hint">No linked children.</p>'}
         ${actionButtons(parent)}</article>`).join("");
       const studentCards = data.students.map((student) => {
         const guardian = data.parents.find((parent) => parent.id === student.guardianId);
-        return `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(student.email)}</span><h2>${escapeHtml(student.name)}</h2></div><span class="status-chip ${demoStatusClass(student.status)}">${escapeHtml(student.status.replaceAll("_", " "))}</span></div>
+        return `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(student.email)}</span><h2>${openName(student)}</h2></div><span class="status-chip ${demoStatusClass(student.status)}">${escapeHtml(student.status.replaceAll("_", " "))}</span></div>
         <p>Guardian: ${guardian ? escapeHtml(guardian.name) : "Not linked"} · ${student.isActive ? "Active" : "Suspended"} · Joined ${new Date(student.createdAt).toLocaleDateString()}</p>
         ${actionButtons(student)}</article>`;
       }).join("");
-      const educatorCards = (role) => data.educators.filter((educator) => educator.role === role).map((educator) => `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(educator.role)} · ${escapeHtml(educator.email)}</span><h2>${escapeHtml(educator.name)}</h2></div><span class="status-chip ${demoStatusClass(educator.status)}">${escapeHtml(educator.status.replaceAll("_", " "))}</span></div>
+      const educatorCards = (role) => data.educators.filter((educator) => educator.role === role).map((educator) => `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(educator.role)} · ${escapeHtml(educator.email)}</span><h2>${openName(educator)}</h2></div><span class="status-chip ${demoStatusClass(educator.status)}">${escapeHtml(educator.status.replaceAll("_", " "))}</span></div>
         <p>${escapeHtml(educator.subjectSpecialization || "Subject not provided")} · ${escapeHtml(educator.qualification || "Qualification not provided")} · ${escapeHtml(educator.institution || "Institution not provided")}</p>
         <p>${educator.isActive ? "Active" : "Suspended"} · Joined ${new Date(educator.createdAt).toLocaleDateString()}</p>
         ${actionButtons(educator)}</article>`).join("");
@@ -5047,6 +5043,7 @@ async function renderAdminOperationsPage(route) {
       if (["all", "teacher"].includes(filter)) sections.push(`<section class="panel">${cardHeader(`Teachers · ${data.educators.filter((educator) => educator.role === "teacher").length}`)}<div class="learning-review-list">${educatorCards("teacher") || '<p class="empty-state">No teacher applicants yet.</p>'}</div></section>`);
       if (["all", "tutor"].includes(filter)) sections.push(`<section class="panel">${cardHeader(`Tutors · ${data.educators.filter((educator) => educator.role === "tutor").length}`)}<div class="learning-review-list">${educatorCards("tutor") || '<p class="empty-state">No tutor applicants yet.</p>'}</div></section>`);
       content = `<div class="sample-banner">${icon("shield")}<span>Every applicant is listed here, with children nested under their parent. Accounts activate automatically on signup; there is no manual one-by-one approval step.</span></div>
+        <section class="panel">${cardHeader(`Total applicants · ${Number(data.totals?.total || 0).toLocaleString()}`)}<p class="report-copy">${Number(data.totals?.parents || 0).toLocaleString()} parents · ${Number(data.totals?.students || 0).toLocaleString()} students · ${Number(data.totals?.teachers || 0).toLocaleString()} teachers · ${Number(data.totals?.tutors || 0).toLocaleString()} tutors. Growth and how each applicant joined are on <a href="#analytics-overview">Learning analytics</a>.</p></section>
         <div class="spec-record-actions">${filterTabs}</div>${messageForm}${sections.join("")}`;
     } else {
       const data = await edupilotApi.request("/api/safety/cases");
@@ -5063,7 +5060,9 @@ async function renderAdminOperationsPage(route) {
           <label class="mock-field"><span>Private reviewer note</span><textarea name="reviewerNote" rows="3" maxlength="2000" required>${escapeHtml(item.reviewer_note || "")}</textarea></label>
         </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save triage update</button></div></form>` : "";
         return `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">Case ${escapeHtml(item.id)} · ${escapeHtml(item.category)}</span><h2>${data.canReview ? escapeHtml(item.reporter_name) : "Your report"}</h2></div><span class="status-chip ${item.priority === "urgent" ? "status-progress" : "status-locked"}">${escapeHtml(item.priority)} · ${escapeHtml(item.status.replaceAll("_", " "))}</span></div>
-          <p>${escapeHtml(item.details)}</p>${item.people_involved ? `<p><strong>People involved:</strong> ${escapeHtml(item.people_involved)}</p>` : ""}
+          <p style="white-space:pre-wrap">${escapeHtml(item.details)}</p>${item.people_involved ? `<p><strong>People involved:</strong> ${escapeHtml(item.people_involved)}</p>` : ""}
+          ${data.canReview && item.reported_user_id ? `<div class="sc-reported">${icon("user-round")}<span><strong>Reported:</strong> ${escapeHtml(item.reported_user_name || "Deleted account")} (${escapeHtml(item.reported_user_role || "")}${item.reported_user_active === false ? ", suspended" : ""}) · reported by ${Number(item.reported_open_reporters || 0)} ${Number(item.reported_open_reporters) === 1 ? "person" : "people"} in open cases (30 days)</span>${item.reported_user_limited ? `<span class="status-chip status-progress">Limited · can't start new conversations until cases are resolved</span>` : ""}${item.organization_name ? `<span class="tag tag-blue">${escapeHtml(item.organization_name)}</span>` : ""}</div>` : ""}
+          ${data.canReview && item.messages?.length ? `<details class="sc-context" open><summary>Reported messages (${item.messages.length}) · only these were shared</summary><ol class="sc-messages">${item.messages.map((message) => `<li><div><strong>${escapeHtml(message.senderName || "Unknown")}</strong><time>${new Date(message.sentAt).toLocaleString()}</time></div>${message.body ? `<p>${escapeHtml(message.body)}</p>` : ""}${message.kind !== "text" && message.kind !== "call" ? `<p class="sc-file">${escapeHtml({ image: "Photo", video: "Video", document: "Document", voice: "Voice message" }[message.kind] || message.kind)}${message.fileName ? ` · ${escapeHtml(message.fileName)}` : ""}${message.hasMedia ? ` · <a href="/api/safety/cases/${encodeURIComponent(item.id)}/media/${encodeURIComponent(message.id)}" target="_blank" rel="noopener">Open</a>` : " · file removed"}</p>` : ""}${message.kind === "call" ? '<p class="sc-file">Call</p>' : ""}</li>`).join("")}</ol></details>` : ""}
           <small>Submitted ${new Date(item.created_at).toLocaleString()}${item.reviewer_name && data.canReview ? ` · Last reviewer ${escapeHtml(item.reviewer_name)}` : ""}</small>
           ${data.canReview && item.reviewer_note ? `<p><strong>Latest private note:</strong> ${escapeHtml(item.reviewer_note)}</p>` : ""}${history}${reviewForm}
         </article>`;
@@ -5431,6 +5430,50 @@ function render() {
     void renderAiChatPage(route);
     return;
   }
+  if (teacherProfileRoutes.has(route)) {
+    void renderTeacherProfilePage(route);
+    return;
+  }
+  if (findTeacherRoutes.has(route)) {
+    void renderFindTeachersPage(route);
+    return;
+  }
+  if (teacherRequestRoutes.has(route)) {
+    void renderTeacherRequestsPage(route);
+    return;
+  }
+  if (messagesRoutes.has(route)) {
+    void renderMessagesPage(route);
+    return;
+  }
+  if (curriculumRoutes.has(route)) {
+    void renderCurriculumPage(route);
+    return;
+  }
+  if (mySubjectsRoutes.has(route)) {
+    void renderMySubjectsPage();
+    return;
+  }
+  if (learningRoutes.has(route)) {
+    void renderCurriculumLearningPage(route);
+    return;
+  }
+  if (lessonPlanRoutes.has(route)) {
+    void renderLessonPlansPage(route);
+    return;
+  }
+  if (curriculumContentRoutes.has(route)) {
+    void renderCurriculumContentPage(route);
+    return;
+  }
+  if (curriculumInsightRoutes.has(route)) {
+    void renderCurriculumInsightsPage(route);
+    return;
+  }
+  if (materialRoutes.has(route)) {
+    void renderMaterialsPage();
+    return;
+  }
   if (aiServiceRoutes.has(route)) {
     void renderAIServicePage(route);
     return;
@@ -5473,7 +5516,7 @@ function render() {
     app.innerHTML = renderShell(homePage.content, homePage.title, homePage.subtitle);
     return;
   }
-  if (["refund-admin", "access-admin", "safety-review", "plan-admin", "applicants"].includes(route)
+  if (["refund-admin", "access-admin", "safety-review", "plan-admin", "applicants"].includes(route) || peopleRoutes[route]
       || (route === "invoices" && ["finance", "admin", "system"].includes(account?.role))) {
     void renderAdminOperationsPage(route);
     return;
@@ -5612,6 +5655,10 @@ document.addEventListener("input", (event) => {
 });
 
 document.addEventListener("change", (event) => {
+  if (event.target.matches?.("[data-people-filter]")) event.target.form?.requestSubmit();
+});
+
+document.addEventListener("change", (event) => {
   const curriculumSelect = event.target.closest('form[data-form="family-curriculum-selection"] select[name="catalogEntryId"]');
   if (curriculumSelect) {
     const selectedId = curriculumSelect.value;
@@ -5658,6 +5705,19 @@ document.addEventListener("click", async (event) => {
   if (openFamilyStudyPlan) {
     sessionStorage.setItem("edupilotStudyPlanLearnerId", openFamilyStudyPlan.dataset.learnerId);
     window.location.hash = "study-plan";
+    return;
+  }
+  // Year end: fills in the next class; the parent checks and saves.
+  const nextClass = event.target.closest('[data-action="family-next-class"]');
+  if (nextClass) {
+    const form = nextClass.closest("form");
+    const feedback = form.querySelector(".mock-feedback");
+    try {
+      const label = moveToNextClass(form);
+      feedback.textContent = `Moved to ${label} with all its subjects ticked. Check them, then press Save and share.`;
+    } catch (error) {
+      feedback.textContent = error.message;
+    }
     return;
   }
   const archiveCurriculum = event.target.closest('[data-action="archive-family-curriculum"]');
@@ -6538,7 +6598,7 @@ document.addEventListener("click", async (event) => {
       });
       showDemoToast(result.message);
       const currentRoute = window.location.hash.slice(1);
-      if (["access-admin", "applicants"].includes(currentRoute)) await renderAdminOperationsPage(currentRoute);
+      if (["access-admin", "applicants"].includes(currentRoute) || peopleRoutes[currentRoute]) await renderAdminOperationsPage(currentRoute);
       else render();
     } catch (error) {
       showDemoToast(`Account status could not be changed: ${error.message}`);
@@ -6560,6 +6620,35 @@ document.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (action === "growth-filter") {
+    const key = String(actionButton.dataset.key || "");
+    if (key in growthFilters) {
+      growthFilters[key] = key === "months" ? Number(actionButton.dataset.value) : String(actionButton.dataset.value || "all");
+      await renderOperationsAnalyticsPage("analytics-overview");
+    }
+    return;
+  }
+  if (action === "open-applicant-profile") {
+    applicantsProfileId = String(actionButton.dataset.userId || "") || null;
+    applicantsMessageTargetId = null;
+    await renderAdminOperationsPage(window.location.hash.slice(1));
+    window.scrollTo({ top: 0 });
+    return;
+  }
+  if (action === "close-applicant-profile") {
+    applicantsProfileId = null;
+    await renderAdminOperationsPage(window.location.hash.slice(1));
+    return;
+  }
+  if (action === "people-page" || action === "people-reset") {
+    const route = window.location.hash.slice(1);
+    if (!peopleRoutes[route]) return;
+    if (action === "people-reset") setPeopleFilters(route, { q: "", status: "all", source: "all", page: 1 });
+    else setPeopleFilters(route, { page: Math.max(1, Number(actionButton.dataset.page) || 1) });
+    applicantsMessageTargetId = null;
+    await renderAdminOperationsPage(route);
+    return;
+  }
   if (action === "filter-applicants") {
     applicantsFilterState = String(actionButton.dataset.filter || "all");
     applicantsMessageTargetId = null;
@@ -6568,12 +6657,13 @@ document.addEventListener("click", async (event) => {
   }
   if (action === "message-applicant") {
     applicantsMessageTargetId = String(actionButton.dataset.userId || "");
-    await renderAdminOperationsPage("applicants");
+    await renderAdminOperationsPage(window.location.hash.slice(1));
+    document.querySelector('[data-form="applicant-message"] input[name="title"]')?.focus();
     return;
   }
   if (action === "cancel-applicant-message") {
     applicantsMessageTargetId = null;
-    await renderAdminOperationsPage("applicants");
+    await renderAdminOperationsPage(window.location.hash.slice(1));
     return;
   }
   if (action === "set-family-learner-status") {
@@ -7754,6 +7844,19 @@ document.addEventListener("submit", async (event) => {
   const form = event.target.closest("[data-form]");
   if (!form) return;
   event.preventDefault();
+  if (form.dataset.form === "people-filter") {
+    const values = new FormData(form);
+    setPeopleFilters(form.dataset.route, {
+      q: String(values.get("q") || "").trim(),
+      status: String(values.get("status") || "all"),
+      source: String(values.get("source") || "all"),
+      sort: String(values.get("sort") || "newest"),
+      page: 1,
+    });
+    applicantsMessageTargetId = null;
+    await renderAdminOperationsPage(form.dataset.route);
+    return;
+  }
   if (await handleHomeSchoolAdminForm(form)) return;
   const submitter = event.submitter;
   if (await handleOperationalOperationsForm(form)) return;
@@ -8534,7 +8637,7 @@ document.addEventListener("submit", async (event) => {
         }),
       });
       showDemoToast(result.message);
-      await renderAdminOperationsPage("access-admin");
+      await renderAdminOperationsPage(window.location.hash.slice(1) === "applicants" ? "applicants" : "access-admin");
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
       if (button) button.disabled = false;
@@ -9610,6 +9713,8 @@ document.addEventListener("submit", async (event) => {
       password,
       role,
       termsAccepted: true,
+      joinSource: String(values.get("joinSource") || ""),
+      joinDetail: String(values.get("joinDetail") || "").trim().slice(0, 80),
     };
     try {
       if (["teacher", "tutor"].includes(role)) {
@@ -9921,6 +10026,8 @@ document.addEventListener("pointerup", (event) => {
 
 window.addEventListener("hashchange", () => {
   const route = window.location.hash.slice(1);
+  applicantsProfileId = null;
+  applicantsMessageTargetId = null;
   if (joinedLiveClassId && route !== "classroom") void leaveLiveClassRoom();
   if (route === "recordings" && activeLiveClassId) {
     void Promise.all([refreshLiveAttendance(), refreshLiveRecordings()]).then(() => {

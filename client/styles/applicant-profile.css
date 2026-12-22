@@ -1,0 +1,125 @@
+/* Super Admin → Applicants → applicant profile. */
+.ep-applicant-profile { display: grid; gap: 18px; }
+
+.ep-applicant-back {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.ep-applicant-hero {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 22px;
+}
+.ep-applicant-photo {
+  display: grid;
+  width: 84px;
+  height: 84px;
+  flex: none;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 50%;
+  object-fit: cover;
+  background: #eaf2ff;
+}
+.ep-applicant-photo .ep-avatar { width: 84px; height: 84px; font-size: 28px; }
+.ep-applicant-hero-copy { min-width: 0; }
+.ep-applicant-hero-copy h2 { margin: 0; color: #153354; font-size: 26px; }
+.ep-applicant-hero-copy p { margin: 4px 0 12px; color: #5b6b82; overflow-wrap: anywhere; }
+.ep-applicant-badges { display: flex; flex-wrap: wrap; gap: 8px; }
+.ep-applicant-badges .ep-badge { text-transform: capitalize; }
+
+.ep-applicant-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 380px);
+  align-items: start;
+  gap: 18px;
+}
+.ep-applicant-main { display: grid; gap: 18px; min-width: 0; }
+.ep-applicant-side { position: sticky; top: 16px; }
+@media (max-width: 1100px) {
+  .ep-applicant-layout { grid-template-columns: 1fr; }
+  .ep-applicant-side { position: static; order: -1; }
+}
+
+.ep-applicant-section h3 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 14px;
+  color: #153354;
+  font-size: 17px;
+}
+.ep-applicant-section h3 .icon { width: 18px; height: 18px; color: #257de0; }
+
+.ep-applicant-details {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 14px 20px;
+  margin: 0;
+}
+.ep-applicant-details dt { color: #5b6b82; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+.ep-applicant-details dd { margin: 3px 0 0; color: #153354; font-size: 15px; overflow-wrap: anywhere; text-transform: none; }
+.ep-applicant-empty { color: #8a99ad; font-style: italic; }
+.ep-applicant-section .ep-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+
+.ep-applicant-actions { display: grid; gap: 0; }
+.ep-applicant-action {
+  display: grid;
+  gap: 12px;
+  padding: 16px 0;
+  border-top: 1px solid #e3ebf6;
+}
+.ep-applicant-actions h3 + .ep-applicant-action { padding-top: 0; border-top: 0; }
+.ep-applicant-action > div { display: grid; gap: 3px; }
+.ep-applicant-action strong { color: #153354; font-size: 15px; }
+.ep-applicant-action small { color: #5b6b82; font-size: 13px; }
+.ep-applicant-action .ep-button { justify-self: start; }
+.ep-portal .ep-applicant-action-form { gap: 12px; }
+.ep-applicant-action .mock-feedback { margin: 0; color: #1d5fb0; font-size: 13px; }
+.ep-applicant-action .mock-feedback:empty { display: none; }
+
+.ep-applicant-person {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid #e3ebf6;
+}
+.ep-applicant-section h3 + .ep-applicant-person { border-top: 0; padding-top: 0; }
+.ep-applicant-person > span:not(.ep-avatar) { display: grid; flex: 1; min-width: 0; gap: 2px; }
+.ep-applicant-person strong { color: #153354; }
+.ep-applicant-person small { color: #5b6b82; overflow-wrap: anywhere; }
+
+.ep-applicant-activity { display: grid; margin: 0; padding: 0; list-style: none; }
+.ep-applicant-activity li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid #e3ebf6;
+}
+.ep-applicant-activity li:first-child { border-top: 0; padding-top: 0; }
+.ep-applicant-activity span { display: grid; gap: 2px; }
+.ep-applicant-activity strong { color: #153354; font-size: 14px; text-transform: capitalize; }
+.ep-applicant-activity small, .ep-applicant-activity time { color: #5b6b82; font-size: 13px; }
+.ep-applicant-activity time { white-space: nowrap; }
+
+/* Applicants list: the name opens the profile. */
+.applicant-open-name {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.applicant-open-name:hover { color: #1d5fb0; text-decoration: underline; }
+.applicant-open-name:focus-visible { outline: 2px solid #257de0; outline-offset: 3px; border-radius: 6px; }

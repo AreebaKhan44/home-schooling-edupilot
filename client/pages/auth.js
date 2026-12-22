@@ -2,6 +2,57 @@ import { icon, escapeHtml } from "../utils.js";
 import { epBadge, epArt, epSection, epActionCard, epNotice, epIconBadge } from "../components/ui-kit.js";
 import { renderPublicHeader, renderPublicFooter } from "../components/site-shell.js";
 
+const joinSourceKey = "edupilotJoinSource";
+const socialPlatforms = {
+  facebook: "Facebook", fb: "Facebook", instagram: "Instagram", ig: "Instagram", whatsapp: "WhatsApp",
+  tiktok: "TikTok", youtube: "YouTube", twitter: "X (Twitter)", x: "X (Twitter)", linkedin: "LinkedIn",
+  snapchat: "Snapchat", telegram: "Telegram",
+};
+export const joinSourceOptions = [
+  ["qr_code", "Scanned a QR code"],
+  ["social_media", "Social media"],
+  ["referral", "Someone referred me"],
+  ["direct", "Found it myself / other"],
+];
+
+// Records how a visitor reached EduPilot from a shared link, so sign-up can
+// send it. Links look like ?src=qr, ?src=facebook or ?ref=CODE, before or
+// after the # route. The latest tagged link wins.
+export function captureJoinSource() {
+  const params = new URLSearchParams(window.location.search);
+  const hashQuery = new URLSearchParams(window.location.hash.split("?")[1] || "");
+  const read = (...keys) => keys.map((key) => params.get(key) || hashQuery.get(key)).find(Boolean) || "";
+  const ref = read("ref", "referral", "referrer").trim();
+  const src = read("src", "source", "utm_source").trim().toLowerCase();
+  let found = null;
+  if (ref) found = { source: "referral", detail: ref };
+  else if (["qr", "qrcode", "qr_code", "qr-code"].includes(src)) found = { source: "qr_code", detail: read("place", "utm_campaign") };
+  else if (socialPlatforms[src]) found = { source: "social_media", detail: socialPlatforms[src] };
+  else if (["social", "social_media", "social-media"].includes(src)) found = { source: "social_media", detail: read("platform", "utm_campaign") };
+  if (!found) return;
+  try {
+    localStorage.setItem(joinSourceKey, JSON.stringify({ source: found.source, detail: String(found.detail || "").slice(0, 80) }));
+  } catch { /* storage blocked: the sign-up field can still be filled in */ }
+}
+
+export function readJoinSource() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(joinSourceKey) || "null");
+    if (saved && joinSourceOptions.some(([value]) => value === saved.source)) return { source: saved.source, detail: String(saved.detail || "") };
+  } catch { /* ignore a bad stored value */ }
+  return { source: "", detail: "" };
+}
+
+function renderJoinSourceFields() {
+  const saved = readJoinSource();
+  return `<div class="ep-fields">
+    <label><span>How did you hear about EduPilot? (optional)</span><select name="joinSource"><option value="">Prefer not to say</option>${joinSourceOptions.map(([value, label]) => `<option value="${value}" ${saved.source === value ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}</select></label>
+    <label><span>Referral code, referrer or platform (optional)</span><input type="text" name="joinDetail" maxlength="80" value="${escapeHtml(saved.detail)}" placeholder="e.g. a friend's name, a code, or Instagram" autocomplete="off"></label>
+  </div>`;
+}
+
+captureJoinSource();
+
 export function renderStudentEmailVerificationPage() {
   const applicationId = new URLSearchParams(window.location.hash.split("?")[1] || "")
     .get("applicationId") || "";
@@ -234,6 +285,7 @@ export function renderAuth(route) {
                   <span class="password-input-wrap"><input id="signup-confirm-password" type="password" name="confirmPassword" data-password-input placeholder="Re-enter your password" autocomplete="new-password" required minlength="8" maxlength="72"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span>
                 </div>
               </div>
+              ${renderJoinSourceFields()}
               <p class="form-feedback" role="status" aria-live="polite"></p>
               <button class="ep-button ep-button-primary ep-button-full" type="submit">Create account ${icon("arrow")}</button>
               <p class="ep-caption">By creating an account you agree to the Terms and Privacy Policy. Everything else about you is optional and can be added later in My profile.</p>
