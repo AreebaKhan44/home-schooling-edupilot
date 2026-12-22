@@ -1,10 +1,8 @@
-// Motion and sign-up helpers for the public Home, Choose your portal and Sign up screens.
+// Motion and sign-up helpers for every public (signed-out) screen.
 // - Page entrance, scroll reveal, card tilt and number count-up (all off for reduced motion).
 // - Sign up: role cards, password strength, match and email checks, a step tracker and a
 //   picture whose ring fills as the form is completed.
 import { icon, escapeHtml } from "../utils.js";
-
-export const publicMotionRoutes = new Set(["splash", "login", "signup"]);
 
 const signupRoles = {
   parent: {
@@ -46,6 +44,7 @@ const signupSteps = {
 
 let lastRoute = "";
 let revealObserver = null;
+let revealScroll = null;
 let stepObserver = null;
 let countObserver = null;
 let listenersReady = false;
@@ -56,10 +55,12 @@ const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)"
 /** Call after a public route renders. Safe to call again when the same page re-renders. */
 export function enhancePublicPage(route) {
   revealObserver?.disconnect();
+  if (revealScroll) window.removeEventListener("scroll", revealScroll);
+  revealScroll = null;
   stepObserver?.disconnect();
   countObserver?.disconnect();
   const site = document.querySelector("#app .ep-site");
-  if (!site || !publicMotionRoutes.has(route)) {
+  if (!site) {
     lastRoute = route;
     return;
   }
@@ -91,6 +92,19 @@ function setupReveal(site, sameRoute) {
     }
   }
   if (!targets.length) return;
+  // A jump past cards (End key, a link to the bottom) never makes them intersect, so a scroll check reveals them too.
+  let queued = false;
+  revealScroll = () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      for (const element of site.querySelectorAll("[data-reveal]:not(.is-revealed)")) {
+        if (element.getBoundingClientRect().top < window.innerHeight) element.classList.add("is-revealed");
+      }
+    });
+  };
+  window.addEventListener("scroll", revealScroll, { passive: true });
   revealObserver = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;

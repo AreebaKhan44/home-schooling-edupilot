@@ -1,3 +1,4 @@
+import { enhancePublicPage } from "../components/public-motion.js";
 import { icon, escapeHtml } from "../utils.js";
 import {
   epIconBadge, epBadge, epSection, epWave, epInfoCard,
@@ -382,11 +383,11 @@ export async function loadPublicCatalogPage(route) {
   try {
     const catalog = await window.edupilotApi.request("/api/public/catalog");
     if (window.location.hash.slice(1) === route) {
-      document.querySelector("#app").innerHTML = renderPublicPage(route, catalog);
+      document.querySelector("#app").innerHTML = renderPublicPage(route, catalog); enhancePublicPage(route);
     }
   } catch (error) {
     if (window.location.hash.slice(1) === route) {
-      document.querySelector("#app").innerHTML = renderPublicPage(route, null, error.message);
+      document.querySelector("#app").innerHTML = renderPublicPage(route, null, error.message); enhancePublicPage(route);
     }
   }
 }

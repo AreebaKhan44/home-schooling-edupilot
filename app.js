@@ -5354,6 +5354,7 @@ function render() {
   if (publicPage) {
     document.body.classList.remove("menu-open");
     app.innerHTML = publicPage;
+    enhancePublicPage(route);
     if (editablePublicPageRoutes.includes(route)) void loadPublicPageContent(route);
     if (["public-programs", "public-curriculum"].includes(route)) void loadPublicCatalogPage(route);
     return;

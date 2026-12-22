@@ -1,5 +1,5 @@
 /*
- * Public Home, Choose your portal and Sign up (client/components/public-motion.js adds .ep-motion).
+ * Every public (signed-out) screen (client/components/public-motion.js adds .ep-motion).
  *  1. Page entrance and scroll reveal
  *  2. Cards: hover lift with a slight tilt, drifting waves, icons that pop
  *  3. Living picture: marks drift, the centre icon floats
