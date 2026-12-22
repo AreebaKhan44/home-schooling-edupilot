@@ -153,6 +153,179 @@ export function renderTeacherPublicView(view, { actions = "", note = "" } = {}) 
   </div>`;
 }
 
+/* ---------- Import profile from CV ---------- */
+// POST /api/teacher/public-profile/import-cv reads the CV; what it finds is
+// added to the form (nothing already typed is replaced) and the teacher saves.
+// Strip and result styles: li-* in client/styles/learner-import.css.
+
+const cvAccept = ".pdf,.docx,.jpg,.jpeg,.png,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/jpeg,image/png";
+const cvExtensions = [".pdf", ".docx", ".jpg", ".jpeg", ".png"];
+const cvListLimits = { subjects: 12, grades: 15, boards: 10, languages: 8, modes: 3, skills: 20, achievements: 10 };
+const cvRowLimits = { education: 8, experience: 10, certifications: 10 };
+const cvRowKey = {
+  education: (row) => `${row.degree}|${row.institution}`,
+  experience: (row) => `${row.role}|${row.organization}`,
+  certifications: (row) => row.name,
+};
+const cvSection = {
+  headline: "basics", bio: "basics", city: "basics",
+  subjects: "teaching", grades: "teaching", boards: "teaching", languages: "teaching", modes: "teaching",
+  education: "education", experience: "experience", certifications: "certifications",
+  skills: "skills", achievements: "skills", portfolioUrl: "skills",
+};
+const cvWelcomeKey = "edupilotCvWelcome";
+const cvDoneKey = (user) => `edupilotCvImportDone:${user?.id ?? ""}`;
+
+// After sign-in: true (and the welcome card is shown) when a teacher hasn't
+// saved a profile yet and hasn't skipped or used the CV import before.
+export async function shouldOfferCvImport(user) {
+  if (!user || !["teacher", "tutor"].includes(user.role) || localStorage.getItem(cvDoneKey(user))) return false;
+  try {
+    const data = await api("/api/teacher/public-profile");
+    if (data.savedBefore) return false;
+    sessionStorage.setItem(cvWelcomeKey, "1");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function finishCvWelcome() {
+  sessionStorage.removeItem(cvWelcomeKey);
+  localStorage.setItem(cvDoneKey(currentApiUser()), "1");
+}
+
+function cvImportBlock() {
+  const welcome = sessionStorage.getItem(cvWelcomeKey) === "1";
+  const button = `<input type="file" accept="${cvAccept}" data-cv-file hidden>
+    <button class="ep-button ${welcome ? "ep-button-primary" : "ep-button-secondary"} li-button" type="button" data-tp-action="cv-open">${icon("upload")}<span>Import from CV</span></button>`;
+  const strip = welcome
+    ? `<div class="li-strip cv-welcome" data-cv-import>
+        <span class="li-strip-icon" aria-hidden="true">${icon("sparkles")}</span>
+        <div class="li-strip-text">
+          <strong>Welcome! Your email is verified. Let's set up your profile.</strong>
+          <span>Upload your CV and we'll fill in your headline, subjects, education, experience and skills. You check everything before saving.</span>
+          <small>PDF, Word .docx, JPG or PNG, up to 5 MB. The file is sent to our AI provider to read it and is not stored. Phone, address and ID numbers are never copied to your public profile.</small>
+        </div>
+        <div class="cv-welcome-actions">${button}<button class="ep-button ep-button-secondary" type="button" data-tp-action="cv-skip">Skip for now</button></div>
+      </div>`
+    : `<div class="li-strip" data-cv-import>
+        <span class="li-strip-icon" aria-hidden="true">${icon("sparkles")}</span>
+        <div class="li-strip-text">
+          <strong>Import profile from CV</strong>
+          <span>Upload your CV (PDF, Word .docx, JPG or PNG, up to 5 MB) to fill in this form. What's found is added; nothing you've typed is replaced.</span>
+          <small>The file is sent to our AI provider to read it and is not stored. Phone, address and ID numbers are never copied to your public profile.</small>
+        </div>
+        ${button}
+      </div>`;
+  return `${strip}<div class="li-result" data-cv-result role="status" aria-live="polite" hidden></div>`;
+}
+
+const sameText = (a, b) => String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+
+// Adds the CV's values to the form's: empty fields are filled, lists and
+// rows are added to. Returns the merged profile, the sections that changed,
+// and labels of fields kept as they were.
+function mergeCvProfile(current, cv) {
+  const merged = { ...current };
+  const changed = new Set();
+  const kept = [];
+  for (const [key, label] of [["headline", "Headline"], ["bio", "About me"], ["city", "City"], ["portfolioUrl", "Portfolio link"]]) {
+    if (!cv[key]) continue;
+    if (!String(current[key] || "").trim()) {
+      merged[key] = cv[key];
+      changed.add(cvSection[key]);
+    } else if (!sameText(current[key], cv[key])) {
+      kept.push(label);
+    }
+  }
+  for (const [key, limit] of Object.entries(cvListLimits)) {
+    const list = [...(current[key] || [])];
+    for (const item of cv[key] || []) {
+      if (list.length >= limit) break;
+      if (!list.some((existing) => sameText(existing, item))) {
+        list.push(item);
+        changed.add(cvSection[key]);
+      }
+    }
+    merged[key] = list;
+  }
+  for (const [key, limit] of Object.entries(cvRowLimits)) {
+    const rows = (current[key] || []).filter((row) => Object.entries(row).some(([field, value]) => field !== "current" && String(value || "").trim()));
+    for (const row of cv[key] || []) {
+      if (rows.length >= limit) break;
+      if (!rows.some((existing) => sameText(cvRowKey[key](existing), cvRowKey[key](row)))) {
+        rows.push(row);
+        changed.add(cvSection[key]);
+      }
+    }
+    merged[key] = rows;
+  }
+  return { merged, changed, kept };
+}
+
+function showCvResult(html, tone) {
+  const box = document.querySelector("[data-cv-result]");
+  if (!box) return;
+  box.hidden = false;
+  box.className = `li-result li-result-${tone}`;
+  box.innerHTML = html;
+}
+
+async function importCv(file) {
+  const form = document.querySelector('[data-tp-form="profile"]');
+  if (!form) return;
+  const name = file.name.toLowerCase();
+  if (!cvExtensions.some((extension) => name.endsWith(extension))) {
+    showCvResult(`<p>${icon("info")}<span>Upload a PDF, a Word .docx file, or a JPG or PNG photo.</span></p>`, "error");
+    return;
+  }
+  if (!file.size || file.size > 5 * 1024 * 1024) {
+    showCvResult(`<p>${icon("info")}<span>${file.size ? "The file is larger than 5 MB. Upload a smaller copy." : "The file is empty."}</span></p>`, "error");
+    return;
+  }
+  const button = form.querySelector('[data-tp-action="cv-open"]');
+  const strip = form.querySelector("[data-cv-import]");
+  if (button) {
+    button.disabled = true;
+    button.querySelector("span").textContent = "Reading your CV…";
+  }
+  strip?.classList.add("is-busy");
+  showCvResult(`<p>${icon("sparkles")}<span>Reading ${escapeHtml(file.name)}… this can take a few seconds.</span></p>`, "busy");
+  try {
+    const result = await api("/api/teacher/public-profile/import-cv", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream", "X-Original-Name": encodeURIComponent(file.name) },
+      body: file,
+    });
+    const { merged, changed, kept } = mergeCvProfile(collectProfile(form), result.profile || {});
+    finishCvWelcome();
+    state.data = { ...state.data, profile: merged };
+    shell(renderSetup(state.data), "Complete your profile", "TEACHER PROFILE · SHOWN TO FAMILIES");
+    for (const id of changed) {
+      const section = document.getElementById(`tp-${id}`);
+      section?.classList.add("li-imported");
+      section?.querySelector("header h3")?.insertAdjacentHTML("beforeend", '<em class="li-tag">From CV</em>');
+    }
+    const list = (items) => items.map((item) => `<li>${escapeHtml(item)}</li>`).join("");
+    showCvResult(`<p class="li-result-title">${icon("circle-check")}<span>${changed.size ? `Filled from ${escapeHtml(file.name)}. Nothing is saved yet.` : `Nothing new was found in ${escapeHtml(file.name)}.`}</span></p>
+      ${result.found?.length ? `<p><strong>Found in your CV:</strong> ${escapeHtml(result.found.join(", "))}</p>` : ""}
+      ${kept.length ? `<p><strong>Kept what you'd already typed for:</strong> ${escapeHtml(kept.join(", "))}</p>` : ""}
+      ${result.notes?.length ? `<ul class="li-notes">${list(result.notes)}</ul>` : ""}
+      <p class="li-next">Check the sections marked "From CV" (the headline and About me are written by AI from your CV), add your availability and fee, then press Save profile.</p>`, changed.size ? "done" : "busy");
+    document.querySelector("[data-cv-result]")?.scrollIntoView({ behavior: "smooth", block: "center" });
+  } catch (error) {
+    showCvResult(`<p>${icon("info")}<span>${escapeHtml(error.message || "Your CV couldn't be read. Fill in the form yourself.")}</span></p>`, "error");
+  } finally {
+    const current = document.querySelector('[data-tp-action="cv-open"]');
+    if (current) {
+      current.disabled = false;
+      current.querySelector("span").textContent = "Import from CV";
+    }
+    document.querySelector("[data-cv-import]")?.classList.remove("is-busy");
+  }
+}
+
 /* ---------- Complete profile (form) ---------- */
 
 function chipGroup(name, options, selected, extraLabel) {
@@ -257,6 +430,7 @@ function renderSetup(data) {
     <nav class="tc-section-nav" aria-label="Profile sections">${nav}</nav>
     <div class="tc-layout">
       <form class="tc-form" data-tp-form="profile" novalidate>
+        ${cvImportBlock()}
         ${data.savedBefore ? "" : `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("info")}<span>We filled in what you gave at sign-up. Check it, add the rest, then save.</span></div>`}
         ${sections}
         <div class="ep-card tc-save-bar"><p class="mock-feedback" role="status" aria-live="polite"></p>
@@ -347,6 +521,20 @@ document.addEventListener("click", async (event) => {
     holder?.lastElementChild?.querySelector("input, select")?.focus();
   } else if (action === "remove-row") {
     button.closest(".tc-row")?.remove();
+  } else if (action === "cv-open") {
+    const input = button.closest("[data-cv-import]")?.querySelector("[data-cv-file]");
+    if (input) {
+      input.value = "";
+      input.click();
+    }
+  } else if (action === "cv-skip") {
+    finishCvWelcome();
+    // Swap the welcome card for the plain Import from CV strip.
+    const block = button.closest("[data-cv-import]");
+    const result = block?.nextElementSibling;
+    if (result?.matches("[data-cv-result]")) result.remove();
+    block?.insertAdjacentHTML("afterend", cvImportBlock());
+    block?.remove();
   } else if (action === "publish") {
     button.disabled = true;
     try {
@@ -361,6 +549,11 @@ document.addEventListener("click", async (event) => {
 });
 
 document.addEventListener("change", (event) => {
+  if (event.target.matches?.("[data-cv-file]")) {
+    const file = event.target.files?.[0];
+    if (file) void importCv(file);
+    return;
+  }
   const current = event.target.closest('[data-tp-row="experience"] [data-key="current"]');
   if (current) {
     const to = current.closest(".tc-row").querySelector('[data-key="to"]');
@@ -387,6 +580,7 @@ document.addEventListener("submit", async (event) => {
   if (feedback) feedback.textContent = "Saving…";
   try {
     state.data = await api("/api/teacher/public-profile", { method: "PUT", body: JSON.stringify({ profile: collectProfile(form) }) });
+    finishCvWelcome();
     window.appShared.showDemoToast(state.data.message);
     if (thenPreview) {
       window.location.hash = "teacher-public-profile";

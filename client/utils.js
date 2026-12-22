@@ -123,3 +123,19 @@ export function escapeHtml(value) {
     "'": "&#39;",
   })[character]);
 }
+
+// In local development without email or SMS set up, verification codes are
+// printed in the server terminal (GET /api/app-info says when). The note
+// below is shown only then; real users never see it.
+const appInfo = { emailCodesInTerminal: false, phoneCodesInTerminal: false };
+fetch("/api/app-info", { credentials: "same-origin" })
+  .then((response) => (response.ok ? response.json() : null))
+  .then((data) => { if (data) Object.assign(appInfo, data); })
+  .catch(() => {});
+
+export function localCodeNote(channel = "email") {
+  const inTerminal = channel === "phone" ? appInfo.phoneCodesInTerminal : appInfo.emailCodesInTerminal;
+  return inTerminal
+    ? `<p class="ep-caption dev-note"><strong>Developer note:</strong> ${channel === "phone" ? "SMS" : "Email"} isn't set up on this server, so the code is printed in the server terminal. Real users don't see this note.</p>`
+    : "";
+}

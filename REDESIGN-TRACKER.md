@@ -166,8 +166,8 @@ dropped): 43 API checks plus browser flows at 1440/390px.
   - The requester can reply; a reply reopens a resolved request.
   - Both sides can attach files, up to 5 MB each and 5 per request.
   - Old single staff replies are copied into the conversation on startup.
-- Uploads are saved as `unscanned`; schoolwork and support downloads allow
-  that (forced download, nosniff), since no virus scanner exists yet.
+- There is no virus-scan step: uploads are type-checked from their bytes and
+  always sent as a forced download with nosniff.
 
 ### Reusable pieces for the next portals
 - `ui-kit.js`: `epPage` (wrapper, required), `epStat`, `epRecord`, `epProgress`

@@ -24,10 +24,16 @@ const { normalizeHomeFamilyDetails } = require("./home-family-validation");
 const { fetchStbbCurriculumDrafts } = require("./stbb-curriculum-sync");
 const {
   registerCurriculumRoutes, seedCurriculumLibrary, convertLegacyCurriculumValues,
-  checkLearnerCurriculum, recordCurriculumRequest,
+  checkLearnerCurriculum, recordCurriculumRequest, offeredLibrary, teacherOptionLists,
 } = require("./curriculum-routes");
+const {
+  importMaxBytes, importMinTextChars, importFileKind, isImageKind, importImageUrl, extractImportText, parseAiJsonReply,
+} = require("./document-import");
+const { learnerImportSystemPrompt, normalizeImportedLearner } = require("./learner-import");
+const { teacherCvOptions, teacherCvSystemPrompt, normalizeImportedTeacherCv } = require("./teacher-cv-import");
 const { registerLearningRoutes, setupLearning } = require("./curriculum-learning-routes");
 const { registerMaterialRoutes, setupMaterials } = require("./materials-routes");
+const { registerHomeTeachingRoutes, setupHomeTeaching, homePermissionAllows } = require("./home-teaching-routes");
 const { normalizeAdminApplicationInput } = require("./admin-application-validation");
 const { normalizeSuperAdminBootstrapInput } = require("./super-admin-bootstrap-validation");
 const { calculateAge, normalizeDateOfBirth, normalizeStudentProfile } = require("./student-profile-validation");
@@ -355,6 +361,13 @@ const notificationSendLimiter = rateLimit({
 const syllabusUploadLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
   limit: 10,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+});
+// Import from document (child details) and Import profile from CV share this limit.
+const documentImportLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 20,
   standardHeaders: "draft-7",
   legacyHeaders: false,
 });
@@ -1291,7 +1304,6 @@ CREATE TABLE IF NOT EXISTS uploads (
   stored_name TEXT NOT NULL,
   mime_type TEXT NOT NULL,
   size_bytes INTEGER NOT NULL,
-  scan_status TEXT NOT NULL DEFAULT 'unscanned',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE uploads ALTER COLUMN size_bytes TYPE BIGINT;
@@ -1692,7 +1704,6 @@ CREATE TABLE IF NOT EXISTS super_admin_bootstrap_applications (
   profile_photo_original_name TEXT NOT NULL,
   profile_photo_mime_type TEXT NOT NULL,
   profile_photo_size_bytes INTEGER NOT NULL,
-  profile_photo_scan_status TEXT NOT NULL CHECK (profile_photo_scan_status IN ('clean','unscanned')),
   code_hash TEXT NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
@@ -1817,7 +1828,7 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
     ALTER TABLE educator_applications ALTER COLUMN qualification_upload_id DROP NOT NULL;
     ALTER TABLE educator_applications ADD COLUMN IF NOT EXISTS educator_id_upload_id INTEGER REFERENCES uploads(id);
     ALTER TABLE uploads ADD COLUMN IF NOT EXISTS tenant_id INTEGER NOT NULL DEFAULT 1;
-    ALTER TABLE uploads ADD COLUMN IF NOT EXISTS scan_status TEXT NOT NULL DEFAULT 'unscanned';
+    ALTER TABLE uploads DROP COLUMN IF EXISTS scan_status;
     UPDATE invoices i SET tenant_id=u.tenant_id
     FROM users u WHERE i.user_id=u.id AND i.tenant_id IS DISTINCT FROM u.tenant_id;
     INSERT INTO tenants(id,name)
@@ -2034,18 +2045,11 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
     ALTER TABLE exam_attempts ADD COLUMN IF NOT EXISTS submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
     ALTER TABLE tutor_messages ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'legacy';
     ALTER TABLE super_admin_bootstrap_applications
-      DROP CONSTRAINT IF EXISTS super_admin_bootstrap_applications_profile_photo_scan_status_check;
-    ALTER TABLE super_admin_bootstrap_applications
-      DROP CONSTRAINT IF EXISTS super_admin_bootstrap_photo_scan_status_check;
-    ALTER TABLE super_admin_bootstrap_applications
-      ADD CONSTRAINT super_admin_bootstrap_photo_scan_status_check
-      CHECK (profile_photo_scan_status IN ('clean','unscanned'));
-    ALTER TABLE super_admin_bootstrap_applications
       ALTER COLUMN profile_photo_stored_name DROP NOT NULL,
       ALTER COLUMN profile_photo_original_name DROP NOT NULL,
       ALTER COLUMN profile_photo_mime_type DROP NOT NULL,
-      ALTER COLUMN profile_photo_size_bytes DROP NOT NULL,
-      ALTER COLUMN profile_photo_scan_status DROP NOT NULL;
+      ALTER COLUMN profile_photo_size_bytes DROP NOT NULL;
+    ALTER TABLE super_admin_bootstrap_applications DROP COLUMN IF EXISTS profile_photo_scan_status;
     ALTER TABLE admin_applications
       ALTER COLUMN profile_photo_upload_id DROP NOT NULL,
       ALTER COLUMN identity_document_upload_id DROP NOT NULL,
@@ -2566,6 +2570,27 @@ app.put("/api/teacher/public-profile", authenticate, requireRole("teacher", "tut
   });
 });
 
+// Import profile from CV: returns profile values from the teacher's CV for the
+// "Complete your profile" form. Nothing is saved and the file is not stored;
+// the teacher checks the form and saves it.
+app.post("/api/teacher/public-profile/import-cv", authenticate, requireRole("teacher", "tutor"), documentImportLimiter, async (req, res) => {
+  const options = teacherCvOptions(await teacherOptionLists(pool));
+  const read = await readUploadedDocumentWithAi(req, res, {
+    systemPrompt: teacherCvSystemPrompt(options),
+    imageInstruction: "Read this photo of a teacher's CV.",
+    label: "CV",
+  });
+  if (!read) return;
+  const result = normalizeImportedTeacherCv(read.parsed, { options });
+  await audit(req, "teacher.public_profile.import_cv", "user", String(req.user.id), {
+    fileKind: read.kind, sectionsFound: result.found.length,
+  });
+  if (!result.found.length) {
+    return res.status(422).json({ error: "No teaching details were found in this file. Check it's your CV, or fill in the form yourself." });
+  }
+  res.json(result);
+});
+
 app.post("/api/teacher/public-profile/publish", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
   if (req.user.is_demo) return res.status(403).json({ error: "Demo accounts cannot publish a teacher profile." });
   if (typeof req.body?.published !== "boolean") return res.status(400).json({ error: "Choose publish or unpublish." });
@@ -3051,6 +3076,9 @@ async function familyMessagingAccess(user, teacherId) {
   const isConnected = connected.rowCount > 0;
   if (user.role === "student" && !isConnected) {
     return { status: 403, error: "You can message a teacher after your parent connects you. Use \"Ask my parent\"." };
+  }
+  if (user.role === "student" && !await homePermissionAllows(pool, user.id, "teacherMessaging")) {
+    return { status: 403, error: "Your parent has turned off messages with teachers for your account." };
   }
   if (!isConnected && !teacher.rows[0].published) return { status: 404, error: "This teacher is not available." };
   return { teacher: teacher.rows[0], connected: isConnected };
@@ -3585,6 +3613,9 @@ async function chatSendState(chat, user) {
     return { canSend: false, blockedByMe: block.byMe, reason: block.byMe ? `You blocked ${chat.otherName}. Unblock to send messages.` : "You can't reply to this chat." };
   }
   if (conversation.status === "declined") return { canSend: false, reason: "This teacher is not accepting messages from you." };
+  if (conversation.family_role === "student" && !await homePermissionAllows(pool, conversation.family_id, "teacherMessaging")) {
+    return { canSend: false, reason: role === "family" ? "Your parent has turned off messages with teachers for your account." : "The learner's parent has turned off messages with teachers for now." };
+  }
   if (role === "family" && conversation.family_role === "student") {
     const access = await familyMessagingAccess(user, conversation.teacher_id);
     if (access.error) return { canSend: false, reason: access.error };
@@ -3978,8 +4009,8 @@ app.post("/api/chats/:conversationId/media", authenticate, requireRole("parent",
   let upload;
   try {
     upload = await pool.query(
-      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-       VALUES ($1,$2,$3,$4,$5,$6,'unscanned') RETURNING id`,
+      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
       [req.user.id, req.user.tenant_id, name, file.storedName, detected.mimeType, file.sizeBytes],
     );
   } catch (error) {
@@ -4008,7 +4039,7 @@ app.get("/api/chat-media/:messageId", authenticate, async (req, res, next) => {
   if (!isUuid(req.params.messageId)) return res.status(400).json({ error: "Invalid file." });
   const found = await pool.query(
     `SELECT m.conversation_id,up.stored_name,up.mime_type,up.original_name FROM conversation_messages m JOIN uploads up ON up.id=m.upload_id
-     WHERE m.id=$1 AND m.deleted_at IS NULL AND up.scan_status IN ('clean','unscanned')`,
+     WHERE m.id=$1 AND m.deleted_at IS NULL`,
     [req.params.messageId],
   );
   if (!found.rowCount) return res.status(404).json({ error: "File not found." });
@@ -5494,7 +5525,7 @@ app.post("/api/auth/account-applications", async (req, res) => {
     email,
     role: "parent",
     delivery,
-    message: "Enter the email verification code shown in your email or, during local development, in the server terminal.",
+    message: "Enter the verification code we sent to your email.",
   });
 });
 
@@ -6170,9 +6201,9 @@ app.get("/api/admin-applications", authenticate, requireRole("system"), requireR
               authorization.original_name AS authorization_document_name
        FROM admin_applications a
        JOIN users u ON u.id=a.user_id
-       LEFT JOIN uploads photo ON photo.id=a.profile_photo_upload_id AND photo.scan_status IN ('clean','unscanned')
-       LEFT JOIN uploads identity ON identity.id=a.identity_document_upload_id AND identity.scan_status='clean'
-       LEFT JOIN uploads authorization ON authorization.id=a.authorization_document_upload_id AND authorization.scan_status='clean'
+       LEFT JOIN uploads photo ON photo.id=a.profile_photo_upload_id
+       LEFT JOIN uploads identity ON identity.id=a.identity_document_upload_id
+       LEFT JOIN uploads authorization ON authorization.id=a.authorization_document_upload_id
        WHERE a.status<>'pending_verification'
        ORDER BY CASE WHEN a.status='pending_review' THEN 0 ELSE 1 END,a.created_at DESC
        LIMIT 200`,
@@ -6284,19 +6315,14 @@ app.patch("/api/admin-applications/:applicationId", authenticate, requireRole("s
 async function downloadAdminApplicationDocument(req, res, next, uploadColumn) {
   if (req.user.role !== "system") return res.status(403).json({ error: "Super Admin access required." });
   if (!isUuid(req.params.applicationId)) return res.status(400).json({ error: "Invalid admin application." });
-  const scanStatusFilter = uploadColumn === "profile_photo_upload_id"
-    ? "IN ('clean','unscanned')"
-    : "= 'clean'";
   const result = await pool.query(
     `SELECT f.stored_name,f.original_name
      FROM admin_applications a JOIN uploads f ON f.id=a.${uploadColumn}
-     WHERE a.id=$1 AND f.scan_status ${scanStatusFilter}`,
+     WHERE a.id=$1`,
     [req.params.applicationId],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Admin application document not found." });
-  res.download(path.join(uploadDirectory, result.rows[0].stored_name), result.rows[0].original_name, (error) => {
-    if (error) next(error);
-  });
+  sendAttachment(res, next, result.rows[0].stored_name, result.rows[0].original_name);
 }
 
 app.get("/api/admin-applications/:applicationId/profile-photo", authenticate, requireRole("system"), requireRealSuperAdmin, (req, res, next) => {
@@ -6338,7 +6364,7 @@ app.post("/api/auth/educator-applications", async (req, res) => {
         email: pending.email,
         role: pending.role,
         existing: true,
-        message: "An email verification is already pending for this address. Enter the code or resend it to the server terminal.",
+        message: "An email verification is already pending for this address. Enter the code we sent, or use Resend to get a new one.",
       });
     }
     return res.status(409).json({ error: "An account with this email already exists." });
@@ -6393,7 +6419,7 @@ app.post("/api/auth/educator-applications", async (req, res) => {
           email: pending.rows[0].email,
           role: pending.rows[0].role,
           existing: true,
-          message: "An email verification is already pending for this address. Enter the code or resend it to the server terminal.",
+          message: "An email verification is already pending for this address. Enter the code we sent, or use Resend to get a new one.",
         });
       }
       return res.status(409).json({ error: "An account with this email already exists." });
@@ -7659,7 +7685,8 @@ app.post("/api/auth/forgot", async (req, res) => {
   const isLoopbackRequest = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)
     || req.socket.remoteAddress?.startsWith("127.");
   if (!process.env.SMTP_HOST && (!isLoopbackRequest || isProduction)) {
-    return res.status(503).json({ error: "Password recovery email is unavailable. Configure SMTP for this server." });
+    console.error("[password-reset] SMTP_HOST is not set, so reset emails can't be sent.");
+    return res.status(503).json({ error: "Password reset by email isn't available right now. Please try again later." });
   }
   const result = await pool.query("SELECT id,email,name FROM users WHERE email=$1 AND is_demo=false AND is_active=true", [email]);
   let localResetToken;
@@ -7680,7 +7707,7 @@ app.post("/api/auth/forgot", async (req, res) => {
     }
   }
   res.json({
-    message: "If a local account exists, password reset instructions have been sent.",
+    message: "If an account exists for this email, we've sent a password reset code.",
     ...(localResetToken ? { localResetToken } : {}),
   });
 });
@@ -8213,8 +8240,8 @@ async function replaceProfilePhoto(req, res, next, targetUserId, auditAction) {
       if (!current.rowCount) throw Object.assign(new Error("Account not found."), { code: "PROFILE_PHOTO_NO_USER" });
       previousUploadId = current.rows[0].profile_photo_upload_id;
       const saved = await client.query(
-        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-         VALUES ($1,$2,$3,$4,$5,$6,'unscanned') RETURNING id`,
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
         [targetUserId, req.user.tenant_id, `profile-photo.${detectedType.split("/")[1]}`, storedName, detectedType, sizeBytes],
       );
       uploadId = saved.rows[0].id;
@@ -8321,7 +8348,7 @@ async function removeProfilePhoto(req, res, targetUserId, auditAction) {
 async function sendProfilePhoto(res, next, userId, tenantId) {
   const result = await pool.query(
     `SELECT up.stored_name,up.mime_type FROM users u JOIN uploads up ON up.id=u.profile_photo_upload_id
-     WHERE u.id=$1 AND u.tenant_id=$2 AND up.scan_status IN ('clean','unscanned')`,
+     WHERE u.id=$1 AND u.tenant_id=$2`,
     [userId, tenantId],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Profile photo not found." });
@@ -8395,7 +8422,8 @@ async function sendEmailChangeCode(req, res, newEmail) {
     return res.status(429).json({ error: "Wait 30 seconds before requesting another code." });
   }
   if (isProduction && !process.env.SMTP_HOST) {
-    return res.status(503).json({ error: "Email verification is unavailable. Configure SMTP for this server." });
+    console.error("[email-change] SMTP_HOST is not set, so verification emails can't be sent.");
+    return res.status(503).json({ error: "Email verification isn't available right now. Please try again later." });
   }
   const code = createEducatorOtp();
   await pool.query(
@@ -9150,11 +9178,12 @@ app.get("/api/home-school/family-records", authenticate, requireRole("parent", "
             COALESCE((
               SELECT jsonb_agg(jsonb_build_object(
                 'id',f.upload_id,'name',u.original_name,'sizeBytes',u.size_bytes,
-                'mimeType',u.mime_type,'downloadUrl',
+                'mimeType',u.mime_type,'uploadedBy',uploader.name,'downloadUrl',
                 '/api/home-school/family-records/'||r.id||'/files/'||f.upload_id
-              ) ORDER BY u.original_name)
+              ) ORDER BY u.created_at,u.id)
               FROM home_school_family_record_files f
-              JOIN uploads u ON u.id=f.upload_id AND u.scan_status='clean'
+              JOIN uploads u ON u.id=f.upload_id
+              LEFT JOIN users uploader ON uploader.id=u.user_id
               WHERE f.record_id=r.id AND u.tenant_id=r.tenant_id
             ),'[]'::jsonb) AS files,
             COALESCE((
@@ -9614,8 +9643,8 @@ app.post("/api/home-school/family-records/:recordId/messages", authenticate, req
   res.status(201).json({ message: saved.message, status: saved.status });
 });
 
-app.get("/api/home-school/family-records/:recordId/files/:uploadId", authenticate, requireRole("parent", "teacher", "tutor", "admin", "system"), async (req, res, next) => {
-  if (!isUuid(req.params.recordId) || !Number.isInteger(Number(req.params.uploadId))) {
+app.get("/api/home-school/family-records/:recordId/files/:uploadId", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin", "system"), async (req, res, next) => {
+  if (!isUuid(req.params.recordId) || !/^\d+$/.test(req.params.uploadId)) {
     return res.status(400).json({ error: "A valid record and file are required." });
   }
   const record = await canReadHomeFamilyRecord(req, req.params.recordId);
@@ -9623,14 +9652,69 @@ app.get("/api/home-school/family-records/:recordId/files/:uploadId", authenticat
   const file = await pool.query(
     `SELECT u.stored_name,u.original_name
      FROM home_school_family_record_files f
-     JOIN uploads u ON u.id=f.upload_id AND u.tenant_id=$3 AND u.scan_status='clean'
+     JOIN uploads u ON u.id=f.upload_id AND u.tenant_id=$3
      WHERE f.record_id=$1 AND f.upload_id=$2`,
     [req.params.recordId, Number(req.params.uploadId), req.user.tenant_id],
   );
-  if (!file.rowCount) return res.status(404).json({ error: "Scanned attachment was not found." });
-  res.download(path.join(uploadDirectory, file.rows[0].stored_name), file.rows[0].original_name, (error) => {
-    if (error && !res.headersSent) next(error);
+  if (!file.rowCount) return res.status(404).json({ error: "Attachment not found." });
+  sendAttachment(res, next, file.rows[0].stored_name, file.rows[0].original_name);
+});
+
+// Family-record attachments follow the support-request rules: PDF, PNG, JPG or WebP (checked from the
+// file's bytes in receiveAttachment), up to 5 MB each and 5 per record, always sent as a forced download.
+// Anyone who can read an open record (the same people who can reply in its thread) can add files.
+const familyRecordAttachmentMaxBytes = 5 * 1024 * 1024;
+const familyRecordAttachmentMaxFiles = 5;
+
+app.post("/api/home-school/family-records/:recordId/files", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin", "system"), attachmentUploadLimiter, async (req, res) => {
+  if (!isUuid(req.params.recordId)) return res.status(400).json({ error: "A valid family record is required." });
+  const fileCount = (recordId, db = pool) => db.query(
+    "SELECT COUNT(*)::int AS count FROM home_school_family_record_files WHERE record_id=$1",
+    [recordId],
+  );
+  const notOpen = "Open family record not found in your authorized workspace.";
+  const tooMany = `A family record can have up to ${familyRecordAttachmentMaxFiles} files.`;
+  const record = await canReadHomeFamilyRecord(req, req.params.recordId);
+  if (!record || ["closed", "finalized"].includes(record.status)) return res.status(404).json({ error: notOpen });
+  if ((await fileCount(record.id)).rows[0].count >= familyRecordAttachmentMaxFiles) {
+    return res.status(409).json({ error: tooMany });
+  }
+  const received = await receiveAttachment(req, familyRecordAttachmentMaxBytes);
+  const client = await pool.connect();
+  let uploadId;
+  try {
+    await client.query("BEGIN");
+    const locked = await canReadHomeFamilyRecord(req, record.id, client, true);
+    if (!locked || ["closed", "finalized"].includes(locked.status)) {
+      throw Object.assign(new Error(notOpen), { status: 404 });
+    }
+    if ((await fileCount(record.id, client)).rows[0].count >= familyRecordAttachmentMaxFiles) {
+      throw Object.assign(new Error(tooMany), { status: 409 });
+    }
+    const saved = await client.query(
+      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+      [req.user.id, req.user.tenant_id, received.originalName, received.storedName, received.mimeType, received.sizeBytes],
+    );
+    uploadId = saved.rows[0].id;
+    await client.query(
+      "INSERT INTO home_school_family_record_files(record_id,upload_id) VALUES ($1,$2)",
+      [record.id, uploadId],
+    );
+    await client.query("UPDATE home_school_family_records SET updated_at=NOW() WHERE id=$1", [record.id]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    await fs.promises.unlink(received.storedPath).catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "home_school.family_record.file_upload", "home_school_family_record", record.id, {
+    uploadId, sizeBytes: received.sizeBytes, mimeType: received.mimeType,
   });
+  broadcast({ type: "home-family-record-updated", tenantId: req.user.tenant_id });
+  res.status(201).json({ file: { id: uploadId, name: received.originalName } });
 });
 
 app.get("/api/family/insights", authenticate, requireRole("parent"), async (req, res) => {
@@ -9814,7 +9898,7 @@ async function getGlobalStudentLeaderboard(db, currentUserId = null) {
               ),0)::bigint AS weekly_xp,
               EXISTS (
                 SELECT 1 FROM uploads photo
-                WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status IN ('clean','unscanned')
+                WHERE photo.id=u.profile_photo_upload_id
               ) AS has_photo,
               ROW_NUMBER() OVER (ORDER BY a.xp DESC,u.id)::integer AS position
        FROM student_reward_accounts a
@@ -10193,7 +10277,7 @@ app.get("/api/family/leaderboard-consent", authenticate, requireRole("parent"), 
             COALESCE(a.leaderboard_display_name,'') AS display_name,
             EXISTS (
               SELECT 1 FROM uploads photo
-              WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status IN ('clean','unscanned')
+              WHERE photo.id=u.profile_photo_upload_id
             ) AS has_profile_photo
      FROM family_links f
      JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id AND u.role='student'
@@ -11112,6 +11196,13 @@ app.post("/api/live/classes/:classId/recordings", authenticate, requireRole("tea
     );
     const learnerIds = active.rows.map((row) => Number(row.user_id))
       .filter((userId) => userId !== Number(req.user.id));
+    // Teach → Permissions: a parent can say "no recordings" for their child.
+    for (const learnerId of learnerIds) {
+      if (!await homePermissionAllows(pool, learnerId, "liveRecording")) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "A learner in this class isn't allowed to be recorded (their parent turned recordings off)." });
+      }
+    }
     const guardians = learnerIds.length ? await client.query(
       `SELECT DISTINCT guardian_id AS user_id FROM family_links
        WHERE tenant_id=$1 AND learner_id=ANY($2::int[]) AND revoked_at IS NULL`,
@@ -12557,6 +12648,15 @@ registerLearningRoutes(app, {
   canAccessFamilyLearner: (req, learnerId) => canAccessFamilyLearner(req, learnerId),
 });
 registerMaterialRoutes(app, { pool, authenticate, requireRole, audit, broadcast, rateLimit, uploadDirectory });
+registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
+
+// Teach → Permissions: a parent can turn off the AI tutor for their child.
+async function requireHomeAiAllowed(req, res, next) {
+  if (req.user?.role === "student" && !await homePermissionAllows(pool, req.user.id, "aiTutor")) {
+    return res.status(403).json({ error: "Your parent has turned off the AI tutor for your account." });
+  }
+  next();
+}
 
 app.get("/api/academy/curricula", authenticate, requireRole("content", "admin", "system"), async (req, res) => {
   const result = await pool.query(
@@ -12633,15 +12733,11 @@ app.get("/api/academy/curricula/:curriculumId/source", authenticate, requireRole
     `SELECT upload.original_name,upload.stored_name,upload.mime_type
      FROM curriculum_catalog_entries entry
      JOIN uploads upload ON upload.id=entry.source_upload_id
-     WHERE entry.id=$1 AND entry.tenant_id=$2 AND upload.scan_status='clean'`,
+     WHERE entry.id=$1 AND entry.tenant_id=$2`,
     [req.params.curriculumId, req.user.tenant_id],
   );
-  if (!result.rowCount) return res.status(404).json({ error: "No scanned source document is available for this curriculum entry." });
-  res.set("X-Content-Type-Options", "nosniff");
-  res.set("Cache-Control", "private, no-store");
-  res.download(path.join(uploadDirectory, path.basename(result.rows[0].stored_name)), result.rows[0].original_name, (error) => {
-    if (error && !res.headersSent) next(error);
-  });
+  if (!result.rowCount) return res.status(404).json({ error: "No source document is available for this curriculum entry." });
+  sendAttachment(res, next, result.rows[0].stored_name, result.rows[0].original_name);
 });
 
 app.post(
@@ -14232,7 +14328,8 @@ app.post(
   },
 );
 
-app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requireRole("teacher", "tutor", "admin", "system"), async (req, res) => {
+// Parents review work they set (Teach, or lesson-plan homework) for their own linked children.
+app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requireRole("teacher", "tutor", "parent", "admin", "system"), async (req, res) => {
   const { submissionId } = req.params;
   const decision = learningText(req.body.decision, 20);
   const feedback = learningText(req.body.feedback, 2000);
@@ -14297,6 +14394,16 @@ app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requi
         return res.status(404).json({ error: "Submitted work not found in your assigned courses." });
       }
     }
+    if (req.user.role === "parent") {
+      const linked = await client.query(
+        "SELECT 1 FROM family_links WHERE guardian_id=$1 AND learner_id=$2 AND revoked_at IS NULL",
+        [req.user.id, submission.learner_id],
+      );
+      if (!linked.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ error: "Submitted work not found in your assigned courses." });
+      }
+    }
     reviewed = await client.query(
       `UPDATE schoolwork_submissions
        SET status=$1,score=$2,rubric_scores=$3::jsonb,feedback=$4,reviewed_by=$5,reviewed_at=NOW()
@@ -14336,7 +14443,7 @@ app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requi
        ) targets
        RETURNING id,user_id,title,body,read_at,created_at`,
       [submission.learner_id, decision === "graded" ? "Schoolwork reviewed" : "Schoolwork revision requested",
-        `${submission.title} has educator feedback.`, req.user.tenant_id],
+        `${submission.title} has ${req.user.role === "parent" ? "feedback" : "educator feedback"}.`, req.user.tenant_id],
     );
     await client.query("COMMIT");
     await audit(req, "schoolwork.submission.review", "schoolwork_submission", submissionId, { decision, score });
@@ -14399,8 +14506,8 @@ app.post(
       const stillBlocked = checkSubmission(current.rows[0]);
       if (stillBlocked) throw Object.assign(new Error(stillBlocked[1]), { status: stillBlocked[0] });
       const saved = await client.query(
-        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-         VALUES ($1,$2,$3,$4,$5,$6,'unscanned') RETURNING id`,
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
         [req.user.id, req.user.tenant_id, received.originalName, received.storedName, received.mimeType, received.sizeBytes],
       );
       uploadId = saved.rows[0].id;
@@ -14434,7 +14541,7 @@ app.get("/api/schoolwork/submissions/:submissionId/files/:uploadId", authenticat
      JOIN uploads file ON file.id=sf.upload_id
      JOIN schoolwork_submissions s ON s.id=sf.submission_id
      JOIN schoolwork_items i ON i.id=s.item_id AND i.tenant_id=file.tenant_id
-     WHERE s.id=$1 AND file.id=$2 AND i.tenant_id=$3 AND file.scan_status IN ('clean','unscanned')
+     WHERE s.id=$1 AND file.id=$2 AND i.tenant_id=$3
        AND (
          s.learner_id=$4
          OR ($5='parent' AND EXISTS (
@@ -14655,7 +14762,7 @@ app.get("/api/ai/conversations/:conversationId", authenticate, async (req, res) 
 });
 
 // Create a chat with its first message; the AI reply is saved with it.
-app.post("/api/ai/conversations", authenticate, async (req, res) => {
+app.post("/api/ai/conversations", authenticate, requireHomeAiAllowed, async (req, res) => {
   const message = learningText(req.body.message, 4000);
   const agent = learningText(req.body.agent, 40) || (req.user.role === "parent" ? "parent_assistant" : "personal_tutor");
   const subject = learningText(req.body.subject, 80) || (req.user.role === "parent" ? "Parent support" : "General learning");
@@ -14720,7 +14827,7 @@ app.delete("/api/ai/conversations/:conversationId", authenticate, async (req, re
   res.status(204).end();
 });
 
-app.post("/api/ai/conversations/:conversationId/messages", authenticate, async (req, res) => {
+app.post("/api/ai/conversations/:conversationId/messages", authenticate, requireHomeAiAllowed, async (req, res) => {
   const conversation = await findAiConversation(req, req.params.conversationId);
   if (!conversation) return res.status(404).json({ error: "Chat not found." });
   const message = learningText(req.body.message, 4000);
@@ -14735,7 +14842,7 @@ app.post("/api/ai/conversations/:conversationId/messages", authenticate, async (
 });
 
 // Replace the last AI reply with a new one.
-app.post("/api/ai/conversations/:conversationId/regenerate", authenticate, async (req, res) => {
+app.post("/api/ai/conversations/:conversationId/regenerate", authenticate, requireHomeAiAllowed, async (req, res) => {
   const conversation = await findAiConversation(req, req.params.conversationId);
   if (!conversation) return res.status(404).json({ error: "Chat not found." });
   const history = await aiConversationMessages(conversation.id);
@@ -14796,7 +14903,7 @@ app.put("/api/ai/conversations/:conversationId/messages/:messageId/rating", auth
   res.json({ message: result.rows[0] });
 });
 
-app.post("/api/ai/assistant", authenticate, async (req, res) => {
+app.post("/api/ai/assistant", authenticate, requireHomeAiAllowed, async (req, res) => {
   const prompt = learningText(req.body.prompt, 2000);
   const subject = learningText(req.body.subject, 80) || "general learning";
   const style = learningText(req.body.style, 80) || "Explain a concept";
@@ -14820,7 +14927,7 @@ app.post("/api/ai/assistant", authenticate, async (req, res) => {
   res.status(201).json({ interaction, provider: getAiConfiguration().provider });
 });
 
-app.post("/api/ai/agents", authenticate, async (req, res) => {
+app.post("/api/ai/agents", authenticate, requireHomeAiAllowed, async (req, res) => {
   const agent = learningText(req.body.agent, 40);
   const prompt = learningText(req.body.prompt, 2000);
   const subject = learningText(req.body.subject, 80) || "general learning";
@@ -14933,7 +15040,7 @@ app.get("/api/tutor/messages", authenticate, async (req, res) => {
   res.json({ messages: result.rows });
 });
 
-app.post("/api/tutor/messages", authenticate, async (req, res) => {
+app.post("/api/tutor/messages", authenticate, requireHomeAiAllowed, async (req, res) => {
   const message = learningText(req.body.message, 2000);
   if (!message) return res.status(400).json({ error: "Message is required." });
   const subject = learningText(req.body.subject, 80) || "general learning";
@@ -15624,6 +15731,91 @@ async function studentProfileFromChoice(req, input = req.body) {
   return { profile, request: checked.request };
 }
 
+// Reads an upload into memory, up to maxBytes. Returns null when it is larger;
+// the rest is still drained so the error response can be sent.
+async function readLimitedRequestBody(req, maxBytes) {
+  const declared = Number(req.headers["content-length"]);
+  const chunks = [];
+  let size = 0;
+  let tooLarge = Number.isFinite(declared) && declared > maxBytes;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBytes) tooLarge = true;
+    if (!tooLarge) chunks.push(chunk);
+  }
+  return tooLarge ? null : Buffer.concat(chunks);
+}
+
+// Reads an uploaded document (body: the file; X-Original-Name: its name) and
+// asks the AI for a JSON reply about it. Returns { parsed, kind }, or null
+// after sending an error response. The file stays in memory and is not stored.
+async function readUploadedDocumentWithAi(req, res, { systemPrompt, imageInstruction, label }) {
+  let originalName = "";
+  try {
+    originalName = decodeURIComponent(String(req.headers["x-original-name"] || ""));
+  } catch {
+    res.status(400).json({ error: "The filename is invalid." });
+    return null;
+  }
+  originalName = originalName.replace(/\\/g, "/").split("/").pop().replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 180);
+  const buffer = await readLimitedRequestBody(req, importMaxBytes);
+  if (!buffer) {
+    res.status(413).json({ error: "The file is larger than 5 MB. Upload a smaller copy or a photo of the main page." });
+    return null;
+  }
+  const file = importFileKind(buffer, originalName);
+  if (file.error) {
+    res.status(415).json({ error: file.error });
+    return null;
+  }
+  let content;
+  if (isImageKind(file.kind)) {
+    content = [
+      { type: "text", text: imageInstruction },
+      { type: "image_url", image_url: { url: importImageUrl(buffer, file.kind) } },
+    ];
+  } else {
+    const text = await extractImportText(buffer, file.kind);
+    if (text.replace(/\s/g, "").length < importMinTextChars) {
+      res.status(422).json({
+        error: file.kind === "pdf"
+          ? "This PDF looks like a scan with no readable text. Take a photo or screenshot of the page and upload it as JPG or PNG."
+          : "This Word file has almost no text to read.",
+      });
+      return null;
+    }
+    content = `${label} text:\n"""\n${text}\n"""`;
+  }
+  const reply = await requestAiCompletion(systemPrompt, [{ role: "user", content }], {
+    json: true, temperature: 0, maxTokens: 2000, maxChars: 12000,
+  });
+  const parsed = parseAiJsonReply(reply);
+  if (!parsed) throw new AIProviderError("The AI couldn't read details from this document. Try again, or fill in the form yourself.");
+  return { parsed, kind: file.kind };
+}
+
+// Import from document: reads a report card, certificate or child profile and
+// returns values for the "Create and link a learner account" form. Nothing is
+// created and the file is not stored; the parent checks the form and submits it.
+app.post("/api/family/learners/import-extract", authenticate, requireRole("parent"), documentImportLimiter, async (req, res) => {
+  const boards = await offeredLibrary(pool, req.user.tenant_id);
+  const read = await readUploadedDocumentWithAi(req, res, {
+    systemPrompt: learnerImportSystemPrompt(boards),
+    imageInstruction: "Read the child's details from this photo of a school document.",
+    label: "Document",
+  });
+  if (!read) return;
+  const result = normalizeImportedLearner(read.parsed, { boards });
+  // The document and the values found are not logged: only what kind of file it was.
+  await audit(req, "family.learner.import_extract", "family_learner_import", null, {
+    fileKind: read.kind, fieldsFound: result.found.length,
+  });
+  if (!result.found.length) {
+    return res.status(422).json({ error: "No learner details were found in this document. Check it's about your child, or fill in the form yourself." });
+  }
+  res.json(result);
+});
+
 app.post("/api/family/learners", authenticate, requireRole("parent"), async (req, res) => {
   const name = String(req.body.name || "").trim();
   const email = String(req.body.email || "").trim().toLowerCase();
@@ -16026,7 +16218,7 @@ app.get("/api/student/profile", authenticate, requireRole("student"), async (req
     pool.query(
       `SELECT profile,EXISTS (
          SELECT 1 FROM uploads photo
-         WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status IN ('clean','unscanned')
+         WHERE photo.id=u.profile_photo_upload_id
        ) AS has_profile_photo
        FROM family_account_applications a
        JOIN users u ON u.id=a.user_id
@@ -16409,8 +16601,8 @@ app.post("/api/family/curriculum-selections/:selectionId/syllabus", authenticate
     try {
       await client.query("BEGIN");
       const saved = await client.query(
-        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-         VALUES ($1,$2,$3,$4,'application/pdf',$5,'unscanned') RETURNING id`,
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
+         VALUES ($1,$2,$3,$4,'application/pdf',$5) RETURNING id`,
         [req.user.id, req.user.tenant_id, originalName, storedName, sizeBytes.toString()],
       );
       upload = saved.rows[0];
@@ -16459,7 +16651,7 @@ app.get("/api/family/curriculum-selections/:selectionId/syllabus", authenticate,
      FROM family_curriculum_selections selection
      JOIN uploads file ON file.id=selection.syllabus_upload_id
      WHERE selection.id=$1 AND selection.tenant_id=$2
-       AND file.tenant_id=selection.tenant_id AND file.scan_status IN ('clean','unscanned')`,
+       AND file.tenant_id=selection.tenant_id`,
     [req.params.selectionId, req.user.tenant_id],
   );
   if (!result.rowCount || !await canAccessFamilyLearner(req, result.rows[0].learner_id)) {
@@ -16626,7 +16818,7 @@ app.get("/api/student/profile/photo", authenticate, requireRole("student"), asyn
   const result = await pool.query(
     `SELECT up.stored_name,up.mime_type
      FROM users u JOIN uploads up ON up.id=u.profile_photo_upload_id
-     WHERE u.id=$1 AND u.tenant_id=$2 AND up.scan_status IN ('clean','unscanned')`,
+     WHERE u.id=$1 AND u.tenant_id=$2`,
     [req.user.id, req.user.tenant_id],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Learner photo not found." });
@@ -16644,7 +16836,7 @@ app.get("/api/family/learners/:learnerId/profile-photo", authenticate, requireRo
      JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id
      JOIN uploads up ON up.id=u.profile_photo_upload_id
      WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.learner_id=$3
-       AND f.revoked_at IS NULL AND up.scan_status IN ('clean','unscanned')`,
+       AND f.revoked_at IS NULL`,
     [req.user.tenant_id, req.user.id, learnerId],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Linked learner photo not found." });
@@ -16660,7 +16852,7 @@ app.get("/api/student-profile-certificates/:certificateId", authenticate, async 
   const result = await pool.query(
     `SELECT up.stored_name,up.original_name,up.mime_type
      FROM student_profile_certificates c
-     JOIN uploads up ON up.id=c.upload_id AND up.scan_status='clean'
+     JOIN uploads up ON up.id=c.upload_id
      WHERE c.id=$1 AND (
        c.student_id=$2
        OR EXISTS (
@@ -16686,7 +16878,7 @@ app.get("/api/student-leaderboard/:learnerId/avatar", authenticate, async (req, 
     `SELECT up.stored_name,up.mime_type
      FROM student_reward_accounts a
      JOIN users u ON u.id=a.user_id AND u.tenant_id=a.tenant_id
-     JOIN uploads up ON up.id=u.profile_photo_upload_id AND up.scan_status IN ('clean','unscanned')
+     JOIN uploads up ON up.id=u.profile_photo_upload_id
      WHERE u.id=$1 AND u.role='student' AND u.account_approval_status='approved'
        AND a.leaderboard_opt_in=true AND a.leaderboard_photo_opt_in=true
        AND a.leaderboard_consent_at IS NOT NULL`,
@@ -17001,7 +17193,7 @@ app.get("/api/support/requests", authenticate, async (req, res) => {
        COALESCE((
          SELECT jsonb_agg(jsonb_build_object('id',file.id,'name',file.original_name) ORDER BY sf.created_at)
          FROM support_request_files sf
-         JOIN uploads file ON file.id=sf.upload_id AND file.scan_status IN ('clean','unscanned')
+         JOIN uploads file ON file.id=sf.upload_id
          WHERE sf.request_id=s.id
        ),'[]'::jsonb) AS files
      FROM support_requests s
@@ -17195,8 +17387,8 @@ app.post("/api/support/requests/:requestId/files", authenticate, attachmentUploa
       throw Object.assign(new Error(tooMany), { status: 409 });
     }
     const saved = await client.query(
-      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-       VALUES ($1,$2,$3,$4,$5,$6,'unscanned') RETURNING id`,
+      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
       [req.user.id, req.user.tenant_id, received.originalName, received.storedName, received.mimeType, received.sizeBytes],
     );
     uploadId = saved.rows[0].id;
@@ -17227,7 +17419,7 @@ app.get("/api/support/requests/:requestId/files/:uploadId", authenticate, async 
   const file = await pool.query(
     `SELECT u.stored_name,u.original_name
      FROM support_request_files sf
-     JOIN uploads u ON u.id=sf.upload_id AND u.tenant_id=$3 AND u.scan_status IN ('clean','unscanned')
+     JOIN uploads u ON u.id=sf.upload_id AND u.tenant_id=$3
      WHERE sf.request_id=$1 AND sf.upload_id=$2`,
     [request.id, Number(req.params.uploadId), req.user.tenant_id],
   );
@@ -17430,10 +17622,10 @@ app.get("/api/content-intake", authenticate, requireRole("content", "admin", "sy
   const result = await pool.query(
     `SELECT i.id,i.board,i.grade,i.subject,i.chapter_edition,i.license_reference,
             i.status,i.reviewer_note,i.created_at,i.updated_at,
-            f.original_name,f.size_bytes,f.scan_status,
+            f.original_name,f.size_bytes,
             creator.name AS creator_name,reviewer.name AS reviewer_name
      FROM content_intake_items i
-     JOIN uploads f ON f.id=i.upload_id AND f.scan_status='clean'
+     JOIN uploads f ON f.id=i.upload_id
      JOIN users creator ON creator.id=i.created_by
      LEFT JOIN users reviewer ON reviewer.id=i.reviewer_id
      WHERE i.tenant_id=$1
@@ -17448,14 +17640,12 @@ app.get("/api/content-intake/:itemId/file", authenticate, requireRole("content",
   const result = await pool.query(
     `SELECT f.stored_name,f.original_name
      FROM content_intake_items i
-     JOIN uploads f ON f.id=i.upload_id AND f.scan_status='clean'
+     JOIN uploads f ON f.id=i.upload_id
      WHERE i.id=$1 AND i.tenant_id=$2`,
     [req.params.itemId, req.user.tenant_id],
   );
-  if (!result.rowCount) return res.status(404).json({ error: "Scanned content file not found in this tenant." });
-  res.download(path.join(uploadDirectory, result.rows[0].stored_name), result.rows[0].original_name, (error) => {
-    if (error && !res.headersSent) next(error);
-  });
+  if (!result.rowCount) return res.status(404).json({ error: "Content file not found in this tenant." });
+  sendAttachment(res, next, result.rows[0].stored_name, result.rows[0].original_name);
 });
 
 app.post("/api/content-intake/:itemId/review", authenticate, requireRole("content", "admin", "system"), async (req, res) => {
@@ -17491,27 +17681,6 @@ app.post("/api/content-intake/:itemId/review", authenticate, requireRole("conten
   await audit(req, "content.intake.review", "content_intake_item", req.params.itemId, { status: statuses[decision] });
   broadcast({ type: "content-intake-updated", tenantId: req.user.tenant_id });
   res.json({ item: result.rows[0], message: "Review decision saved. Approval does not publish or license content automatically." });
-});
-
-app.get("/uploads/:filename", authenticate, async (req, res, next) => {
-  const filename = String(req.params.filename || "");
-  if (!/^[a-f0-9]{32}$/i.test(filename)) return res.status(404).json({ error: "File not found." });
-  const result = await pool.query(
-    `SELECT uploads.stored_name FROM uploads
-     WHERE uploads.stored_name=$1 AND uploads.tenant_id=$2 AND uploads.scan_status='clean'
-       AND NOT EXISTS (
-         SELECT 1 FROM admin_applications a
-         WHERE uploads.id IN (
-           a.profile_photo_upload_id,a.identity_document_upload_id,a.authorization_document_upload_id
-         )
-       )
-       AND (uploads.user_id=$3 OR $4 IN ('admin','system','content','finance'))`,
-    [filename, req.user.tenant_id, req.user.id, req.user.role],
-  );
-  if (!result.rowCount) return res.status(404).json({ error: "File not found." });
-  res.sendFile(path.join(uploadDirectory, result.rows[0].stored_name), (error) => {
-    if (error) next(error);
-  });
 });
 
 app.post("/api/translate", authenticate, (req, res) => {
@@ -17987,7 +18156,8 @@ app.post("/api/notifications/send", authenticate, notificationSendLimiter, async
   try {
     if (channel === "email") {
       if (isProduction && !process.env.SMTP_HOST) {
-        throw new Error("Email delivery is unavailable. Configure SMTP for this server.");
+        console.error("[notification-delivery] SMTP_HOST is not set, so email alerts can't be sent.");
+        throw new Error("Email alerts aren't available right now.");
       }
       delivery = await providers.email.send(req.user.email, title, body);
     } else if (channel === "sms") {
@@ -18011,6 +18181,17 @@ app.post("/api/notifications/send", authenticate, notificationSendLimiter, async
     });
   }
   res.status(201).json({ notification: notification.rows[0], delivery });
+});
+
+// What the browser needs to know about this server. The "codes in terminal"
+// flags are true only in local development without email or SMS set up, so
+// the sign-up screens can show a developer note there and nowhere else.
+app.get("/api/app-info", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json({
+    emailCodesInTerminal: !isProduction && !process.env.SMTP_HOST,
+    phoneCodesInTerminal: !isProduction && !(process.env.SMS_API_URL && process.env.SMS_API_KEY),
+  });
 });
 
 app.get("/api/health", async (req, res) => {
@@ -18438,6 +18619,7 @@ async function start() {
   await convertLegacyCurriculumValues(pool);
   await setupLearning(pool);
   await setupMaterials(pool);
+  await setupHomeTeaching(pool);
   const host = process.env.HOST || (isProduction ? "0.0.0.0" : "127.0.0.1");
   void syncConnectionChats().catch((error) => console.error("[chats] start-up sync failed:", error.message));
   server.listen(port, host, () => {

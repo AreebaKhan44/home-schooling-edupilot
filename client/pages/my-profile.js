@@ -1,4 +1,4 @@
-import { icon, escapeHtml, classText } from "../utils.js";
+import { icon, escapeHtml, classText, localCodeNote } from "../utils.js";
 import { loadCurriculumOptions, curriculumPicker, pickerStateFrom, readCurriculumChoice } from "../components/curriculum-picker.js";
 import { currentApiUser } from "../session.js";
 import { epBadge, epNotice, epPage, epProgress } from "../components/ui-kit.js";
@@ -139,7 +139,7 @@ function renderEmailPanel(data) {
   const current = `<div class="ep-profile-email-current">${icon("mail")}<div><strong>${escapeHtml(user.email)}</strong><small>Used to sign in and to receive codes</small></div>${user.emailVerifiedAt ? epBadge("Verified", "green", "circle-check") : epBadge("Not verified", "orange")}</div>`;
   const body = pendingEmailChange
     ? `${current}<form class="ep-form" data-form="my-profile-email-verify">
-        ${epNotice("Check your new inbox", `We sent a 6-digit code to <strong>${escapeHtml(pendingEmailChange.newEmail)}</strong>. It expires in 10 minutes. During local development the code appears in the server terminal.`, { iconName: "mail", tone: "blue" })}
+        ${epNotice("Check your new inbox", `We sent a 6-digit code to <strong>${escapeHtml(pendingEmailChange.newEmail)}</strong>. It expires in 10 minutes.`, { iconName: "mail", tone: "blue" })}${localCodeNote("email")}
         <label class="ep-field"><span>Verification code</span><input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="6-digit code" required></label>
         ${formFooter(`<button class="ep-button ep-button-ghost" type="button" data-my-profile-action="cancel-email">Cancel</button><button class="ep-button ep-button-secondary" type="button" data-my-profile-action="resend-email">Resend code</button><button class="ep-button ep-button-primary" type="submit">Verify and change email</button>`)}
       </form>`

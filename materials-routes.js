@@ -9,7 +9,7 @@
 //  - Admins and the Super Admin publish files to a board / class / subject /
 //    chapter. The Super Admin's appear in every academy, an admin's in their own;
 //    learners on that curriculum, their parents and their teachers see them.
-// Files are not virus-scanned; the type is checked from the file's bytes.
+// The file type is checked from the file's bytes.
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -592,7 +592,7 @@ function registerMaterialRoutes(app, deps) {
   app.get("/api/materials/:id/file", ...anyone, async (req, res, next) => {
     const row = await loadMaterial(req.user, req.params.id);
     if (!row) return bad(res, "This file isn't available.", 404);
-    const upload = await pool.query("SELECT stored_name,mime_type,original_name FROM uploads WHERE id=$1 AND scan_status IN ('clean','unscanned')", [row.upload_id]);
+    const upload = await pool.query("SELECT stored_name,mime_type,original_name FROM uploads WHERE id=$1", [row.upload_id]);
     if (!upload.rowCount) return bad(res, "This file isn't available.", 404);
     return sendStored(res, next, upload.rows[0], /^(image|video|audio)\//.test(upload.rows[0].mime_type) && req.query.download !== "1");
   });
@@ -604,7 +604,7 @@ function registerMaterialRoutes(app, deps) {
     if (req.user.role === "student" && roleIn(row, req.user) === "other") return bad(res, "This file isn't available.", 404);
     const upload = await pool.query(
       `SELECT up.stored_name,up.mime_type,up.original_name FROM learning_material_versions v JOIN uploads up ON up.id=v.upload_id
-       WHERE v.id=$1 AND v.material_id=$2 AND up.scan_status IN ('clean','unscanned')`, [req.params.versionId, row.id],
+       WHERE v.id=$1 AND v.material_id=$2`, [req.params.versionId, row.id],
     );
     if (!upload.rowCount) return bad(res, "This file isn't available.", 404);
     return sendStored(res, next, upload.rows[0], false);
@@ -655,8 +655,8 @@ function registerMaterialRoutes(app, deps) {
     }
     try {
       const upload = await pool.query(
-        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-         VALUES ($1,$2,$3,$4,$5,$6,'unscanned') RETURNING id`,
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
         [req.user.id, req.user.tenant_id, name, storedName, detected.mimeType, sizeBytes],
       );
       return { uploadId: upload.rows[0].id, name };

@@ -1,5 +1,6 @@
 import { icon, escapeHtml } from "../utils.js";
-import { currentApiUser, currentApiUserId } from "../session.js";
+import { currentApiUser } from "../session.js";
+import { teacherScreenRoutes, renderTeacherScreen } from "./teacher-screens.js";
 
 // ---- app.js lines 5024-5417 ----
 export const academyOperationalRoutes = new Set([
@@ -9,16 +10,9 @@ export const academyOperationalRoutes = new Set([
 ]);
 
 export const academyOperationalTitles = {
-  "tutor-dashboard": "Tutor dashboard",
-  "tutor-roster": "Educator roster",
-  "tutor-scheduling": "Tutor class scheduling",
-  "rubric-workspace": "Educator review workspace",
-  "educator-studio": "Educator teaching studio",
   "curriculum-catalog": "Curriculum objectives",
   "question-bank": "Question bank",
   "question-editor": "Question editor",
-  "assessment-blueprint": "Assessment blueprint",
-  "assessment-studio": "Assessment studio",
   "academy-overview": "Academy overview",
   "enrollment-admin": "Enrollment administration",
   "tutor-assignments": "Tutor assignments",
@@ -65,6 +59,8 @@ export function academyReviewControls(kind, record, userId) {
 }
 
 export async function renderAcademyOperationsPage(route) {
+  // Teacher / Tutor portal screens use the new design (teacher-screens.js).
+  if (teacherScreenRoutes.has(route)) return renderTeacherScreen(route);
   const app = document.querySelector("#app");
   const title = academyOperationalTitles[route] || "Academy operations";
   const account = currentApiUser();
@@ -77,96 +73,7 @@ export async function renderAcademyOperationsPage(route) {
     let content = "";
     const role = account.role;
     const userId = account.id;
-    if (route === "educator-studio") {
-      const [rosterData, coursesData, schoolworkData] = await Promise.all([
-        window.edupilotApi.request("/api/learning/roster"),
-        window.edupilotApi.request("/api/schoolwork/courses"),
-        window.edupilotApi.request("/api/schoolwork?kind=assignment"),
-      ]);
-      const roster = rosterData.roster;
-      const courses = coursesData.courses.filter((course) => course.enrolled_learners > 0);
-      const learners = [...new Map(roster.map((learner) => [learner.learner_id, learner])).values()];
-      const courseOptions = courses.map((course) =>
-        `<option value="${escapeHtml(course.id)}">${escapeHtml(course.title)} · ${escapeHtml(course.subject)} · ${course.enrolled_learners} learner${course.enrolled_learners === 1 ? "" : "s"}</option>`,
-      ).join("");
-      const learnerOptions = learners.map((learner) =>
-        `<option value="${escapeHtml(learner.learner_id)}" data-course-id="${escapeHtml(learner.course_id)}">${escapeHtml(learner.learner_name)} · ${escapeHtml(learner.course_title)}</option>`,
-      ).join("");
-      const guardianCourseOptions = courses.map((course) =>
-        `<option value="${escapeHtml(course.id)}" ${String(course.id) === String(learners[0]?.course_id) ? "selected" : ""}>${escapeHtml(course.title)} · ${escapeHtml(course.subject)}</option>`,
-      ).join("");
-      const assignments = [...new Map(schoolworkData.items.map((item) => [item.id, item])).values()];
-      const submitted = schoolworkData.items.filter((item) => item.submission_status === "submitted");
-      const assignmentRows = assignments.map((item) => {
-        const submissionCount = schoolworkData.items.filter((row) => row.id === item.id && row.submission_id).length;
-        return `<article class="spec-record"><span class="spec-record-mark">${icon("clipboard")}</span><span class="spec-record-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.course_title)} · due ${escapeHtml(window.appShared.formatSchoolworkDate(item.due_at))} · ${submissionCount} submission${submissionCount === 1 ? "" : "s"}</small></span><a class="secondary-button" href="#assignments-hub">Open assignment hub ${icon("arrow")}</a></article>`;
-      }).join("");
-      const createAssignment = courses.length
-        ? `<section class="panel"><h2>Publish an assignment</h2><p>Publishing makes this assignment available to approved learners enrolled in the selected course and notifies linked guardians in-app.</p>
-          <form class="mock-form" data-form="schoolwork-create" data-kind="assignment"><div class="mock-fields">
-            <label class="mock-field"><span>Assigned course</span><select name="courseId" required>${courseOptions}</select></label>
-            <label class="mock-field"><span>Assignment title</span><input name="title" maxlength="180" required></label>
-            <label class="mock-field"><span>Instructions</span><textarea name="description" rows="3" maxlength="4000"></textarea></label>
-            <label class="mock-field"><span>Due date and time</span><input name="dueAt" type="datetime-local" required></label>
-            <label class="mock-field"><span>Maximum points</span><input name="maxScore" type="number" min="1" max="1000" value="100" required></label>
-            <label class="mock-field"><span>Rubric criteria · one per line as criterion | points</span><textarea name="rubricCriteria" rows="3" placeholder="Accuracy | 60&#10;Explanation | 40"></textarea><small class="field-hint">Point values must total the maximum score. Leave blank for one overall-quality criterion.</small></label>
-          </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Publish assignment</button></div></form></section>`
-        : '<section class="panel"><h2>No assigned course is ready</h2><p>Published courses assigned to you with enrolled learners will appear here before you can publish work.</p></section>';
-      const guardianMessageForm = learners.length && ["teacher", "tutor", "admin"].includes(role)
-        ? `<section class="panel"><h2>Send an in-app guardian message</h2><p>The message goes only to approved, actively linked guardians for a learner in your assigned course. No email or SMS is sent.</p>
-          <form class="mock-form" data-form="educator-guardian-message"><div class="mock-fields">
-            <label class="mock-field"><span>Learner</span><select name="learnerId" required>${learnerOptions}</select></label>
-            <label class="mock-field"><span>Course context</span><select name="courseId" data-educator-guardian-course required>${guardianCourseOptions}</select></label>
-            <label class="mock-field"><span>Message</span><textarea name="message" rows="3" maxlength="500" required></textarea></label>
-          </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Send to linked guardians</button></div></form></section>`
-        : "";
-      content = `<div class="sample-banner">${icon("shield")}<span>Roster, published assignments, submissions, and reviews below come from your assigned course records. Assignment publishing and written feedback notify learners and linked guardians in-app. Course materials are authored in the course studio; drafts require authorized publication before learners can access them.</span></div>
-        <div class="spec-stats"><article class="spec-stat-card"><strong>${learners.length}</strong><small>Assigned learners</small></article><article class="spec-stat-card"><strong>${assignments.length}</strong><small>Published assignments</small></article><article class="spec-stat-card"><strong>${submitted.length}</strong><small>Submissions awaiting review</small></article></div>
-        <section class="panel"><h2>Teaching actions</h2><div class="spec-record-actions"><a class="secondary-button" href="#study-plan">Manage connected learner study plans ${icon("arrow")}</a><a class="secondary-button" href="#academic-studio">Create course material ${icon("arrow")}</a><a class="secondary-button" href="#tutor-scheduling">Schedule a class ${icon("arrow")}</a><a class="secondary-button" href="#rubric-workspace">Review written work ${icon("arrow")}</a><a class="secondary-button" href="#marking-queue">Review assessment attempts ${icon("arrow")}</a></div></section>
-        ${createAssignment}${guardianMessageForm}
-        <section class="panel">${window.appShared.cardHeader("Assigned learner roster")}<div class="spec-record-list">${learners.map((learner) => `<article class="spec-record"><span class="spec-record-mark">${icon("users")}</span><span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${escapeHtml(learner.course_title)} · ${escapeHtml(learner.subject)} · ${escapeHtml(learner.grade)}</small></span>${academyStatusChip(learner.enrollment_status)}</article>`).join("") || '<p class="empty-state">No learners are enrolled in your assigned courses yet.</p>'}</div></section>
-        <section class="panel">${window.appShared.cardHeader("Published assignments")}<div class="spec-record-list">${assignmentRows || '<p class="empty-state">Published assignments for your courses will appear here.</p>'}</div></section>
-        <section class="panel">${window.appShared.cardHeader("Written work awaiting feedback")}<div class="schoolwork-record-list">${submitted.map((item) => window.appShared.renderSchoolworkItem(item, role)).join("") || '<p class="empty-state">No submitted assignment work is waiting for review.</p>'}</div></section>`;
-    } else if (route === "tutor-scheduling") {
-      await window.appShared.refreshLiveClasses();
-      const livePage = window.appShared.renderLiveLearningPage("live-classes");
-      content = livePage?.content ?? '<section class="panel"><h2>Unable to load class schedule</h2></section>';
-    } else if (route === "tutor-roster") {
-      const data = await window.edupilotApi.request("/api/learning/roster");
-      const groups = new Map();
-      for (const row of data.roster) {
-        if (!groups.has(row.course_id)) groups.set(row.course_id, { title: row.course_title, subject: row.subject, grade: row.grade, learners: [] });
-        groups.get(row.course_id).learners.push(row);
-      }
-      const rows = [...groups.values()].map((group) => `<section class="panel"><div class="section-heading"><div><h2>${escapeHtml(group.title)}</h2><p>${escapeHtml(group.subject)} · ${escapeHtml(group.grade)}</p></div><span class="status-chip status-complete">${group.learners.length} active learner${group.learners.length === 1 ? "" : "s"}</span></div>
-        <div class="spec-record-list">${group.learners.map((learner) => `<article class="spec-record"><span class="spec-record-mark">${icon("users")}</span><span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${escapeHtml(learner.learner_email)} · enrolled ${escapeHtml(new Date(learner.enrolled_at).toLocaleDateString())}</small></span>${academyStatusChip(learner.enrollment_status)}</article>`).join("")}</div></section>`).join("");
-      content = `<div class="sample-banner">${icon("shield")}<span>Roster entries come from approved learners with active enrollments in courses assigned to your educator account.</span></div>${rows || '<section class="panel"><h2>No assigned learners</h2><p>Approved learners appear here after enrollment in your published course.</p></section>'}`;
-    } else if (route === "tutor-dashboard") {
-      const roster = await window.edupilotApi.request("/api/learning/roster");
-      const assignments = roster.roster;
-      const courseCount = new Set(assignments.map((row) => row.course_id)).size;
-      const reviewData = ["teacher", "tutor", "admin"].includes(role)
-        ? await window.edupilotApi.request("/api/learning/reviews")
-        : { reviews: [] };
-      const schoolwork = ["teacher", "tutor", "admin"].includes(role)
-        ? await window.edupilotApi.request("/api/schoolwork?kind=assignment")
-        : { items: [] };
-      const pendingAssignments = schoolwork.items.filter((item) => item.submission_status === "submitted").length;
-      content = `<div class="sample-banner">${icon("shield")}<span>Live operational summary from assigned courses, approved enrollments, submitted work, and assessment reviews.</span></div>
-        <div class="spec-stats"><article class="spec-stat-card"><strong>${courseCount}</strong><small>Assigned courses</small></article><article class="spec-stat-card"><strong>${assignments.length}</strong><small>Active learners</small></article><article class="spec-stat-card"><strong>${reviewData.reviews.length + pendingAssignments}</strong><small>Items awaiting review</small></article></div>
-        <section class="panel"><h2>Educator actions</h2><div class="spec-record-actions"><a class="secondary-button" href="#tutor-roster">Open learner roster ${icon("arrow")}</a><a class="secondary-button" href="#tutor-scheduling">Schedule a live class ${icon("arrow")}</a><a class="secondary-button" href="#rubric-workspace">Review submitted work ${icon("arrow")}</a><a class="secondary-button" href="#marking-queue">Review assessment attempts ${icon("arrow")}</a></div></section>
-        <section class="panel"><h2>Recent course roster</h2><div class="spec-record-list">${assignments.slice(0, 8).map((row) => `<article class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(row.learner_name)}</strong><small>${escapeHtml(row.course_title)} · ${escapeHtml(row.subject)} · ${escapeHtml(row.grade)}</small></span>${academyStatusChip(row.enrollment_status)}</article>`).join("") || '<p class="empty-state">No learners are enrolled in your assigned courses yet.</p>'}</div></section>`;
-    } else if (route === "rubric-workspace") {
-      const [schoolwork, reviews] = await Promise.all([
-        window.edupilotApi.request("/api/schoolwork?kind=assignment"),
-        ["teacher", "tutor", "admin"].includes(role) ? window.edupilotApi.request("/api/learning/reviews") : Promise.resolve({ reviews: [] }),
-      ]);
-      const submitted = schoolwork.items.filter((item) => item.submission_status === "submitted");
-      content = `<div class="sample-banner">${icon("shield")}<span>Scores and feedback are written to shared schoolwork records. This workspace reviews written assignment submissions; objective assessment attempts use the linked marking queue.</span></div>
-        <section class="panel"><div class="section-heading"><h2>Written work awaiting review</h2><span class="status-chip status-progress">${submitted.length} submitted</span></div>
-          <div class="schoolwork-record-list">${submitted.map((item) => window.appShared.renderSchoolworkItem(item, role)).join("") || '<p class="empty-state">No submitted assignment work is waiting for review.</p>'}</div></section>
-        <section class="panel"><h2>Objective assessment attempts</h2><p>${reviews.reviews.length} attempts are waiting for an educator decision.</p><a class="button button-primary" href="#marking-queue">Open assessment marking queue ${icon("arrow")}</a></section>`;
-    } else if (route === "curriculum-catalog") {
+    if (route === "curriculum-catalog") {
       const [data, reviewersData, curriculumData] = await Promise.all([
         window.edupilotApi.request("/api/academy/curriculum-objectives"),
         window.edupilotApi.request("/api/academy/operations/reviewers"),
@@ -242,45 +149,6 @@ export async function renderAcademyOperationsPage(route) {
           <label class="mock-field"><span>Difficulty</span><select name="difficulty"><option value="introductory">Introductory</option><option value="standard" selected>Standard</option><option value="advanced">Advanced</option></select></label>`, "Save question draft") : '<p class="empty-state">Approve a curriculum objective before authoring a question.</p>'}</section>`;
       }
       content = `${editor}<section class="panel"><div class="section-heading"><h2>${route === "question-bank" ? "Question bank records" : "Recent questions"}</h2><a class="secondary-button" href="#${route === "question-bank" ? "question-editor" : "question-bank"}">${route === "question-bank" ? "Create question" : "Open question bank"} ${icon("arrow")}</a></div><p>Answer keys are visible only to authorized educator and content roles.</p></section>${records || '<section class="panel"><p class="empty-state">No questions have been added to this tenant’s question bank.</p></section>'}`;
-    } else if (route === "assessment-blueprint" || route === "assessment-studio") {
-      const [blueprintData, questionsData, reviewersData, coursesData] = await Promise.all([
-        window.edupilotApi.request("/api/academy/assessment-blueprints"),
-        window.edupilotApi.request("/api/academy/questions"),
-        window.edupilotApi.request("/api/academy/operations/reviewers"),
-        window.edupilotApi.request("/api/academy/operations/courses"),
-      ]);
-      const approvedQuestions = questionsData.questions.filter((question) => question.status === "approved");
-      const courses = coursesData.courses || [];
-      const reviewersDataItems = reviewersData.reviewers.filter((reviewer) => String(reviewer.id) !== String(userId));
-      const questionSelect = approvedQuestions.map((question) => `<option value="${escapeHtml(question.id)}">${escapeHtml(`${question.subject} · ${question.grade} · ${question.prompt}`)}</option>`).join("");
-      const courseSelect = courses.map((course) => `<option value="${escapeHtml(course.id)}">${escapeHtml(`${course.title} · ${course.subject} · ${course.grade}`)}</option>`).join("");
-      const createBlueprint = courses.length && approvedQuestions.length ? academyOpsForm("create-blueprint", "", `
-        <label class="mock-field"><span>Published course</span><select name="courseId" required><option value="">Choose course</option>${courseSelect}</select></label>
-        <label class="mock-field"><span>Assessment title</span><input name="title" maxlength="180" required></label>
-        <label class="mock-field"><span>Assessment type</span><select name="kind"><option value="practice">Practice</option><option value="assessment">Assessment</option></select></label>
-        <label class="mock-field"><span>Blueprint version</span><input name="version" type="number" min="1" max="1000" value="1" required></label>
-        <label class="mock-field"><span>Approved questions</span><select name="questionIds" multiple required size="6">${questionSelect}</select><small class="field-hint">Select 1–50 questions. Use Ctrl or Command to select multiple.</small></label>
-        <label class="mock-field"><span>Assign independent reviewer</span><select name="reviewerId" required>${academyOptions(reviewersDataItems, "id", (item) => `${item.name} · ${item.role}`, "Choose reviewer")}</select></label>`, "Save blueprint draft") : '<p class="empty-state">A published course, approved question, and independent reviewer are needed to create a blueprint.</p>';
-      const records = blueprintData.blueprints.map((record) => {
-        let controls = "";
-        if (["draft", "rejected"].includes(record.status) && String(record.created_by) === String(userId)) {
-          controls = academyOpsForm("submit-blueprint", record.id, "", "Submit for review");
-        } else if (record.status === "in_review" && String(record.assigned_reviewer) === String(userId)) {
-          controls = academyOpsForm("review-blueprint", record.id, `
-            <label class="mock-field"><span>Decision</span><select name="decision"><option value="approved">Approve</option><option value="rejected">Return for changes</option></select></label>
-            <label class="mock-field"><span>Review note</span><textarea name="reviewerNote" rows="2" maxlength="2000" required></textarea></label>`, "Save review");
-        } else if (record.status === "approved" && !record.assessment_id) {
-          controls = academyOpsForm("publish-blueprint", record.id, `<label class="mock-field"><span>Release note</span><input name="releaseNote" maxlength="1000" required></label>`, "Publish assessment");
-        }
-        return `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(record.course_title)} · ${escapeHtml(record.kind)} · v${record.version}</span><h2>${escapeHtml(record.title)}</h2></div>${academyStatusChip(record.status)}</div>
-          <p>${record.question_ids.length} approved question${record.question_ids.length === 1 ? "" : "s"} · authored by ${escapeHtml(record.author_name)}${record.reviewer_name ? ` · reviewer ${escapeHtml(record.reviewer_name)}` : ""}</p>
-          ${record.reviewer_note ? `<p class="field-hint">Review note: ${escapeHtml(record.reviewer_note)}</p>` : ""}
-          ${record.release_note ? `<p class="field-hint">Release note: ${escapeHtml(record.release_note)}</p>` : ""}
-          ${record.assessment_id ? `<a class="secondary-button" href="#courses">Published assessment is available in course ${icon("arrow")}</a>` : ""}
-          ${controls}</article>`;
-      }).join("");
-      content = `<section class="panel"><h2>Create assessment blueprint</h2><p>Blueprint publication creates a real learning assessment for enrolled learners. Independent review is required; release is limited to published courses.</p>${createBlueprint}</section>
-        <section class="panel"><h2>Blueprint and release workflow</h2><p>Approval is internal to this tenant and does not represent board certification.</p></section>${records || '<section class="panel"><p class="empty-state">No assessment blueprints created yet.</p></section>'}`;
     } else if (route === "academy-overview") {
       const data = await window.edupilotApi.request("/api/academy/operations/overview");
       const overview = data.overview;

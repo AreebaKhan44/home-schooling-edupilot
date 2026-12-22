@@ -162,6 +162,15 @@ export function readCurriculumChoice(container) {
   };
 }
 
+// Replaces the picker's choices, for example with values read from an
+// imported document. Returns false when the container has no picker.
+export function setCurriculumPickerState(container, state) {
+  const root = container.querySelector("[data-cp]");
+  if (!root || !state) return false;
+  redraw(root, { ...readState(root), ...state });
+  return true;
+}
+
 // Year end: the next class on the same board, all its subjects ticked.
 // Returns the new class's label, or throws a message.
 export function moveToNextClass(container) {

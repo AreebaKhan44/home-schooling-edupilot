@@ -1,4 +1,4 @@
-import { icon, escapeHtml } from "../utils.js";
+import { icon, escapeHtml, localCodeNote } from "../utils.js";
 import { epBadge, epArt, epSection, epActionCard, epNotice, epIconBadge } from "../components/ui-kit.js";
 import { renderPublicHeader, renderPublicFooter } from "../components/site-shell.js";
 
@@ -104,6 +104,7 @@ export function renderAdminApplicationVerificationStep(form, application) {
   form.innerHTML = `<h2 class="ep-section-label">${icon("mail")}<span>Verify your email</span></h2>
     <p class="ep-caption">Enter the 6-digit code sent to ${escapeHtml(application.email)}.</p>
     ${application.existing ? `<p class="ep-caption">${escapeHtml(application.message)}</p>` : ""}
+    ${localCodeNote("email")}
     <p class="ep-caption">Your application will be reviewed by the Super Admin. Email verification does not activate admin privileges.</p>
     <label><span>Email verification code</span><input name="emailCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
     <p class="form-feedback" role="status" aria-live="polite"></p>
@@ -118,7 +119,7 @@ export function renderSuperAdminBootstrapVerificationStep(form, application) {
     <p class="ep-caption">Enter the 6-digit code sent to ${escapeHtml(application.email)}.</p>
     ${application.existing ? `<p class="ep-caption">${escapeHtml(application.message)}</p>` : ""}
     ${application.delivery?.status === "failed" ? `<p class="ep-caption" role="alert">${escapeHtml(application.message)}</p>` : ""}
-    <p class="ep-caption">During local development, the code appears in the server terminal.</p>
+    ${localCodeNote("email")}
     <p class="ep-caption">Email verification creates the first global Super Admin account. After verification, you will be signed in automatically.</p>
     <label><span>Email verification code</span><input name="emailCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
     <p class="form-feedback" role="status" aria-live="polite"></p>
@@ -136,7 +137,7 @@ function renderFirstSuperAdminSignupForm() {
       <div class="ep-field-head"><label for="super-admin-bootstrap-password">Create password</label></div>
       <span class="password-input-wrap"><input id="super-admin-bootstrap-password" type="password" name="password" data-password-input minlength="12" maxlength="72" autocomplete="new-password" placeholder="At least 12 characters; 72 UTF-8 bytes max" required><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span>
     </div>
-    <p class="ep-caption">The first verified account becomes the global Super Admin. SMTP must be configured on production servers for email verification.</p>
+    <p class="ep-caption">The first verified account becomes the global Super Admin.</p>
     <label class="ep-check"><input type="checkbox" name="termsAccepted" value="true" required><span>I agree to the Terms and Privacy Policy.</span></label>
     <button class="ep-button ep-button-primary ep-button-full" type="submit">Send verification code ${icon("arrow")}</button>
     <p class="form-feedback" role="status" aria-live="polite"></p>
@@ -228,7 +229,7 @@ export function renderAuth(route) {
             <p class="form-feedback" role="status" aria-live="polite"></p>
             <button class="ep-button ep-button-primary ep-button-full" type="submit">Send reset instructions ${icon("arrow")}</button>
           </form>
-          ${epNotice("Reset links expire after 30 minutes", "Email delivery requires the local server's SMTP configuration; local-only development may display a one-time reset token.", { tone: rolePage.tone, iconName: "info" })}
+          ${epNotice("Check your email", "We'll email you a password reset code. It expires after 30 minutes.", { tone: rolePage.tone, iconName: "info" })}
         </section>
       </div>
     </main>
@@ -260,29 +261,45 @@ export function renderAuth(route) {
             </div>
             ${epArt("user-plus")}
             <ul class="ep-signin-features" aria-label="Account roles">
-              <li>${icon("people")}Parent or guardian</li>
-              <li>${icon("presentation")}Teacher</li>
-              <li>${icon("book-open")}Tutor</li>
+              <li><button type="button" data-signup-pick="parent" aria-pressed="false">${icon("people")}Parent or guardian</button></li>
+              <li><button type="button" data-signup-pick="teacher" aria-pressed="false">${icon("presentation")}Teacher</button></li>
+              <li><button type="button" data-signup-pick="tutor" aria-pressed="false">${icon("book-open")}Tutor</button></li>
               <li>${icon("shield")}Verified access</li>
             </ul>
           </section>
-          <section class="ep-card ep-signin-card" aria-labelledby="signup-heading">
+          <section class="ep-card ep-signin-card ep-signup-card" aria-labelledby="signup-heading">
             <h2 class="ep-section-label" id="signup-heading">${icon("user-plus")}<span>Create Account</span></h2>
+            <ol class="ep-steps" data-signup-steps aria-label="Sign-up steps">
+              <li class="is-current" aria-current="step"><span class="ep-step-dot">1</span><span>Your details</span></li>
+              <li><span class="ep-step-dot">2</span><span>Verify email</span></li>
+              <li><span class="ep-step-dot">3</span><span>Ready</span></li>
+            </ol>
             <form class="ep-form" data-form="signup">
-              <label><span>Account role</span><select name="role" data-signup-role required><option value="">Choose your role</option><option value="parent">Parent or guardian</option><option value="teacher">Teacher</option><option value="tutor">Tutor</option></select></label>
+              <fieldset class="ep-role-pick">
+                <legend>Account role</legend>
+                <div class="ep-role-options">
+                  <label class="ep-role-option"><input type="radio" name="role" value="parent" data-signup-role required><span class="ep-role-card">${icon("people")}<strong>Parent or guardian</strong><small>Guide your children's learning</small></span></label>
+                  <label class="ep-role-option"><input type="radio" name="role" value="teacher" data-signup-role required><span class="ep-role-card">${icon("presentation")}<strong>Teacher</strong><small>Teach classes and families</small></span></label>
+                  <label class="ep-role-option"><input type="radio" name="role" value="tutor" data-signup-role required><span class="ep-role-card">${icon("book-open")}<strong>Tutor</strong><small>Help learners one to one</small></span></label>
+                </div>
+              </fieldset>
               <label class="ep-check dual-educator-signup" hidden><input type="checkbox" name="dualEducator"><span>Enable both Teacher and Tutor workspaces<small>You can switch profiles after signing in. This grants access to both educator workspaces.</small></span></label>
+              <p class="ep-caption educator-cv-hint" hidden>${icon("sparkles")}Teachers and tutors: first verify your email. After you sign in, you can import your CV to fill in your profile automatically.</p>
               <div class="ep-fields">
                 <label><span>Your name</span><input type="text" name="name" placeholder="Your full name" autocomplete="name" required></label>
-                <label><span>Email address</span><input type="email" name="email" placeholder="you@example.com" autocomplete="email" required></label>
+                <label><span>Email address</span><input type="email" name="email" placeholder="you@example.com" autocomplete="email" required aria-describedby="signup-email-hint"><small class="ep-field-hint" id="signup-email-hint" data-hint="email" aria-live="polite"></small></label>
               </div>
               <div class="ep-fields">
                 <div class="ep-field">
                   <div class="ep-field-head"><label for="signup-password">Password</label></div>
-                  <span class="password-input-wrap"><input id="signup-password" type="password" name="password" data-password-input placeholder="At least 8 characters" autocomplete="new-password" required minlength="8" maxlength="72"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span>
+                  <span class="password-input-wrap"><input id="signup-password" type="password" name="password" data-password-input placeholder="At least 8 characters" autocomplete="new-password" required minlength="8" maxlength="72" aria-describedby="signup-password-hint"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span>
+                  <span class="ep-strength" data-strength data-level="0" hidden aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+                  <small class="ep-field-hint" id="signup-password-hint" data-hint="password" aria-live="polite"></small>
                 </div>
                 <div class="ep-field">
                   <div class="ep-field-head"><label for="signup-confirm-password">Confirm password</label></div>
-                  <span class="password-input-wrap"><input id="signup-confirm-password" type="password" name="confirmPassword" data-password-input placeholder="Re-enter your password" autocomplete="new-password" required minlength="8" maxlength="72"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span>
+                  <span class="password-input-wrap"><input id="signup-confirm-password" type="password" name="confirmPassword" data-password-input placeholder="Re-enter your password" autocomplete="new-password" required minlength="8" maxlength="72" aria-describedby="signup-confirm-hint"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span>
+                  <small class="ep-field-hint" id="signup-confirm-hint" data-hint="confirm" aria-live="polite"></small>
                 </div>
               </div>
               ${renderJoinSourceFields()}
@@ -291,7 +308,7 @@ export function renderAuth(route) {
               <p class="ep-caption">By creating an account you agree to the Terms and Privacy Policy. Everything else about you is optional and can be added later in My profile.</p>
             </form>
             <p class="ep-caption">Adding a learner? Parents create learner accounts from Child access after signing in. · Already have an account? <a href="#login">Sign in</a></p>
-            ${epNotice("Accounts are stored securely", "Accounts are saved in PostgreSQL on this server. Passwords are stored as secure hashes.", { tone: "orange", iconName: "lock" })}
+            ${epNotice("Your account is protected", "Your password is encrypted and is never shown to anyone, including EduPilot staff.", { tone: "orange", iconName: "lock" })}
           </section>
         </div>
       </main>
@@ -356,7 +373,7 @@ export function renderAuth(route) {
               <p class="form-feedback" role="status" aria-live="polite"></p>
               <button class="ep-button ep-button-primary ep-button-full" type="submit">Send reset instructions ${icon("arrow")}</button>
             </form>
-            ${epNotice("Reset tokens expire after 30 minutes", "Email delivery requires the local server's SMTP configuration; local-only development may display a one-time reset token.", { tone: "blue", iconName: "info" })}
+            ${epNotice("Check your email", "We'll email you a password reset code. It expires after 30 minutes.", { tone: "blue", iconName: "info" })}
           </section>
         </div>
       </main>

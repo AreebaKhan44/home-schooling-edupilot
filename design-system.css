@@ -2260,6 +2260,120 @@ body {
   opacity: 1;
 }
 
+/* Parent sidebar groups (app.js parentNavGroups): a heading that opens a list of links. */
+.app-shell .nav-group {
+  display: grid;
+}
+
+.app-shell .nav-group-head {
+  display: flex;
+  min-height: 40px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  border: 1px solid rgb(255 255 255 / 6%);
+  border-radius: 9px;
+  background: rgb(255 255 255 / 3%);
+  color: #d7e3f5;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+  list-style: none;
+}
+
+.app-shell .nav-group-head::-webkit-details-marker {
+  display: none;
+}
+
+.app-shell .nav-group-head > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.app-shell .nav-group-head .icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: #9db8ed;
+}
+
+.app-shell .nav-group-head .nav-group-chevron {
+  width: 15px;
+  height: 15px;
+  transition: transform 160ms ease;
+}
+
+.app-shell .nav-group[open] > .nav-group-head .nav-group-chevron {
+  transform: rotate(180deg);
+}
+
+.app-shell .nav-group-head:hover,
+.app-shell .nav-group[open] > .nav-group-head {
+  border-color: rgb(102 211 231 / 30%);
+  background: rgb(61 149 189 / 22%);
+  color: #fff;
+}
+
+.app-shell .nav-group-head.has-active .icon:first-child {
+  color: var(--ds-brand-teal);
+}
+
+.app-shell .nav-group-links {
+  display: grid;
+  gap: 4px;
+  margin-left: 18px;
+  padding: 5px 0 6px 8px;
+  border-left: 1px solid rgb(255 255 255 / 10%);
+}
+
+.app-shell .nav-group .nav-link:not(.active):not(:hover) {
+  border-color: rgb(255 255 255 / 4%);
+  background: rgb(255 255 255 / 4%);
+}
+
+.app-shell .nav-group .nav-link .icon {
+  width: 18px;
+  height: 18px;
+  color: #9db8ed;
+}
+
+.app-shell .nav-group .nav-link:nth-of-type(5n + 1):not(.active) .icon { color: var(--ds-brand-teal); }
+.app-shell .nav-group .nav-link:nth-of-type(5n + 2):not(.active) .icon { color: #60a5fa; }
+.app-shell .nav-group .nav-link:nth-of-type(5n + 3):not(.active) .icon { color: #f59e0b; }
+.app-shell .nav-group .nav-link:nth-of-type(5n + 4):not(.active) .icon { color: #a78bfa; }
+.app-shell .nav-group .nav-link:nth-of-type(5n + 5):not(.active) .icon { color: #f472b6; }
+
+.app-shell .nav-group .nav-link.active {
+  border-color: transparent;
+  background: linear-gradient(105deg, var(--ds-brand-blue), var(--ds-brand-teal));
+  box-shadow: 0 5px 16px rgb(8 22 51 / 30%);
+  color: #fff;
+}
+
+.app-shell .nav-group .nav-link.active .icon {
+  color: #fff;
+}
+
+@media (min-width: 761px) {
+  body.sidebar-collapsed .app-shell .nav-group-head {
+    width: 48px;
+    justify-content: center;
+    padding-inline: 0;
+  }
+
+  body.sidebar-collapsed .app-shell .nav-group-head > span,
+  body.sidebar-collapsed .app-shell .nav-group-head .nav-group-chevron {
+    display: none;
+  }
+
+  body.sidebar-collapsed .app-shell .nav-group-links {
+    margin-left: 0;
+    padding: 4px 0;
+    border-left: 0;
+    justify-items: center;
+  }
+}
+
 .app-shell .nav-section summary {
   min-height: 38px;
   border-color: rgb(255 255 255 / 8%);
@@ -5107,3 +5221,6 @@ body:has(.ep-site) {
 .ep-portal.ep-fullpage-state { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--ds-background); }
 .ep-fullpage-state .ep-gate { width: min(560px, 100%); }
 .ep-fullpage-state .ep-gate h1 { margin: 0; font-size: 28px; color: #153354; }
+
+/* Developer note (localCodeNote in client/utils.js): local development only. */
+.dev-note { padding: 8px 12px; border: 1px dashed #c9b26b; border-radius: 10px; background: #fffbea; color: #6b5713; }

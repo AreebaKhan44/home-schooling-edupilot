@@ -1,0 +1,45 @@
+/* Teacher / Tutor portal screens (client/pages/teacher-screens.js). */
+
+/* People: avatar in place of the record's icon mark. */
+.app-shell .ep-portal .tp-person { align-items: center; gap: 12px; }
+.app-shell .ep-portal .tp-person .ep-avatar { flex: none; width: 40px; height: 40px; font-size: 14px; }
+.app-shell .ep-portal .tp-person .ep-record-copy { flex: 1 1 160px; min-width: 0; }
+.app-shell .ep-portal .tp-person .ep-record-copy :is(strong, small) { overflow-wrap: anywhere; }
+.app-shell .ep-portal .tp-people { gap: 10px; }
+.app-shell .ep-portal .tp-course-meta { display: flex; align-items: center; gap: 6px; margin: 0 0 12px; }
+.app-shell .ep-portal .tp-course-meta .icon { width: 16px; height: 16px; }
+
+/* Action cards inside a panel. */
+.app-shell .ep-portal .tp-actions { gap: 16px; }
+
+/* Schoolwork items inside a panel body. */
+.app-shell .ep-portal .tp-schoolwork { display: grid; gap: 14px; }
+
+/* "Open marking queue" call-out. */
+.app-shell .ep-portal .tp-callout { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 20px; }
+.app-shell .ep-portal .tp-callout > div { flex: 1 1 260px; min-width: 0; }
+.app-shell .ep-portal .tp-callout h3 { margin: 0 0 4px; font-size: 18px; }
+.app-shell .ep-portal .tp-callout p { margin: 0; color: #4d6a92; }
+
+/* Assessment design */
+.app-shell .ep-portal .tp-missing { display: flex; align-items: flex-start; gap: 14px; }
+.app-shell .ep-portal .tp-missing p { margin: 4px 0 0; color: #2b4568; line-height: 1.6; }
+.app-shell .ep-portal .tp-missing .ep-pill-link { display: inline-flex; padding: 2px 10px; vertical-align: baseline; }
+.app-shell .ep-portal .tp-questions { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.app-shell .ep-portal .tp-questions legend { padding: 0; margin-bottom: 6px; color: #153354; font-weight: 600; }
+.app-shell .ep-portal .tp-questions legend small { margin-left: 6px; color: #5d6f86; font-weight: 400; }
+.app-shell .ep-portal .tp-question-list { display: grid; gap: 6px; max-height: 280px; padding: 8px; overflow: auto; border: 1px solid #d6e2f2; border-radius: 12px; background: #f8fbff; }
+.app-shell .ep-portal .tp-question-list .ep-check { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid transparent; border-radius: 10px; background: #fff; cursor: pointer; }
+.app-shell .ep-portal .tp-question-list .ep-check:has(input:checked) { border-color: #2868eb; background: #eef4ff; }
+.app-shell .ep-portal .tp-question-list .ep-check input { flex: none; width: 18px; height: 18px; min-height: 0; margin: 2px 0 0; padding: 0; accent-color: #2868eb; }
+.app-shell .ep-portal .tp-question-list .ep-check span { display: grid; gap: 2px; min-width: 0; }
+.app-shell .ep-portal .tp-question-list .ep-check strong { font-weight: 600; overflow-wrap: anywhere; }
+.app-shell .ep-portal .tp-question-list .ep-check small { color: #5d6f86; font-size: 13px; }
+.app-shell .ep-portal .tp-blueprint { display: grid; gap: 10px; }
+.app-shell .ep-portal .tp-blueprint-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.app-shell .ep-portal .tp-badges { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.app-shell .ep-portal .tp-blueprint h3 { margin: 0; font-size: 18px; }
+.app-shell .ep-portal .tp-blueprint .ep-caption { margin: 0; }
+.app-shell .ep-portal .tp-note { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 8px 12px; border-radius: 10px; background: #f4f8fd; color: #2b4568; }
+.app-shell .ep-portal .tp-note .icon { flex: none; width: 16px; height: 16px; margin-top: 3px; }
+.app-shell .ep-portal .tp-released { justify-self: start; }

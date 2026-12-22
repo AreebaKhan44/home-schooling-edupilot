@@ -160,6 +160,12 @@
 .cl-import-card details ul { max-height: 180px; margin: 8px 0; padding-left: 18px; overflow: auto; }
 .cl-problems td:first-child { width: 60px; }
 .cl-note { font-size: 13px !important; }
+.cl-transfer { margin-top: 18px; }
+.cl-transfer-row { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; width: 100%; }
+.cl-transfer-row .cl-upload { flex: 1 1 360px; width: auto; }
+.cl-result.is-preview { background: #eef4ff; }
+.cl-result.is-preview > p { color: #1d4ed8; }
+.cl-transfer-table td:not(:first-child), .cl-transfer-table th:not(:first-child) { text-align: right; }
 
 /* Review */
 .cl-review-table td { vertical-align: middle; }

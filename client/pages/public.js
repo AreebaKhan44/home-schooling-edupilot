@@ -38,7 +38,7 @@ export const publicPageData = {
   "public-about": {
     eyebrow: "ABOUT EDUPILOT",
     title: "A learning journey built around each learner.",
-    intro: "EduPilot brings structured learning, family support, and educator guidance together in one prototype experience.",
+    intro: "EduPilot brings structured learning, family support, and educator guidance together in one place.",
     cards: [
       ["Learner-first", "Clear next steps, practice, and reflection in a welcoming learning space."],
       ["Family-connected", "A unified view of Academy and Home School learning for parents and guardians."],

@@ -31,6 +31,7 @@ const state = {
   modal: null,
   stbbResult: null,
   sheetResult: null,
+  transfer: null,
   review: null,
   settings: null,
 };
@@ -377,6 +378,75 @@ function renderCreated(created) {
   return parts.length ? `<div class="cl-created">${parts.map(([kind, count]) => `<span><strong>${count}</strong> ${escapeHtml(count === 1 ? kind.slice(0, -1) : kind)}</span>`).join("")}</div>` : "";
 }
 
+const transferLabels = {
+  grades: "Grades", subjects: "Subjects", books: "Books", chapters: "Chapters", topics: "Topics",
+  objectives: "Objectives", content: "Learn and Practice", samplePlans: "Sample lesson plans",
+};
+const libraryFileMaxMb = 30;
+
+// Export the whole library to a file, or import such a file from another server.
+function renderTransfer() {
+  const transfer = state.transfer || {};
+  const result = transfer.result;
+  const rows = result ? Object.keys(transferLabels).filter((kind) => {
+    const count = result.counts[kind];
+    return count.added || count.updated || count.unchanged || result.notInFile[kind];
+  }) : [];
+  return `<section class="ep-card cl-import-card cl-transfer">
+    <span class="cl-import-icon ep-tone-teal">${icon("refresh")}</span>
+    <h3>Move the library to another server</h3>
+    <p>Export saves the whole library to one file: grades and groups, subjects, books, chapters, topics, objectives, Learn and Practice content (drafts and approved) and sample lesson plans. Import that file on the live server to add what's new and update what changed. Nothing is deleted, and each item keeps its draft or approved status.</p>
+    <div class="cl-transfer-row">
+      <a class="ep-button ep-button-secondary" href="/api/curriculum/library/export" download>${icon("download")}Export library</a>
+      <form class="cl-upload" data-cl-form="library-file">
+        <label class="ep-field"><span>Library file (.json)</span><input type="file" name="file" accept=".json,application/json" required></label>
+        <button class="ep-button ep-button-primary" type="submit" ${transfer.busy ? "disabled" : ""}>${icon("eye")}${transfer.busy === "preview" ? "Checking…" : "Check file"}</button>
+      </form>
+    </div>
+    ${transfer.fileName && result ? `<div class="cl-result ${result.preview ? "is-preview" : ""}" role="status">
+      <p>${escapeHtml(result.message)}</p>
+      <small class="cl-muted">${escapeHtml(transfer.fileName)}${result.exportedAt ? ` · exported ${escapeHtml(new Date(result.exportedAt).toLocaleString())}` : ""}</small>
+      ${rows.length ? `<div class="ep-table-wrap"><table class="ep-table cl-transfer-table">
+        <thead><tr><th>Item</th><th>New</th><th>Updated</th><th>Unchanged</th><th>Only on this server</th></tr></thead>
+        <tbody>${rows.map((kind) => `<tr><td>${transferLabels[kind]}</td><td>${result.counts[kind].added}</td><td>${result.counts[kind].updated}</td><td>${result.counts[kind].unchanged}</td><td>${result.notInFile[kind]}</td></tr>`).join("")}</tbody>
+      </table></div>` : ""}
+      ${result.preview && rows.some((kind) => result.notInFile[kind]) ? '<p class="cl-muted cl-note">"Only on this server" items stay as they are. Delete them in the library if they aren\'t needed.</p>' : ""}
+      ${result.preview && rows.some((kind) => result.counts[kind].added || result.counts[kind].updated) ? `<div class="cl-actions">
+        <button class="ep-button ep-button-primary" type="button" data-cl-action="library-import" ${transfer.busy ? "disabled" : ""}>${icon("upload")}${transfer.busy === "import" ? "Importing…" : "Import now"}</button>
+        <button class="ep-button ep-button-secondary" type="button" data-cl-action="library-cancel" ${transfer.busy ? "disabled" : ""}>Cancel</button>
+      </div>` : ""}
+    </div>` : ""}
+    ${transfer.error ? `<p class="cl-error" role="alert">${escapeHtml(transfer.error)}</p>` : ""}
+    ${transfer.problems?.length ? `<details open><summary>${plural(transfer.problemCount || transfer.problems.length, "problem")}${transfer.problemCount > transfer.problems.length ? ` (first ${transfer.problems.length} shown)` : ""}</summary><div class="ep-table-wrap"><table class="ep-table cl-problems"><thead><tr><th>Item</th><th>Problem</th></tr></thead><tbody>${transfer.problems.map((problem) => `<tr><td>${escapeHtml(problem.where)}</td><td>${escapeHtml(problem.message)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}
+  </section>`;
+}
+
+async function sendLibraryFile(preview) {
+  const transfer = state.transfer;
+  transfer.busy = preview ? "preview" : "import";
+  transfer.error = "";
+  transfer.problems = [];
+  shell("curriculum-import", renderImport());
+  try {
+    transfer.result = await api(`/api/curriculum/library/import${preview ? "?preview=1" : ""}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: transfer.file,
+    });
+    if (!preview) {
+      transfer.file = null;
+      toast(transfer.result.message);
+    }
+  } catch (error) {
+    transfer.result = null;
+    transfer.error = error.message;
+    transfer.problems = error.body?.problems || [];
+    transfer.problemCount = error.body?.problemCount || 0;
+  }
+  transfer.busy = "";
+  if (currentRoute() === "curriculum-import") shell("curriculum-import", renderImport());
+}
+
 function renderImport() {
   const stbb = state.stbbResult;
   const sheet = state.sheetResult;
@@ -413,6 +483,7 @@ function renderImport() {
         <p class="cl-muted cl-note">The Sindh Textbook Board site doesn't allow other apps to download its PDFs, so chapters can't be read from the books automatically.</p>
       </section>
     </div>
+    ${renderTransfer()}
   </div>`;
 }
 
@@ -698,6 +769,15 @@ document.addEventListener("click", async (event) => {
       if (currentRoute() === "curriculum-import") shell("curriculum-import", renderImport());
       return;
     }
+    if (action === "library-import") {
+      if (!state.transfer?.file) return;
+      if (!window.confirm("Import this library file now? New items are added and changed items are updated. Nothing is deleted.")) return;
+      return void sendLibraryFile(false);
+    }
+    if (action === "library-cancel") {
+      state.transfer = null;
+      return void shell("curriculum-import", renderImport());
+    }
     if (action === "open-review") {
       state.board = button.dataset.board;
       state.grade = button.dataset.grade;
@@ -808,6 +888,14 @@ document.addEventListener("submit", async (event) => {
         state.sheetResult = { error: error.message, problems: error.body?.problems || [] };
       }
       shell("curriculum-import", renderImport());
+      return;
+    }
+    if (type === "library-file") {
+      const file = data.get("file");
+      if (!file?.size) throw new Error("Choose the library file.");
+      if (file.size > libraryFileMaxMb * 1024 * 1024) throw new Error(`The file is larger than ${libraryFileMaxMb} MB.`);
+      state.transfer = { file, fileName: file.name };
+      await sendLibraryFile(true);
       return;
     }
     if (type === "settings") {

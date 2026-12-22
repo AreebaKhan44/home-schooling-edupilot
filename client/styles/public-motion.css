@@ -1,0 +1,517 @@
+/*
+ * Public Home, Choose your portal and Sign up (client/components/public-motion.js adds .ep-motion).
+ *  1. Page entrance and scroll reveal
+ *  2. Cards: hover lift with a slight tilt, drifting waves, icons that pop
+ *  3. Living picture: marks drift, the centre icon floats
+ *  4. Sign up: role cards, step tracker, typing feedback, progress ring and role summary
+ * Motion is off when the OS asks for reduced motion and with body.demo-reduced-motion.
+ */
+
+/* ---------- 1. Page entrance and scroll reveal ---------- */
+
+.ep-site.ep-motion-enter .ep-main {
+  animation: ep-page-in 420ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+@keyframes ep-page-in {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+
+.ep-site.ep-motion [data-reveal] {
+  opacity: 0;
+  translate: 0 22px;
+  transition: opacity 560ms ease, translate 620ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  transition-delay: var(--reveal-delay, 0ms);
+}
+
+.ep-site.ep-motion [data-reveal].is-revealed {
+  opacity: 1;
+  translate: 0 0;
+}
+
+/* ---------- 2. Cards ---------- */
+
+.ep-site.ep-motion :is(.ep-action-card, .ep-feature-card, .ep-card-wave, .ep-course-card) {
+  --lift: 0px;
+  transform: perspective(900px) translateY(var(--lift)) rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg));
+  transition: transform 260ms cubic-bezier(0.2, 0.7, 0.2, 1), box-shadow 260ms ease, opacity 560ms ease, translate 620ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  transition-delay: 0ms, 0ms, var(--reveal-delay, 0ms), var(--reveal-delay, 0ms);
+  will-change: transform;
+}
+
+.ep-site.ep-motion :is(.ep-action-card, .ep-feature-card, .ep-card-wave, .ep-course-card):is(:hover, :focus-visible, :focus-within) {
+  --lift: -5px;
+  box-shadow: var(--ep-shadow-hover, 0 18px 36px rgb(20 50 110 / 16%));
+}
+
+.ep-site.ep-motion :is(.ep-action-card, .ep-feature-card):active {
+  --lift: -1px;
+  transition-duration: 90ms;
+}
+
+/* Icons pop on hover. */
+.ep-site.ep-motion .ep-icon-badge > span {
+  transition: transform 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.ep-site.ep-motion :is(.ep-card, .ep-notice):is(:hover, :focus-visible, :focus-within) .ep-icon-badge > span {
+  transform: translateY(-3px) scale(1.1) rotate(-6deg);
+}
+
+/* Arrows nudge forward on links and buttons. */
+.ep-site.ep-motion :is(.ep-button, .ep-pill-link) .icon {
+  transition: translate 220ms ease;
+}
+
+.ep-site.ep-motion :is(.ep-button:hover, .ep-card:hover .ep-pill-link, .ep-pill-link:hover) .icon:last-child {
+  translate: 3px 0;
+}
+
+.ep-site.ep-motion .ep-button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Waves on info and plan cards drift and speed up on hover (keyframes live in motion.css). */
+.ep-site.ep-motion .ep-card-wave .ep-wave {
+  left: -12%;
+  width: 124%;
+  max-width: none;
+}
+
+.ep-site.ep-motion .ep-card-wave .ep-wave path {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+}
+
+.ep-site.ep-motion .ep-card-wave .ep-wave path:nth-child(1) { animation: ep-wave-back 7.5s ease-in-out infinite alternate; }
+.ep-site.ep-motion .ep-card-wave .ep-wave path:nth-child(2) { animation: ep-wave-front 5.5s ease-in-out infinite alternate; }
+.ep-site.ep-motion .ep-card-wave:hover .ep-wave path:nth-child(1) { animation-duration: 3.6s; }
+.ep-site.ep-motion .ep-card-wave:hover .ep-wave path:nth-child(2) { animation-duration: 2.6s; }
+
+/* ---------- 3. Living picture ---------- */
+
+.ep-site.ep-motion .ep-art-marks > * {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.ep-site.ep-motion .ep-art-marks > path:first-child { animation: ep-art-float 6s ease-in-out infinite alternate; }
+.ep-site.ep-motion .ep-art-marks > circle:nth-of-type(1) { animation: ep-art-pulse 3.8s ease-in-out infinite; }
+.ep-site.ep-motion .ep-art-marks > circle:nth-of-type(2) { animation: ep-art-pulse 4.6s ease-in-out 1.2s infinite; }
+.ep-site.ep-motion .ep-art-marks > path:last-child { animation: ep-art-drift 9s ease-in-out infinite alternate; }
+.ep-site.ep-motion :is(.ep-art-glyph, .ep-art-books) { animation: ep-art-bob 4.2s ease-in-out infinite; }
+
+@keyframes ep-art-float {
+  from { transform: translate(-4px, 4px) rotate(-2deg); }
+  to { transform: translate(5px, -6px) rotate(2deg); }
+}
+
+@keyframes ep-art-pulse {
+  0%, 100% { transform: scale(1); opacity: 0.4; }
+  50% { transform: scale(1.6); opacity: 0.15; }
+}
+
+@keyframes ep-art-drift {
+  from { transform: translateX(-18px); }
+  to { transform: translateX(18px); }
+}
+
+@keyframes ep-art-bob {
+  0%, 100% { translate: 0 0; }
+  50% { translate: 0 -8px; }
+}
+
+/* ---------- 4. Sign up ---------- */
+
+/* Step tracker */
+.ep-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0 0 18px;
+  padding: 0;
+  list-style: none;
+  counter-reset: none;
+}
+
+.ep-steps li {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  color: #6b7a90;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.ep-steps li + li::before {
+  position: absolute;
+  z-index: 0;
+  top: 15px;
+  right: 50%;
+  width: 100%;
+  height: 2px;
+  background: #dbe5f3;
+  content: "";
+  transition: background 400ms ease;
+}
+
+.ep-steps li:is(.is-current, .is-done) + li::before {
+  background: linear-gradient(90deg, var(--ds-brand-blue, #2563eb), #d6e4fb);
+}
+
+.ep-steps li.is-done + li::before {
+  background: #22a06b;
+}
+
+.ep-step-dot {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  border: 2px solid #dbe5f3;
+  border-radius: 50%;
+  background: #ffffff;
+  color: #6b7a90;
+  font-size: 13px;
+  font-weight: 750;
+  transition: background 300ms ease, border-color 300ms ease, color 300ms ease, transform 300ms ease;
+}
+
+.ep-steps li.is-current { color: var(--ds-brand-navy, #10264d); }
+
+.ep-steps li.is-current .ep-step-dot {
+  border-color: var(--ds-brand-blue, #2563eb);
+  background: var(--ds-brand-blue, #2563eb);
+  box-shadow: 0 0 0 5px rgb(37 99 235 / 14%);
+  color: #ffffff;
+}
+
+.ep-steps li.is-done { color: #157a52; }
+
+.ep-steps li.is-done .ep-step-dot {
+  border-color: #22a06b;
+  background: #22a06b;
+  color: #ffffff;
+}
+
+/* Role cards */
+.ep-role-pick {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.ep-role-pick legend {
+  margin-bottom: 8px;
+  padding: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.ep-role-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ep-site .ep-form label.ep-role-option {
+  position: relative;
+  display: block;
+  cursor: pointer;
+}
+
+.ep-site .ep-form .ep-role-option input {
+  position: absolute;
+  width: 1px;
+  min-height: 0;
+  height: 1px;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ep-role-card {
+  position: relative;
+  display: grid;
+  height: 100%;
+  align-content: start;
+  gap: 4px;
+  padding: 14px 12px 12px;
+  border: 1.5px solid #d5e1f2;
+  border-radius: 14px;
+  background: #f9fbff;
+  transition: border-color 200ms ease, background 200ms ease, box-shadow 200ms ease, transform 200ms ease;
+}
+
+.ep-role-card .icon {
+  width: 24px;
+  height: 24px;
+  margin-bottom: 4px;
+  color: var(--ds-brand-blue, #2563eb);
+  transition: transform 300ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.ep-role-card strong {
+  color: var(--ds-brand-navy, #10264d);
+  font-size: 14px;
+  line-height: 1.25;
+}
+
+.ep-role-card small {
+  color: #5b6b82;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.ep-role-card::after {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 18px;
+  height: 18px;
+  border: 1.5px solid #c7d6ec;
+  border-radius: 50%;
+  background: #ffffff;
+  content: "";
+  transition: border 200ms ease, background 200ms ease;
+}
+
+.ep-role-option:hover .ep-role-card {
+  border-color: #9dbcf0;
+  transform: translateY(-2px);
+}
+
+.ep-role-option input:checked + .ep-role-card {
+  border-color: var(--ds-brand-blue, #2563eb);
+  background: linear-gradient(150deg, #ffffff, #e8f0ff);
+  box-shadow: 0 8px 20px rgb(37 99 235 / 16%);
+}
+
+.ep-role-option input:checked + .ep-role-card::after {
+  border: 5px solid var(--ds-brand-blue, #2563eb);
+}
+
+.ep-role-option input:checked + .ep-role-card .icon {
+  transform: scale(1.12) rotate(-6deg);
+}
+
+.ep-role-option input:focus-visible + .ep-role-card {
+  outline: 3px solid rgb(37 99 235 / 35%);
+  outline-offset: 2px;
+}
+
+/* The tiles under the picture pick the role too. */
+.ep-signin-features li:has(> button) {
+  padding: 0;
+  transition: border-color 200ms ease, background 200ms ease, transform 200ms ease, box-shadow 200ms ease;
+}
+
+.ep-signin-features button {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  justify-items: center;
+  gap: 6px;
+  padding: 12px 6px;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+.ep-signin-features li:has(> button:hover) {
+  transform: translateY(-2px);
+}
+
+.ep-signin-features li:has(> button.is-active) {
+  border-color: var(--tone, #f59e0b);
+  background: #ffffff;
+  box-shadow: 0 8px 18px rgb(180 110 20 / 14%);
+}
+
+.ep-signin-features button:focus-visible {
+  outline: 3px solid rgb(37 99 235 / 35%);
+  outline-offset: 2px;
+}
+
+/* Fields with a hint underneath keep their inputs level with the field beside them. */
+.ep-signup-card .ep-fields > * {
+  align-content: start;
+}
+
+/* Typing feedback */
+.ep-field-hint {
+  display: flex;
+  min-height: 0;
+  align-items: center;
+  gap: 5px;
+  color: #6b7a90;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.ep-field-hint:empty { display: none; }
+.ep-field-hint .icon { width: 14px; height: 14px; flex: none; }
+.ep-field-hint.is-ok { color: #157a52; }
+.ep-field-hint.is-bad { color: #c2410c; }
+.ep-field-hint.is-warn { color: #a16207; }
+
+.ep-field-hint:not(:empty) {
+  animation: ep-hint-in 220ms ease both;
+}
+
+@keyframes ep-hint-in {
+  from { opacity: 0; translate: 0 -3px; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+.ep-strength {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.ep-strength[hidden] { display: none; }
+
+.ep-strength i {
+  height: 5px;
+  border-radius: 3px;
+  background: #e2e9f4;
+  transition: background 260ms ease;
+}
+
+.ep-strength[data-level="1"] i:nth-child(-n + 1) { background: #ef4444; }
+.ep-strength[data-level="2"] i:nth-child(-n + 2) { background: #f59e0b; }
+.ep-strength[data-level="3"] i:nth-child(-n + 3) { background: #14b8a6; }
+.ep-strength[data-level="4"] i { background: #22a06b; }
+
+/* Picture: the ring round the icon fills as the form is completed; the chosen role's summary appears below. */
+.ep-art-signup {
+  align-content: center;
+  gap: 34px;
+  padding: 28px 22px;
+}
+
+.ep-art-ring {
+  position: absolute;
+  inset: -22px;
+  width: calc(100% + 44px);
+  max-width: none;
+  height: calc(100% + 44px);
+  transform: rotate(-90deg);
+  fill: none;
+  stroke-width: 5;
+  pointer-events: none;
+}
+
+.ep-art-ring-track { stroke: rgb(255 255 255 / 22%); }
+
+.ep-art-ring-fill {
+  opacity: 0;
+  stroke: #ffffff;
+  stroke-dasharray: 100;
+  stroke-dashoffset: calc(100 - var(--ring, 0));
+  stroke-linecap: round;
+  transition: stroke-dashoffset 520ms cubic-bezier(0.2, 0.7, 0.2, 1), stroke 300ms ease, opacity 200ms ease;
+}
+
+.ep-art-signup.has-progress .ep-art-ring-fill { opacity: 1; }
+.ep-art-signup.is-complete .ep-art-ring-fill { stroke: #86efac; }
+
+.ep-art-signup.is-complete .ep-art-glyph {
+  box-shadow: 0 0 0 8px rgb(134 239 172 / 22%), 0 18px 34px rgb(8 30 90 / 30%);
+}
+
+.ep-art-role {
+  position: relative;
+  display: none;
+  width: min(100%, 440px);
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid rgb(255 255 255 / 30%);
+  border-radius: 16px;
+  background: rgb(255 255 255 / 14%);
+  backdrop-filter: blur(8px);
+  color: #ffffff;
+}
+
+.ep-art-signup.has-role .ep-art-role {
+  display: grid;
+  animation: ep-role-in 420ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+@keyframes ep-role-in {
+  from { opacity: 0; translate: 0 14px; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+.ep-art-role strong { font-size: 15px; }
+
+.ep-art-role ul {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ep-art-role li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.ep-art-role li .icon {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  margin-top: 1px;
+  color: #a7f3d0;
+}
+
+@media (max-width: 640px) {
+  .ep-role-options { grid-template-columns: minmax(0, 1fr); }
+  .ep-role-card { grid-template-columns: auto minmax(0, 1fr); column-gap: 12px; align-items: center; }
+  .ep-role-card .icon { grid-row: span 2; margin: 0; }
+}
+
+/* ---------- Reduced motion ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .ep-site.ep-motion *,
+  .ep-site.ep-motion *::before,
+  .ep-site.ep-motion *::after,
+  .ep-site.ep-motion-enter .ep-main {
+    animation: none !important;
+    transition-duration: 1ms !important;
+    transition-delay: 0ms !important;
+  }
+
+  .ep-site.ep-motion :is(.ep-action-card, .ep-feature-card, .ep-card-wave, .ep-course-card) { transform: none !important; }
+  .ep-site.ep-motion [data-reveal] { opacity: 1; translate: 0 0; }
+}
+
+body.demo-reduced-motion .ep-site.ep-motion *,
+body.demo-reduced-motion .ep-site.ep-motion *::before,
+body.demo-reduced-motion .ep-site.ep-motion *::after,
+body.demo-reduced-motion .ep-site.ep-motion-enter .ep-main {
+  animation: none !important;
+  transition-duration: 1ms !important;
+  transition-delay: 0ms !important;
+}
+
+body.demo-reduced-motion .ep-site.ep-motion :is(.ep-action-card, .ep-feature-card, .ep-card-wave, .ep-course-card) { transform: none !important; }
+body.demo-reduced-motion .ep-site.ep-motion [data-reveal] { opacity: 1; translate: 0 0; }

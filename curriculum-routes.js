@@ -2,6 +2,7 @@
 // Admin routes. One library for every organization; each item is a draft
 // until a Super Admin approves it.
 const crypto = require("crypto");
+const express = require("express");
 const {
   curriculumGrades, curriculumMediums, gradeLabel, seedBoards, seedSubjects, stbbLibraryItems,
   normalizeSpreadsheetRows, spreadsheetColumns, spreadsheetExample, safeHttpsUrl, cleanText,
@@ -10,6 +11,7 @@ const {
   standardizeAcademicProfile, standardGradeLabel, standardBoardName,
 } = require("./curriculum-library");
 const { parseCsvRows } = require("./curriculum-catalog-validation");
+const { buildLibraryExport, checkLibraryFile, applyLibrary } = require("./curriculum-transfer");
 
 const SEED_VERSION = "2026-12-22-library-v1";
 
@@ -235,6 +237,19 @@ async function offeredLibrary(db, tenantId) {
         })),
     };
   }).filter(Boolean);
+}
+
+// Grade, board and subject names for teacher profiles, from the full library.
+async function teacherOptionLists(db) {
+  const [allBoards, subjectNames] = await Promise.all([
+    db.query("SELECT name FROM curriculum_boards ORDER BY sort_order,name"),
+    db.query("SELECT name,COUNT(*)::int uses FROM curriculum_subjects WHERE status='approved' GROUP BY name ORDER BY uses DESC,name"),
+  ]);
+  return {
+    grades: [...curriculumGrades.map((grade) => grade.label), ...teacherExtraGrades],
+    boards: [...allBoards.rows.map((row) => row.name), ...teacherExtraBoards],
+    subjects: subjectNames.rows.map((row) => row.name),
+  };
 }
 
 // Checks a learner's curriculum choice against what the organization offers.
@@ -734,6 +749,66 @@ function registerCurriculumRoutes(app, deps) {
     res.status(201).json({ created, problems: allProblems.slice(0, 50), problemCount: allProblems.length, message: importMessage(created) });
   });
 
+  /* ---------- Library file: moves the whole library between servers ---------- */
+
+  app.get("/api/curriculum/library/export", ...libraryEditor, async (req, res) => {
+    const file = await buildLibraryExport(pool);
+    await audit(req, "curriculum.library.export", "curriculum_library", null, file.counts);
+    res.set("Cache-Control", "no-store");
+    res.attachment(`edupilot-curriculum-library-${file.exportedAt.slice(0, 10)}.json`);
+    res.type("application/json").send(JSON.stringify(file));
+  });
+
+  const libraryFileMaxMb = 30;
+  const readLibraryFile = express.raw({ type: "application/octet-stream", limit: `${libraryFileMaxMb}mb` });
+  const libraryFileBody = (req, res, next) => readLibraryFile(req, res, (error) => {
+    if (!error) return next();
+    res.status(error.status === 413 ? 413 : 400).json({ error: error.status === 413 ? `The file is larger than ${libraryFileMaxMb} MB.` : "The file couldn't be read. Choose it again." });
+  });
+
+  // ?preview=1 checks the file and counts what would change, then rolls back.
+  app.post("/api/curriculum/library/import", ...libraryEditor, rateLimit({
+    windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: "draft-7", legacyHeaders: false,
+    message: { error: "Too many library imports. Try again in 15 minutes." },
+  }), libraryFileBody, async (req, res) => {
+    if (!Buffer.isBuffer(req.body) || !req.body.length) return badRequest(res, "Choose the library file exported from EduPilot.");
+    let data;
+    try {
+      data = JSON.parse(req.body.toString("utf8").replace(/^\uFEFF/, ""));
+    } catch {
+      return badRequest(res, "This isn't a curriculum library file exported from EduPilot.");
+    }
+    const { library, problems, problemCount } = checkLibraryFile(data);
+    if (!library) return res.status(400).json({ error: `The file has ${problemCount === 1 ? "a problem" : `${problemCount} problems`}, so nothing was imported.`, problems, problemCount });
+    const preview = req.query.preview === "1";
+    const client = await pool.connect();
+    let result;
+    try {
+      await client.query("BEGIN");
+      result = await applyLibrary(client, library, { userId: req.user.id });
+      await client.query(preview || result.error ? "ROLLBACK" : "COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    if (result.error) return res.status(409).json({ error: result.error });
+    const added = Object.values(result.counts).reduce((total, count) => total + count.added, 0);
+    const updated = Object.values(result.counts).reduce((total, count) => total + count.updated, 0);
+    if (!preview) {
+      await audit(req, "curriculum.library.import", "curriculum_library", null, { counts: result.counts, exportedAt: String(data.exportedAt || "").slice(0, 40) });
+      if (added || updated) changed();
+    }
+    const summary = added || updated ? `${added} new and ${updated} updated` : "";
+    res.json({
+      preview, counts: result.counts, notInFile: result.notInFile, exportedAt: data.exportedAt || null,
+      message: preview
+        ? (summary ? `Ready to import: ${summary}. Nothing has changed yet.` : "Everything in this file is already on this server.")
+        : (summary ? `Imported: ${summary}.` : "Nothing to import: everything in this file is already on this server."),
+    });
+  });
+
   /* ---------- AI readers (preview only; saving is a separate step) ---------- */
 
   async function bookContext(bookId) {
@@ -947,21 +1022,16 @@ function registerCurriculumRoutes(app, deps) {
   // Board, class, medium, group and subject lists for dropdowns. Families see
   // only what their organization offers; teachers get the full lists.
   app.get("/api/curriculum/options", authenticate, async (req, res) => {
-    const [boards, allBoards, subjectNames] = await Promise.all([
+    const [boards, teacher] = await Promise.all([
       offeredLibrary(pool, req.user.tenant_id),
-      pool.query("SELECT name FROM curriculum_boards ORDER BY sort_order,name"),
-      pool.query("SELECT name,COUNT(*)::int uses FROM curriculum_subjects WHERE status='approved' GROUP BY name ORDER BY uses DESC,name"),
+      teacherOptionLists(pool),
     ]);
     res.set("Cache-Control", "no-store");
     res.json({
       grades: curriculumGrades.map(({ code, label }) => ({ code, label })),
       mediums: curriculumMediums,
       boards,
-      teacher: {
-        grades: [...curriculumGrades.map((grade) => grade.label), ...teacherExtraGrades],
-        boards: [...allBoards.rows.map((row) => row.name), ...teacherExtraBoards],
-        subjects: subjectNames.rows.map((row) => row.name),
-      },
+      teacher,
     });
   });
 
@@ -1115,5 +1185,5 @@ function registerCurriculumRoutes(app, deps) {
 
 module.exports = {
   registerCurriculumRoutes, seedCurriculumLibrary, curriculumSchemaSql,
-  convertLegacyCurriculumValues, checkLearnerCurriculum, recordCurriculumRequest,
+  convertLegacyCurriculumValues, checkLearnerCurriculum, recordCurriculumRequest, offeredLibrary, teacherOptionLists,
 };

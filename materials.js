@@ -3,7 +3,7 @@
 // My materials: files any user adds from their device and shares with the
 // people linked to them. Plain checks, so they can be tested alone. The file
 // type is decided from the file's first bytes and must match the name's
-// extension; files are not virus-scanned.
+// extension.
 const { fileContainer, extensionOf } = require("./chat-media");
 
 const MB = 1024 * 1024;

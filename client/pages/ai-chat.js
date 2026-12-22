@@ -285,7 +285,7 @@ function composer() {
         </div>
       </div>
       ${hasConsent() ? "" : '<label class="aic-consent"><input type="checkbox" name="consent"><span>I understand my messages are sent to the configured AI provider and saved to my account.</span></label>'}
-      <p class="aic-disclaimer">${state.ai.configured ? "AI can make mistakes, so check important answers with your teacher or a trusted adult. It does not award grades." : "The AI service is not configured on this server yet. Ask your administrator to add an AI key."}</p>
+      <p class="aic-disclaimer">${state.ai.configured ? "AI can make mistakes, so check important answers with your teacher or a trusted adult. It does not award grades." : "The AI assistant isn't available right now. Please try again later."}</p>
     </form>`;
 }
 

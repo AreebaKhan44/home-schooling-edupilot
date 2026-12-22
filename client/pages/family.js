@@ -1,6 +1,6 @@
 import { icon, escapeHtml, classText } from "../utils.js";
 import { currentApiUser, currentApiUserId } from "../session.js";
-import { readLearningDemoState, renderLocalTimedExamPanel, learningServiceError, renderLearningStudyPlan } from "./student.js";
+import { learningServiceError, renderLearningStudyPlan } from "./student.js";
 import { formatPublicPlanPrice, formatInvoiceStatus, invoiceStatusClass, publicPageData, editablePublicPageRoutes } from "./public.js";
 import { publicPageLinks } from "../components/site-shell.js";
 import {
@@ -138,10 +138,6 @@ export function writeHomeOperationsState(state) {
 
 export function homeOperationsId(prefix) {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-}
-
-export function homeOperationsProfile(state, profileId = state.activeProfileId) {
-  return state.profiles.find((profile) => profile.id === profileId) ?? state.profiles[0] ?? null;
 }
 
 export function homeOperationsAudit(state, action, summary, values = {}) {
@@ -610,7 +606,7 @@ export function renderFamilyPlannerPage(route) {
   }).join("");
   const days = [["1", "Mon"], ["2", "Tue"], ["3", "Wed"], ["4", "Thu"], ["5", "Fri"], ["6", "Sat"], ["0", "Sun"]];
 
-  const content = `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Planner entries are saved in PostgreSQL under your family account. They are separate from Home School admin-managed attendance and do not sync with external calendars. Existing fictional sample entries were not imported.</span></div>
+  const content = `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Planner entries are saved to your family account. They're separate from attendance managed by Home School admins and don't sync with outside calendars.</span></div>
     <div class="ep-grid ep-stats">${epStat({ value: `${data.routines.filter((item) => item.isActive).length}`, label: "Active weekly routines", iconName: "calendar-check", tone: "teal" })}${epStat({ value: `${data.goals.filter((item) => item.status === "active").length}`, label: "Active family goals", iconName: "target", tone: "purple" })}${epStat({ value: `${upcoming}`, label: "Upcoming activities", iconName: "video", tone: "teal" })}${epStat({ value: `PKR ${(monthExpenses / 100).toLocaleString("en-PK", { maximumFractionDigits: 2 })}`, label: "Expenses this month", iconName: "credit", tone: "orange" })}</div>
     ${route === "parent-monitoring" ? `<div class="ep-split ep-panel-grid ep-monitor-grid">${leaderboardConsentPanel}${rewardApprovalPanel}</div>` : ""}
     <div class="ep-split ep-panel-grid">
@@ -865,158 +861,16 @@ export function renderHomeBlocks(blocks, controls = true) {
   }).join("")}</div>`;
 }
 
-const homeSetupStepList = [
-  { route: "home-onboarding", label: "Learner profile" },
-  { route: "home-consents", label: "Family permissions" },
-  { route: "home-baseline", label: "Baseline check" },
-  { route: "home-ilp", label: "Learning plan" },
-];
-
-function homeSetupStatus(state) {
-  return {
-    "home-onboarding": state.guardianVerified ? ["done", "Saved"] : ["todo", "Not started"],
-    "home-consents": state.consentComplete
-      ? ["done", "Complete"]
-      : Object.keys(state.consents || {}).length ? ["active", "Required choices missing"] : ["todo", "Not started"],
-    "home-baseline": state.baselineComplete ? ["done", "Complete"] : ["todo", "Not started"],
-    "home-ilp": state.ilpStatus === "Approved"
-      ? ["done", "Approved"]
-      : state.ilpStatus === "Proposed" ? ["active", "Awaiting your approval"] : ["todo", "Not proposed yet"],
-  };
-}
-
-/* Setup progress across the four guardian steps; every value comes from the saved Home School state. */
-function renderHomeSetupSteps(state, route) {
-  const status = homeSetupStatus(state);
-  const done = homeSetupStepList.filter((step) => status[step.route][0] === "done").length;
-  const percent = Math.round((done / homeSetupStepList.length) * 100);
-  const summary = done === homeSetupStepList.length
-    ? "All setup steps are complete"
-    : done ? `${done} of ${homeSetupStepList.length} steps complete` : "Start with the learner profile";
-  return `<nav class="ep-card ep-home-steps" aria-label="Home School setup steps">
-    <div class="ep-home-steps-head"><strong>Family setup</strong><span>${summary}</span></div>
-    <div class="ep-home-steps-bar" aria-hidden="true"><i style="width:${percent}%"></i></div>
-    <ol>${homeSetupStepList.map((step, index) => {
-      const [kind, label] = status[step.route];
-      const current = step.route === route;
-      return `<li class="is-${kind}${current ? " is-current" : ""}"><a href="#${step.route}"${current ? ' aria-current="step"' : ""}><span class="ep-home-step-mark">${kind === "done" ? icon("check") : index + 1}</span><span class="ep-home-step-copy"><strong>${step.label}</strong><small>${label}</small></span></a></li>`;
-    }).join("")}</ol>
-  </nav>`;
-}
-
-/* Warns when an earlier step is missing; the form handlers refuse to save in the same cases. */
-function renderHomeStepGate(state, route) {
-  const missing = [];
-  if (route !== "home-onboarding" && !state.guardianVerified) missing.push(["learner profile", "home-onboarding"]);
-  if (["home-baseline", "home-ilp"].includes(route) && !state.consentComplete) missing.push(["required permissions", "home-consents"]);
-  if (route === "home-ilp" && !state.baselineComplete) missing.push(["baseline check", "home-baseline"]);
-  if (!missing.length) return "";
-  const links = missing.map(([label, href]) => `<a href="#${href}">${label}</a>`).join(", ");
-  return `<div class="ep-notice ep-notice-line ep-tone-orange">${icon("warning")}<span>Finish these steps first: ${links}. This step cannot be saved until then.</span></div>`;
-}
-
-function homeStatusRow({ label, value, tone = "blue", iconName = "shield", action = "" }) {
-  return `<div class="home-approval-row"><span class="ep-record-mark ep-tone-${tone}">${icon(iconName)}</span><span>${escapeHtml(label)}</span>${epBadge(value, tone)}${action}</div>`;
-}
-
-function formatHomeDate(value) {
-  const date = new Date(`${value}T00:00:00`);
-  return value && !Number.isNaN(date.getTime())
-    ? date.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })
-    : "date not set";
-}
-
-function homeEnrollmentTone(status) {
-  if (status === "Draft") return "slate";
-  if (status === "Consent incomplete") return "orange";
-  return "green";
-}
-
+// Only the exam pathways page is left here; the other Home School screens are now Teach (client/pages/teach*.js).
 export function renderHomeSchoolPage(route) {
   const state = readHomeschoolState();
-  const unfinished = state.blocks.filter((block) => block.status !== "Complete").length;
-  const approvedEntries = state.portfolio.filter((entry) => entry.status === "Parent verified").length;
-  const pendingEntries = state.portfolio.filter((entry) => entry.status !== "Parent verified").length;
-  const completedBlocks = state.blocks.length - unfinished;
-  const profile = state.childProfile || null;
-  const ilp = state.ilp || null;
-  const consentItems = [
-    ["childAccount", "Child account and learning profile", "user-round", "teal", true],
-    ["aiLearning", "AI-assisted learning within age policies", "sparkles", "purple", false],
-    ["teacherSessions", "Teacher and mentor sessions", "video", "blue", false],
-    ["recordings", "Class recordings", "play-circle", "orange", false],
-    ["messaging", "Platform messaging", "message", "blue", false],
-    ["dataRetention", "Learning record retention policy", "folder-open", "teal", true],
-  ];
-  const consentsSaved = Object.keys(state.consents || {}).length > 0;
-  const consentsOn = consentItems.filter(([name]) => state.consents?.[name]).length;
-  const baselineItems = [
-    ["Literacy and reading", "book-open", "blue"],
-    ["Numeracy", "chart-no-axes-column-increasing", "teal"],
-    ["Science reasoning", "activity", "purple"],
-    ["Language and writing", "file", "orange"],
-  ];
   const examChecks = [
     ["Jurisdiction and exam board recorded", Boolean(state.examPathway?.jurisdiction && state.examPathway?.board)],
     ["Private-candidate eligibility status", state.examPathway?.eligibility === "Provider confirmed"],
     ["Provider source and review date recorded", Boolean(state.examPathway?.source && state.examPathway?.reviewedOn)],
   ];
   const examDone = examChecks.filter(([, done]) => done).length;
-  const ilpTone = state.ilpStatus === "Approved" ? "green" : state.ilpStatus === "Proposed" ? "orange" : "slate";
-  const ilpLabel = state.ilpStatus === "Draft" ? "Not proposed yet" : state.ilpStatus;
-  const selectedOption = (current, value) => (current === value ? " selected" : "");
   const pages = {
-    "home-onboarding": {
-      title: "Family and learner setup",
-      subtitle: "HOME SCHOOL ENROLLMENT · GUARDIAN-MANAGED",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Collect only necessary information. Eligibility and examination guidance must be verified with the relevant local authority.</span></div>${renderHomeSetupSteps(state, route)}<div class="ep-split ep-panel-grid ep-home-split"><section class="ep-panel">${window.appShared.panelHeader("Create a demo learner profile")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="home-workflow" data-home-flow="onboarding"><div class="ep-fields"><label class="ep-field"><span>Child display name</span><input name="childName" value="${escapeHtml(profile?.childName ?? "")}" placeholder="Child's name" required></label><label class="ep-field"><span>Age band</span><select name="ageBand">${["8–10", "11–14", "15–17"].map((item) => `<option${selectedOption(profile?.ageBand ?? "11–14", item)}>${item}</option>`).join("")}</select></label><label class="ep-field"><span>Learning pathway</span><select name="pathway">${["Home education core", "Hybrid schooling", "Tuition support", "Exam preparation"].map((item) => `<option${selectedOption(profile?.pathway ?? "Home education core", item)}>${item}</option>`).join("")}</select></label><label class="ep-field"><span>Curriculum / level</span><input name="curriculum" value="${escapeHtml(profile?.curriculum ?? "")}" placeholder="e.g. Sindh Board · Grade 7"></label><label class="ep-field"><span>Languages</span><input name="languages" value="${escapeHtml(profile?.languages ?? "English, Urdu")}"></label><label class="ep-field"><span>Adult supervision availability</span><select name="supervision">${["Parent available for key activities", "Scheduled caregiver support"].map((item) => `<option${selectedOption(profile?.supervision ?? "Parent available for key activities", item)}>${item}</option>`).join("")}</select></label></div><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Save learner profile ${icon("arrow")}</button></div></form></div></section><aside class="ep-panel">${window.appShared.panelHeader("Enrollment status")}<div class="ep-card ep-panel-body">${homeStatusRow({ label: "Enrollment state", value: state.enrollmentStatus, tone: homeEnrollmentTone(state.enrollmentStatus), iconName: "users" })}${profile?.childName ? `<div class="ep-learner-head">${epAvatar(profile.childName)}<span class="ep-record-copy"><strong>${escapeHtml(profile.childName)}</strong><small>${escapeHtml(profile.ageBand || "")} years · ${escapeHtml(profile.pathway || "")}</small></span></div>${epMetaChips([["book-open", profile.curriculum || "Curriculum not set"], ["message", profile.languages || "Languages not set"], ["users", profile.supervision || "Supervision not set"]])}` : state.guardianVerified ? '<p class="ep-caption">Profile details are not available in this browser.</p>' : '<p class="ep-empty-line">No learner profile saved yet.</p>'}<a class="ep-pill-link" href="#home-consents">Next: family permissions ${icon("arrow")}</a></div></aside></div>`,
-    },
-    "home-consents": {
-      title: "Consent and family permissions",
-      subtitle: "SEPARATE, REVOCABLE GUARDIAN CHOICES",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Each consent is a separate demo choice; nothing is recorded by a service. In production, policy versions, grant/revoke times, and child-specific settings must be auditable.</span></div>${renderHomeSetupSteps(state, route)}${renderHomeStepGate(state, route)}<section class="ep-panel">${window.appShared.panelHeader("Choose demo permissions", consentsSaved ? `<span class="ep-panel-note">${consentsOn} OF ${consentItems.length} ALLOWED</span>` : "")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="home-workflow" data-home-flow="consents"><div class="ep-choice-list">${consentItems.map(([name, label, iconName, tone, required]) => `<label class="ep-choice ep-choice-rich"><input type="checkbox" name="${name}" ${state.consents?.[name] ? "checked" : ""}><span class="ep-record-mark ep-tone-${tone}">${icon(iconName)}</span><span class="ep-choice-copy"><strong>${label}</strong><small>${required ? "Needed to finish setup. You can change it later." : "Optional. You can change it at any time."}</small></span>${epBadge(required ? "Required" : "Optional", required ? "blue" : "slate")}</label>`).join("")}</div><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Save consent choices ${icon("arrow")}</button></div></form>${homeStatusRow({ label: "Current state", value: state.enrollmentStatus, tone: homeEnrollmentTone(state.enrollmentStatus), iconName: "shield", action: state.consentComplete ? `<a class="ep-pill-link" href="#home-baseline">Next: baseline check ${icon("arrow")}</a>` : "" })}</div></section>`,
-    },
-    "home-baseline": {
-      title: "Baseline learning check",
-      subtitle: "SAMPLE STARTING POINT · NOT A GRADE",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("help")}<span>These checks only mark the demo baseline step complete; they do not score a child or create validated academic evidence.</span></div>${renderHomeSetupSteps(state, route)}${renderHomeStepGate(state, route)}<div class="ep-split ep-panel-grid ep-home-split"><section class="ep-panel">${window.appShared.panelHeader("Choose baseline areas", `<span class="ep-panel-note">${state.baselineComplete ? "COMPLETE" : "NOT STARTED"}</span>`)}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="home-workflow" data-home-flow="baseline"><div class="ep-choice-list">${baselineItems.map(([label, iconName, tone], index) => `<label class="ep-choice ep-choice-rich"><input type="checkbox" name="baseline-${index}" ${!Array.isArray(state.baselineAreas) || state.baselineAreas.includes(`baseline-${index}`) ? "checked" : ""}><span class="ep-record-mark ep-tone-${tone}">${icon(iconName)}</span><span class="ep-choice-copy"><strong>${label}</strong><small>Short age-appropriate activity · sample only</small></span></label>`).join("")}</div><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Complete sample baseline ${icon("arrow")}</button></div></form>${state.baselineComplete ? homeStatusRow({ label: "Baseline step", value: "Complete · no score created", tone: "green", iconName: "clipboard-check", action: `<a class="ep-pill-link" href="#home-ilp">Next: learning plan ${icon("arrow")}</a>` }) : ""}</div></section><aside class="ep-panel">${window.appShared.panelHeader("Optional observations")}<div class="ep-card ep-panel-body"><p>Parents and teachers can add context without turning observations into formal test scores.</p><form class="ep-form" data-form="home-workflow" data-home-flow="observation"><label class="ep-field"><span>Learning context note</span><textarea name="observation" rows="4" placeholder="Optional support or learning context">${escapeHtml(state.parentObservation ?? "")}</textarea></label><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-secondary" type="submit">Save demo note</button></div></form></div></aside></div>`,
-    },
-    "home-ilp": {
-      title: "Individual Learning Plan",
-      subtitle: "DRAFT GOALS · GUARDIAN / MENTOR APPROVAL",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("help")}<span>Goals and workload are fictional. An approved ILP must map goals to an approved, versioned curriculum and account for accommodations.</span></div>${renderHomeSetupSteps(state, route)}${renderHomeStepGate(state, route)}<div class="ep-split ep-panel-grid ep-home-split"><section class="ep-panel">${window.appShared.panelHeader("Propose a weekly plan", `<span class="ep-panel-note">STATUS · ${escapeHtml(state.ilpStatus.toUpperCase())}</span>`)}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="home-workflow" data-home-flow="ilp"><div class="ep-fields"><label class="ep-field"><span>Curriculum objective</span><select name="objective">${["Mathematics · fractions", "Reading · comprehension", "Science · observations"].map((item) => `<option${selectedOption(ilp?.objective, item)}>${item}</option>`).join("")}</select></label><label class="ep-field"><span>Weekly learning time (minutes)</span><input type="number" name="weeklyMinutes" min="30" max="1800" value="${escapeHtml(ilp?.weeklyMinutes ?? "900")}"></label><label class="ep-field"><span>Target review date</span><input type="date" name="reviewAt" value="${escapeHtml(ilp?.reviewAt ?? "2026-11-01")}"></label><label class="ep-field"><span>Offline activity target per week</span><input type="number" name="offlineTargets" min="0" max="14" value="${escapeHtml(ilp?.offlineTargets ?? "3")}"></label><label class="ep-check"><input type="checkbox" name="support" ${!ilp || ilp.support ? "checked" : ""}><span>Include parent-supervised project and accessibility supports</span></label></div><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Save proposed ILP ${icon("arrow")}</button></div></form></div></section><aside class="ep-panel">${window.appShared.panelHeader("Plan approval")}<div class="ep-card ep-panel-body">${homeStatusRow({ label: "Parent approval", value: ilpLabel, tone: ilpTone, iconName: "shield" })}${ilp ? epMetaChips([["target", ilp.objective || "Objective not set"], ["clock", `${ilp.weeklyMinutes || "—"} min a week`], ["activity", `${ilp.offlineTargets ?? "—"} offline activities a week`], ["calendar", `Review ${formatHomeDate(ilp.reviewAt)}`]]) : state.ilpStatus === "Draft" ? '<p class="ep-empty-line">No plan proposed yet.</p>' : '<p class="ep-caption">Plan details are not available in this browser.</p>'}${state.ilpStatus === "Proposed" ? `<button class="ep-button ep-button-primary" type="button" data-home-action="approve-ilp">Approve sample plan ${icon("arrow")}</button>` : ""}${state.ilpStatus === "Approved" ? `<a class="ep-pill-link" href="#home-calendar">Open the weekly calendar ${icon("arrow")}</a>` : ""}</div></aside></div>`,
-    },
-    "home-portfolio": {
-      title: "Family learning portfolio",
-      subtitle: "PARENT REVIEW · EVIDENCE PROVENANCE",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("file")}<span>Portfolio entries are learner or guardian submissions. Parent verification is an attestation, not a formal grade or official qualification.</span></div>${state.portfolio.length ? `<div class="ep-grid ep-stats">${epStat({ value: String(state.portfolio.length), label: "Portfolio entries", iconName: "folder-open", tone: "blue" })}${epStat({ value: `${approvedEntries} of ${state.portfolio.length}`, label: "Verified by a parent", iconName: "shield", tone: "green" })}${epStat({ value: String(pendingEntries), label: "Awaiting your review", iconName: "clock", tone: "orange" })}</div>` : ""}<section class="ep-panel">${window.appShared.panelHeader("Add an activity")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="home-workflow" data-home-flow="project"><div class="ep-fields"><label class="ep-field"><span>Activity or project</span><input name="projectTitle" maxlength="120" placeholder="What your child did" required></label><label class="ep-field"><span>Reflection (optional)</span><textarea name="reflection" rows="2" maxlength="600" placeholder="What did they notice or learn?"></textarea></label></div><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Add to portfolio</button></div></form></div></section><section class="ep-panel">${window.appShared.panelHeader("Submitted activities")}<div class="ep-card ep-panel-body">${state.portfolio.length ? `<div class="ep-record-list">${state.portfolio.map((entry, index) => {
-        const verified = entry.status === "Parent verified";
-        return epRecord({
-          title: entry.title,
-          detail: `${entry.reflection || "No reflection added"} · ${entry.createdAt}`,
-          iconName: verified ? "circle-check" : "file",
-          tone: verified ? "green" : "orange",
-          badge: entry.status,
-          actions: verified ? "" : `<button class="ep-button ep-button-secondary" type="button" data-home-action="verify-entry" data-entry="${index}">Verify offline activity</button>`,
-        });
-      }).join("")}</div>` : '<p class="ep-empty-line">No portfolio entries yet. Add an activity above.</p>'}</div></section>`,
-    },
-    "home-reports": {
-      title: "Weekly family report",
-      subtitle: "VERIFIED RECORDS ONLY · SAMPLE SUMMARY",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("chart")}<span>This summary uses only demo activity completion and parent-verified portfolio entries. No test marks or mastery scores are invented, and academic mastery is not measured.</span></div><div class="ep-grid ep-stats">${epStat({ value: `${completedBlocks} of ${state.blocks.length}`, label: "Activities marked complete", iconName: "circle-check", tone: "green" })}${epStat({ value: ilpLabel, label: "Learning plan", iconName: "target", tone: "purple" })}${state.portfolio.length ? `${epStat({ value: `${approvedEntries} of ${state.portfolio.length}`, label: "Parent-verified portfolio items", iconName: "shield", tone: "blue" })}${epStat({ value: String(pendingEntries), label: "Awaiting family review", iconName: "clock", tone: "orange" })}` : ""}</div><section class="ep-panel">${window.appShared.panelHeader("Learning activity", state.blocks.length ? `<span class="ep-panel-note">${completedBlocks} COMPLETE · ${unfinished} TO GO</span>` : "")}<div class="ep-card ep-panel-body">${state.blocks.length ? `<div class="ep-record-list">${state.blocks.map((block) => {
-        const complete = block.status === "Complete";
-        return epRecord({ title: `${block.time} · ${block.title}`, detail: block.subject, iconName: complete ? "check" : "calendar", tone: complete ? "green" : "blue", badge: block.status, badgeTone: complete ? "green" : "orange" });
-      }).join("")}</div>` : '<p class="ep-empty-line">No scheduled activity is available.</p>'}</div></section><div class="ep-split ep-panel-grid"><section class="ep-panel">${window.appShared.panelHeader("Portfolio evidence", `<a class="ep-pill-link" href="#home-portfolio">Open portfolio ${icon("arrow")}</a>`)}<div class="ep-card ep-panel-body">${state.portfolio.length ? `<div class="ep-record-list">${state.portfolio.map((entry) => {
-        const verified = entry.status === "Parent verified";
-        return epRecord({ title: entry.title, detail: `Portfolio activity · ${entry.createdAt}`, iconName: verified ? "circle-check" : "file", tone: verified ? "green" : "orange", badge: entry.status });
-      }).join("")}</div>` : '<p class="ep-empty-line">No portfolio evidence yet.</p>'}</div></section><section class="ep-panel">${window.appShared.panelHeader("Evidence summary")}<div class="ep-card ep-panel-body"><p>Activity completion is not proof of mastery. Academic objectives require validated assessment evidence and appropriate teacher review.</p><div class="ep-actions"><a class="ep-button ep-button-secondary" href="#home-portfolio">Review portfolio evidence ${icon("arrow")}</a><button class="ep-button ep-button-primary" type="button" data-action="download-home-report">Download demo activity report ${icon("arrow")}</button></div>${state.reportExports.length ? `<div class="home-export-history"><strong>Saved to this account</strong><div class="ep-record-list">${state.reportExports.map((item) => epRecord({ title: `${item.format} report`, detail: item.createdAt, iconName: "download", tone: "teal", badge: item.status, badgeTone: "slate" })).join("")}</div></div>` : ""}</div></section></div>`,
-    },
-    "home-mentor": {
-      title: "Request mentor support",
-      subtitle: "HUMAN REVIEW · FAMILY-INITIATED",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("help")}<span>This is not an emergency or monitoring service. For immediate danger, contact a trusted adult and local emergency services.</span></div><div class="ep-split ep-panel-grid ep-home-split"><section class="ep-panel">${window.appShared.panelHeader("Ask for an academic check-in")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="home-workflow" data-home-flow="mentor"><div class="ep-fields"><label class="ep-field"><span>Topic</span><select name="topic"><option>Learning plan review</option><option>Subject learning support</option><option>Wellbeing or workload concern</option><option>Offline learning ideas</option></select></label><label class="ep-field"><span>Preferred contact window</span><select name="window"><option>This week</option><option>Next week</option></select></label></div><label class="ep-field"><span>What would you like help with?</span><textarea name="details" rows="4" placeholder="Share only necessary information"></textarea></label><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Save demo support request ${icon("arrow")}</button></div></form></div></section><aside class="ep-panel">${window.appShared.panelHeader("Your requests", state.mentorRequests.length ? `<span class="ep-panel-note">${state.mentorRequests.length} SAVED</span>` : "")}<div class="ep-card ep-panel-body">${state.mentorRequests.length ? `<div class="ep-record-list home-mentor-list">${state.mentorRequests.map((request) => epRecord({ title: request.topic, detail: request.details || "No details added", iconName: "message", tone: "purple", badge: request.status, badgeTone: "slate" })).join("")}</div>` : '<p class="ep-empty-line">No support requests saved yet.</p>'}<p class="ep-caption">Requests stay in this demo. No mentor is contacted.</p></div></aside></div>`,
-    },
     "home-exams": {
       title: "External exam pathways",
       subtitle: "INFORMATIONAL ONLY · VERIFY WITH PROVIDERS",
@@ -1065,6 +919,8 @@ export const familyCollaborationRoutes = {
     kind: "tutor_request",
     title: "Tutor support and management",
     description: "Ask an educator assigned to your learner about tutoring or a schedule. This is a request, not a hire, booking, or payment.",
+    educatorTitle: "Tutoring requests",
+    educatorDescription: "Record a tutoring or schedule note for a learner in your course. Their family can see it and reply. This is not a booking or payment.",
   },
   "competition-center": {
     kind: "competition_entry",
@@ -1075,6 +931,8 @@ export const familyCollaborationRoutes = {
     kind: "experiential_project",
     title: "Experiential project",
     description: "Create a project record, share progress with an assigned educator, and receive feedback and a final review. This does not certify skills or execute experiments.",
+    educatorTitle: "Project studio",
+    educatorDescription: "Create a project for a learner in your course, then give feedback and a final review. Their family can see it and reply. This does not certify skills.",
   },
 };
 
@@ -1230,8 +1088,9 @@ export function renderFamilyRecordCard(record, account, route, curricula = []) {
   const details = Object.entries(record.details || {})
     .map(([key, value]) => `<div><dt>${escapeHtml(labels[key] || key)}</dt><dd>${escapeHtml(String(value))}</dd></div>`)
     .join("");
+  const fileCount = (record.files || []).length;
   const files = (record.files || []).map((file) =>
-    `<a class="ep-button ep-button-secondary" href="${escapeHtml(file.downloadUrl)}">${icon("download")} ${escapeHtml(file.name)} · ${Math.ceil(Number(file.sizeBytes) / 1024)} KB</a>`,
+    `<a class="ep-button ep-button-secondary" href="${escapeHtml(file.downloadUrl)}" title="${escapeHtml(file.uploadedBy ? `Added by ${file.uploadedBy}` : file.name)}">${icon("download")} ${escapeHtml(file.name)} · ${Math.ceil(Number(file.sizeBytes) / 1024)} KB</a>`,
   ).join("");
   const messages = (record.messages || []).map((item) => `
     <article class="family-thread-message ${Number(item.authorId) === Number(account.id) ? "is-current-user" : ""}">
@@ -1243,6 +1102,12 @@ export function renderFamilyRecordCard(record, account, route, curricula = []) {
       <label class="ep-field"><span>Reply to ${Number(account.id) === Number(record.guardian_id) ? "the assigned educator" : "the family"}</span><textarea name="message" rows="2" maxlength="4000" required></textarea></label>
       <div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-secondary" type="submit">Send reply</button></div>
     </form>` : '<p class="ep-caption">This conversation is closed.</p>';
+  const maxFiles = window.appShared.attachmentMaxFiles;
+  const addFilesForm = canReply && fileCount < maxFiles ? `<details class="ep-disclosure"><summary>${icon("upload")} Add files</summary>
+    <form class="ep-form" data-form="family-record-files" data-record-id="${escapeHtml(record.id)}" data-file-count="${fileCount}">
+      <div class="ep-fields">${window.appShared.familyRecordFileField(fileCount)}</div>
+      <div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-secondary" type="submit">Upload files</button></div>
+    </form></details>` : "";
   const isOwner = Number(record.created_by) === Number(account.id);
   const canEdit = isOwner && ["draft", "revision_requested"].includes(record.status);
   const editTitle = ["academic-year", "competition-center"].includes(route)
@@ -1265,7 +1130,8 @@ export function renderFamilyRecordCard(record, account, route, curricula = []) {
     <div class="ep-family-record-head">${epAvatar(record.learner_name)}<span class="ep-record-copy"><strong>${escapeHtml(record.title)}</strong><small>${escapeHtml(record.learner_name)} · ${escapeHtml(record.kind.replaceAll("_", " "))}</small></span>${epBadge(statusLabel, familyRecordStatusTone(record.status))}</div>
     ${epMetaChips([["user-round", `By ${record.creator_name}`], ["clock", new Date(record.created_at).toLocaleString()], ...(record.assigned_name ? [["users", `Assigned to ${record.assigned_name}`]] : [])])}
     ${details ? `<dl class="ep-detail-grid">${details}</dl>` : ""}
-    ${files ? `<div class="ep-actions">${files}</div>` : ""}
+    ${files ? `<div class="ep-work-block ep-work-files"><span>${icon("file")} Attached files</span><div class="ep-actions ep-attachment-list">${files}</div></div>` : ""}
+    ${addFilesForm}
     ${editForm}
     ${reviews ? `<section class="family-thread">${reviews}</section>` : ""}
     ${reviewForm}
@@ -1281,7 +1147,8 @@ export async function renderFamilyCollaborationPage(route) {
   const parent = account?.role === "parent";
   const educator = ["teacher", "tutor", "admin", "system"].includes(account?.role);
   const student = account?.role === "student";
-  const title = student && config.studentTitle ? config.studentTitle : config.title;
+  const teacherRole = ["teacher", "tutor"].includes(account?.role);
+  const title = student && config.studentTitle ? config.studentTitle : teacherRole && config.educatorTitle ? config.educatorTitle : config.title;
   const studentWorkspaceRoute = ["competition-center", "experiential-studio", "development-library"].includes(route);
   const studentReadRoute = studentWorkspaceRoute || route === "learning-materials";
   if (!parent && !educator && !(student && studentReadRoute)) {
@@ -1320,7 +1187,7 @@ export async function renderFamilyCollaborationPage(route) {
     let parentForm = "";
     if (canCreate) {
       parentForm = learners.length ? `<div class="ep-split ep-panel-grid ep-home-split"><section class="ep-panel">${window.appShared.panelHeader(parent ? "Create a family submission" : "Create a learner record")}<div class="ep-card ep-panel-body">
-        <p>${escapeHtml(student && config.studentDescription ? config.studentDescription : config.description)} File attachments are disabled; previously stored attachments remain available in existing records.</p>
+        <p>${escapeHtml(student && config.studentDescription ? config.studentDescription : teacherRole && config.educatorDescription ? config.educatorDescription : config.description)}</p>
         <form class="ep-form" data-form="family-record-submit" data-route="${escapeHtml(route)}" data-kind="${escapeHtml(config.kind)}">
           <div class="ep-fields">
             <label class="ep-field"><span>${student ? "Your learner account" : "Linked learner"}</span><select name="learnerId" data-family-learner required ${student ? "disabled" : ""}>${learnerOptions}</select>${student ? `<input type="hidden" name="learnerId" value="${escapeHtml(account.id)}">` : ""}</label>
@@ -1328,13 +1195,16 @@ export async function renderFamilyCollaborationPage(route) {
               ? `<label class="ep-field"><span>${student ? "Assigned educator" : "Assigned educator (optional)"}</span><select name="assignedTo" data-family-educator ${student ? "required" : ""}><option value="">${student ? "Choose an assigned educator" : "Any educator assigned to this learner"}</option>${educatorOptions}</select><small class="ep-caption">Only educators assigned to this learner’s published courses are listed.</small></label>`
               : `<input type="hidden" name="assignedTo" value="${escapeHtml(account.id)}"><p class="ep-caption">Your educator account must currently be assigned to this learner’s published course.</p>`}
             ${renderFamilyRecordFields(route, {}, true, approvedCurricula)}
+            ${window.appShared.familyRecordFileField()}
           </div>
           <div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-secondary" type="submit" name="intent" value="draft">Save draft</button><button class="ep-button ep-button-primary" type="submit" name="intent" value="submit">Submit for review ${icon("arrow")}</button></div>
-        </form></div></section>${renderFamilyRecordHowItWorks(parent)}</div>` : `<section class="ep-card ep-message"><h2>No approved linked learners</h2><p>Complete parent/student account approval and link an approved learner before submitting records.</p><a class="ep-button ep-button-secondary" href="#family-setup">Open family setup ${icon("arrow")}</a></section>`;
+        </form></div></section>${renderFamilyRecordHowItWorks(parent)}</div>` : teacherRole
+        ? `<section class="ep-card ep-message"><h2>No learners yet</h2><p>Learners appear here once they are actively enrolled in a course you created or are assigned to.</p><a class="ep-button ep-button-secondary" href="#tutor-roster">Open my learners ${icon("arrow")}</a></section>`
+        : `<section class="ep-card ep-message"><h2>No approved linked learners</h2><p>Complete parent/student account approval and link an approved learner before submitting records.</p><a class="ep-button ep-button-secondary" href="#family-setup">Open family setup ${icon("arrow")}</a></section>`;
     }
     const rows = recordsData.records.map((record) => renderFamilyRecordCard(record, account, route, approvedCurricula)).join("");
     const educatorNote = educator
-      ? `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Only submissions assigned to you or to educators assigned to these learners are shown. Parent replies and educator feedback are saved in the thread. New file attachments are disabled; existing attachments remain access-controlled.</span></div>`
+      ? `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Only submissions assigned to you or to educators assigned to these learners are shown. Parent replies and educator feedback are saved in the thread.</span></div>`
       : `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Submissions are private to your linked family and the assigned educator team. Academic plans are planning records, reward requests do not create monetary value, and profile notes do not change verified account details.</span></div>`;
     const content = `${educatorNote}${renderFamilyRecordSummary(recordsData.records, parent)}${parentForm}
       <section class="ep-panel">${window.appShared.panelHeader(parent ? "Your family submissions" : student && config.studentListTitle ? config.studentListTitle : "Family submissions for your learners", epBadge(`${recordsData.records.length} record${recordsData.records.length === 1 ? "" : "s"}`))}<div class="ep-card ep-panel-body">
@@ -1351,7 +1221,7 @@ export async function renderFamilyCollaborationPage(route) {
 
 export function renderHomeOperationsPage(route) {
   const screen = window.appShared.specScreenByRoute[route];
-  if (!screen || !["family-records", "academic-year", "learning-materials", "timetable-attendance", "assignments-hub", "exams-reports", "parent-monitoring", "family-rewards", "development-library", "tutor-management", "ai-learning-center", "school-admin-settings"].includes(route)) return null;
+  if (!screen || !["timetable-attendance", "school-admin-settings"].includes(route)) return null;
   if (route === "school-admin-settings" && currentApiUser()?.role !== "system") {
     return {
       title: screen.title,
@@ -1366,349 +1236,72 @@ export function renderHomeOperationsPage(route) {
       content: epPage(`<div class="ep-notice ep-notice-line ep-tone-blue">${icon("info")}<span>Shared events, roster management and attendance are handled in the Super Admin workspace. Family learning routines remain available in your private family planner.</span></div><section class="ep-panel">${window.appShared.panelHeader("Where to plan and follow learning time", "", "calendar")}<div class="ep-grid ep-feature-grid ep-feature-grid-3">${parentFeatureCard({ title: "Family planner", text: "Weekly routines, goals, activities and learning expenses for the family.", iconName: "calendar-check", tone: "teal", href: "#family-planner", linkLabel: "Open planner" })}${parentFeatureCard({ title: "Home weekly calendar", text: "The Home School view of the same family routines and activities.", iconName: "calendar", tone: "blue", href: "#home-calendar", linkLabel: "Open calendar" })}${parentFeatureCard({ title: "Live classes", text: "Scheduled and live classes for your linked learners.", iconName: "video", tone: "purple", href: "#live-classes", linkLabel: "View classes" })}</div></section>`),
     };
   }
+  // Super Admin: public website content, inquiries and homeschool admin settings.
   const state = readHomeOperationsState();
-  // The public-site admin branch below does not use a learner; the others need one.
-  const learner = homeOperationsProfile(state)
-    ?? (route === "school-admin-settings" ? { id: "", name: "", ageBand: "", grade: "", curriculum: "" } : null);
-  if (!learner) return null;
-  const profileOptions = state.profiles.map((profile) => `<option value="${escapeHtml(profile.id)}" ${profile.id === learner.id ? "selected" : ""}>${escapeHtml(profile.name)} · ${escapeHtml(profile.grade)}</option>`).join("");
-  const profileSwitcher = `<section class="panel homeops-profile-switch"><div><span class="side-kicker">ACTIVE DEMO LEARNER</span><strong>${escapeHtml(learner.name)}</strong><small>${escapeHtml(learner.ageBand)} years · ${escapeHtml(learner.grade)} · ${escapeHtml(learner.curriculum)}</small></div><form data-form="home-ops" data-home-flow="switch-profile"><label class="mock-field"><span>Switch learner</span><select name="profileId" required>${profileOptions}</select></label><button class="secondary-button" type="submit">Open learner</button></form></section>`;
-  const formPanel = (heading, flow, fields, submitLabel) => `<section class="panel homeops-form-panel">${window.appShared.cardHeader(heading, '<span class="subtle-label">LOCAL DEMO · SESSION ONLY</span>')}<form class="mock-form" data-form="home-ops" data-home-flow="${flow}"><div class="mock-fields">${fields}</div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">${submitLabel} ${icon("arrow")}</button></div></form></section>`;
-  const activeAssignments = state.assignments.filter((item) => item.profileId === learner.id);
-  const activeExams = state.exams.filter((item) => item.profileId === learner.id);
-  const currentPlan = state.academicPlans[learner.id] ?? null;
   const optionList = (values) => values.map((value) => `<option>${escapeHtml(value)}</option>`).join("");
-  let title = screen.title;
-  let subtitle = "HOMESCHOOL WORKSPACE · FICTIONAL DATA";
-  let content = "";
-
-  if (route === "family-records") {
-    const profileRows = state.profiles.map((profile) => window.appShared.renderHomeOperationsRecord(
-      `${profile.name} · ${profile.ageBand} years`,
-      `${profile.grade} · ${profile.curriculum} · Guardian: ${profile.guardianName} · Emergency contact: ${profile.emergencyName} (${profile.emergencyPhone})`,
-      profile.id === learner.id ? "Active learner" : "Linked demo learner",
-      profile.id === learner.id ? "" : `<button class="secondary-button" type="button" data-homeops-action="select-profile" data-profile-id="${escapeHtml(profile.id)}">Make active</button>`,
-    )).join("");
-    const historyRows = [
-      ...activeAssignments.map((item) => [item.title, `${item.subject} · ${item.status}${item.grade ? ` · ${item.grade}/${item.maxScore}` : ""}`, item.status]),
-      ...activeExams.map((item) => [item.title, `${item.type} · ${item.subject}${item.score !== undefined ? ` · ${item.score}/${item.maxScore}` : ""}`, item.resultStatus ?? "Planned"]),
-    ].map(([entryTitle, detail, status]) => window.appShared.renderHomeOperationsRecord(entryTitle, detail, status)).join("");
-    content = `<div class="sample-banner">${icon("shield")}<span>Use fictional details only. Profiles, contacts, and permissions are saved to your account; identity and family relationships are not verified.</span></div>
-      <section class="panel">${window.appShared.cardHeader("Children and sibling profiles", `<span class="subtle-label">${state.profiles.length} DEMO LEARNERS</span>`)}<div class="spec-record-list">${profileRows || '<p class="empty-state">No demo learner profiles yet.</p>'}</div></section>
-      ${formPanel("Register another learner", "add-profile", `
-        <label class="mock-field"><span>Student name</span><input name="name" maxlength="80" placeholder="Fictional learner name" required></label>
-        <label class="mock-field"><span>Age band</span><select name="ageBand" required>${optionList(["5–7", "8–10", "11–14", "15–17"])}</select></label>
-        <label class="mock-field"><span>Grade / academic level</span><input name="grade" placeholder="e.g. Grade 6" required></label>
-        <label class="mock-field"><span>Curriculum</span><select name="curriculum" required>${optionList(["British", "American", "Cambridge", "National", "Customized"])}</select></label>
-        <label class="mock-field"><span>Parent / guardian name</span><input name="guardianName" placeholder="Demo guardian" required></label>
-        <label class="mock-field"><span>Relationship</span><select name="relationship" required>${optionList(["Parent / guardian · sample", "Caregiver · sample"])}</select></label>
-        <label class="mock-field"><span>Emergency contact name</span><input name="emergencyName" placeholder="Fictional contact"></label>
-        <label class="mock-field"><span>Emergency contact number</span><input name="emergencyPhone" type="tel" placeholder="Do not enter a real number"></label>
-        <label class="mock-field"><span>Learning preference</span><select name="preferences" required>${optionList(["Step by step", "Read and practise", "Watch and discuss", "Build a project"])}</select></label>
-        <label class="mock-check"><input name="tutorAccess" type="checkbox" checked><span>Allow assigned tutor access in this demo</span></label>
-        <label class="mock-check"><input name="reportsAccess" type="checkbox" checked><span>Include this learner in family reports</span></label>`, "Add demo learner")}
-      <section class="panel">${window.appShared.cardHeader(`Academic history · ${learner.name}`, '<span class="subtle-label">SESSION DEMO RECORDS</span>')}<div class="spec-record-list">${historyRows || '<p class="empty-state">Assignments and exam results will appear here after you create demo records.</p>'}</div><div class="spec-record-actions"><a class="secondary-button" href="#academic-year">Academic plan ${icon("arrow")}</a><a class="secondary-button" href="#exams-reports">Shared course schoolwork ${icon("arrow")}</a><a class="secondary-button" href="#home-legacy-assignments">Private Home School assignments ${icon("arrow")}</a><a class="secondary-button" href="#home-legacy-exams">Private Home School mock exams ${icon("arrow")}</a></div></section>`;
-  } else if (route === "academic-year") {
-    const objectives = currentPlan?.objectives ?? [];
-    const completedObjectives = objectives.filter((item) => item.status === "Complete").length;
-    const objectiveRows = objectives.map((item, index) => window.appShared.renderHomeOperationsRecord(
-      item.title,
-      `${item.subject} · target ${item.targetDate || "not set"}`,
-      item.status,
-      `<button class="secondary-button" type="button" data-homeops-action="toggle-objective" data-objective-index="${index}">${item.status === "Complete" ? "Reopen" : "Mark complete"}</button>`,
-    )).join("");
-    content = `<div class="sample-banner">${icon("help")}<span>Curriculum choices are planning examples, not approved syllabus mappings. Objective completion is a family demo record, not verified mastery or grade promotion.</span></div>
-      ${profileSwitcher}
-      <div class="spec-stats"><article class="spec-stat-card"><strong>${currentPlan?.academicYear ?? "Not planned"}</strong><small>Academic year · demo</small></article><article class="spec-stat-card"><strong>${objectives.length ? `${completedObjectives}/${objectives.length}` : "0"}</strong><small>Objectives complete · demo</small></article><article class="spec-stat-card"><strong>${currentPlan?.weeklyHours ?? "—"}</strong><small>Weekly learning hours</small></article><article class="spec-stat-card"><strong>${currentPlan?.promotionTarget ?? "Not set"}</strong><small>Promotion target · planning only</small></article></div>
-      ${formPanel("Annual and semester plan", "save-academic-plan", `
-        <label class="mock-field"><span>Academic year</span><select name="academicYear" required>${optionList(["2026–27", "2027–28", "Custom year"])}</select></label>
-        <label class="mock-field"><span>Term / semester</span><select name="semester" required>${optionList(["Full academic year", "Semester 1", "Semester 2", "Custom term"])}</select></label>
-        <label class="mock-field"><span>Curriculum</span><select name="curriculum" required>${optionList(["British", "American", "Cambridge", "National", "Customized"])}</select></label>
-        <label class="mock-field"><span>Grade / level</span><input name="grade" value="${escapeHtml(learner.grade)}" required></label>
-        <label class="mock-field"><span>Subjects</span><input name="subjects" placeholder="Mathematics, English, Science" required></label>
-        <label class="mock-field"><span>Learning hours per week</span><input name="weeklyHours" type="number" min="1" max="60" value="8" required></label>
-        <label class="mock-field"><span>Promotion target grade · planning only</span><input name="promotionTarget" placeholder="e.g. Grade 10"></label>
-        <label class="mock-field"><span>Year goal and promotion plan</span><textarea name="annualGoal" rows="3" placeholder="Record the family learning goal and review criteria" required></textarea></label>
-        <label class="mock-field"><span>Current chapter / topic</span><input name="chapter" placeholder="e.g. Fractions and equivalent values"></label>`, "Save academic plan")}
-      ${formPanel("Add a mapped learning objective", "add-objective", `
-        <label class="mock-field"><span>Objective</span><input name="title" maxlength="120" placeholder="Observable learning goal" required></label>
-        <label class="mock-field"><span>Subject</span><select name="subject" required>${optionList(["Mathematics", "Reading and writing", "Science", "Technology", "Life skills"])}</select></label>
-        <label class="mock-field"><span>Target date</span><input name="targetDate" type="date"></label>
-        <label class="mock-field"><span>Planning period</span><select name="period" required>${optionList(["Annual", "Semester", "Monthly", "Weekly", "Daily"])}</select></label>`, "Add objective")}
-      <section class="panel">${window.appShared.cardHeader("Curriculum coverage and progression")}<p class="demo-disclaimer">Coverage below reflects only objectives explicitly checked in this demo. It is not an accredited curriculum report.</p><div class="spec-record-list">${objectiveRows || '<p class="empty-state">Create a plan and add objectives to build a sample curriculum map.</p>'}</div><div class="report-stat-row"><div><strong>${objectives.length ? Math.round((completedObjectives / objectives.length) * 100) : 0}%</strong><span>Objective checklist completion</span></div><div><strong>${escapeHtml(currentPlan?.semester ?? "Not set")}</strong><span>Current planning period</span></div></div></section>`;
-  } else if (route === "learning-materials") {
-    const rows = state.materials.filter((item) => item.profileId === learner.id).map((item) => window.appShared.renderHomeOperationsRecord(
-      item.title,
-      `${item.format} · ${item.subject} · ${item.grade} · ${item.file || item.source || "No source reference"}`,
-      item.status,
-      `<button class="secondary-button" type="button" data-homeops-action="preview-material" data-material-id="${escapeHtml(item.id)}">Preview</button>`,
-    )).join("");
-    content = `<div class="sample-banner">${icon("shield")}<span>Video, PDF, audio, live, and recorded lesson entries are metadata previews only. No file is uploaded, streamed, downloaded, or recorded.</span></div>${profileSwitcher}
-      ${formPanel("Add a lesson or resource", "add-material", `
-        <label class="mock-field"><span>Title</span><input name="title" maxlength="120" placeholder="Lesson or resource title" required></label>
-        <label class="mock-field"><span>Format</span><select name="format" required>${optionList(["Reading material", "PDF worksheet", "Video lecture", "Audio lesson", "Interactive lesson", "Live online class", "Recorded class", "Practice exercise"])}</select></label>
-        <label class="mock-field"><span>Subject</span><select name="subject" required>${optionList(["Mathematics", "Reading and writing", "Science", "Technology", "Art and creativity", "Physical education"])}</select></label>
-        <label class="mock-field"><span>Grade</span><input name="grade" value="${escapeHtml(learner.grade)}" required></label>
-        <label class="mock-field"><span>Chapter / topic</span><input name="chapter" placeholder="Chapter, unit, or topic" required></label>
-        <label class="mock-field"><span>Source URL or citation</span><input name="source" placeholder="Optional demo reference"></label>
-        <label class="mock-check"><input name="offline" type="checkbox"><span>Mark as a planned offline resource</span></label>`, "Save resource metadata")}
-      <section class="panel">${window.appShared.cardHeader("Learner materials", `<span class="subtle-label">${state.materials.filter((item) => item.profileId === learner.id).length} SESSION ITEMS</span>`)}<div class="spec-record-list">${rows || '<p class="empty-state">Add demo lesson or resource metadata to see it here.</p>'}</div><div class="spec-record-actions"><a class="secondary-button" href="#development-library">Open digital library ${icon("arrow")}</a><a class="secondary-button" href="#academic-year">Map curriculum objectives ${icon("arrow")}</a></div></section>`;
-  } else if (route === "assignments-hub") {
-    const assignmentOptions = activeAssignments.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.title)} · ${escapeHtml(item.status)}</option>`).join("");
-    const assignmentRows = activeAssignments.map((item) => window.appShared.renderHomeOperationsRecord(
-      `${item.title} · due ${item.dueDate}`,
-      `${item.subject} · ${item.chapter} · ${item.gradingMode} · ${item.submission?.file ?? "No file"}${item.feedback ? ` · Feedback: ${item.feedback}` : ""}${item.score !== undefined ? ` · Score ${item.score}/${item.maxScore}` : ""}`,
-      item.status,
-      item.status.startsWith("Graded") ? `<button class="secondary-button" type="button" data-homeops-action="resubmit-assignment" data-assignment-id="${escapeHtml(item.id)}">Resubmit</button>` : "",
-    )).join("");
-    content = `<div class="sample-banner">${icon("shield")}<span>Assignment status, submissions, feedback, and marks are fictional session data; no files are uploaded or grades published.</span></div>${profileSwitcher}
-      ${formPanel("Create subject or chapter homework", "create-assignment", `
-        <label class="mock-field"><span>Assignment title</span><input name="title" maxlength="120" placeholder="Homework or project title" required></label>
-        <label class="mock-field"><span>Assignment type</span><select name="type" required>${optionList(["Homework", "Practice quiz", "Reading response", "Project", "Practical activity"])}</select></label>
-        <label class="mock-field"><span>Subject</span><select name="subject" required>${optionList(["Mathematics", "Reading and writing", "Science", "Technology", "Life skills"])}</select></label>
-        <label class="mock-field"><span>Chapter / topic</span><input name="chapter" placeholder="Chapter or topic" required></label>
-        <label class="mock-field"><span>Deadline</span><input name="dueDate" type="date" required></label>
-        <label class="mock-field"><span>Maximum points</span><input name="maxScore" type="number" min="1" max="1000" value="10" required></label>
-        <label class="mock-field"><span>Grading mode</span><select name="gradingMode" required>${optionList(["Manual teacher review", "Illustrative automatic check", "Parent feedback only"])}</select></label>
-        <label class="mock-field"><span>Late submission policy</span><select name="latePolicy" required>${optionList(["Accept and label late", "Request parent review", "No late work · sample policy"])}</select></label>
-        `, "Create assignment")}
-      <div class="homeops-two-column">
-        <section class="panel">${window.appShared.cardHeader("Submit or complete online")}<p class="demo-disclaimer">A learner can enter a short response; no file upload is available.</p>${activeAssignments.length ? `<form class="mock-form" data-form="home-ops" data-home-flow="submit-assignment"><div class="mock-fields"><label class="mock-field"><span>Assignment</span><select name="assignmentId" required>${assignmentOptions}</select></label><label class="mock-field"><span>Written response</span><textarea name="response" rows="3" maxlength="1000" placeholder="Type a fictional response"></textarea></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save learner submission</button></div></form>` : '<p class="empty-state">Create a sample assignment before submitting learner work.</p>'}</section>
-        <section class="panel">${window.appShared.cardHeader("Teacher grading and feedback")}<p class="demo-disclaimer">Marks and comments are illustrative; no academic grade is issued.</p>${activeAssignments.length ? `<form class="mock-form" data-form="home-ops" data-home-flow="grade-assignment"><div class="mock-fields"><label class="mock-field"><span>Submitted assignment</span><select name="assignmentId" required>${assignmentOptions}</select></label><label class="mock-field"><span>Sample score</span><input name="score" type="number" min="0" max="1000" required></label><label class="mock-field"><span>Feedback</span><textarea name="feedback" rows="3" maxlength="500" required></textarea></label><label class="mock-field"><span>Next step</span><select name="nextStep" required>${optionList(["Complete", "Revise and resubmit", "Discuss with tutor"])}</select></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save provisional feedback</button></div></form>` : '<p class="empty-state">Assignments appear here after creation.</p>'}</section>
-      </div>
-      <section class="panel">${window.appShared.cardHeader("Assignment progress", `<span class="subtle-label">${activeAssignments.length} ITEMS · ${activeAssignments.filter((item) => item.status.startsWith("Graded")).length} REVIEWED</span>`)}<div class="spec-record-list">${assignmentRows || '<p class="empty-state">Create a homework item to begin the demo workflow.</p>'}</div></section>`;
-  } else if (route === "exams-reports") {
-    const examOptions = activeExams.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.title)} · ${escapeHtml(item.type)}</option>`).join("");
-    const examRows = activeExams.map((item) => window.appShared.renderHomeOperationsRecord(
-      `${item.title} · ${item.date}`,
-      `${item.type} · ${item.subject} · ${item.questionCount} questions · ${item.format} · ${item.score === undefined ? "No result recorded" : `Score ${item.score}/${item.maxScore} · ${item.gradeLabel}`}`,
-      item.resultStatus ?? "Scheduled · demo",
-    )).join("");
-    const gradedAssignments = activeAssignments.filter((item) => item.status.startsWith("Graded"));
-    const gradedExams = activeExams.filter((item) => item.score !== undefined);
-    const comparisonSubjects = ["Mathematics", "Reading and writing", "Science", "Technology", "Life skills"];
-    const comparisonRows = comparisonSubjects.map((subject) => {
-      const currentResults = [
-        ...gradedAssignments.filter((item) => item.subject === subject),
-        ...gradedExams.filter((item) => item.subject === subject),
-      ];
-      const currentPercent = currentResults.length
-        ? Math.round(currentResults.reduce((total, item) => total + (Number(item.score) / Number(item.maxScore)) * 100, 0) / currentResults.length)
-        : null;
-      const baseline = state.performanceBaselines.find((item) => item.profileId === learner.id && item.subject === subject);
-      const change = currentPercent !== null && baseline ? currentPercent - baseline.previousPercent : null;
-      return window.appShared.renderHomeOperationsRecord(
-        `${subject} · period comparison`,
-        `Previous period: ${baseline ? `${baseline.previousPercent}% (${baseline.period})` : "not recorded"} · Current demo average: ${currentPercent === null ? "no graded sample" : `${currentPercent}%`}${change === null ? "" : ` · Change ${change > 0 ? "+" : ""}${change} points`}`,
-        "Illustrative · not verified",
-      );
-    }).join("");
-    content = `<div class="sample-banner">${icon("shield")}<span>Exam attempts, auto-marking, manual marking, grades, comparisons, and report cards are sample-only. The timed local attempt below is recorded but is not a secure exam or official result.</span></div>${profileSwitcher}
-      ${formPanel("Schedule a chapter, subject, or term examination", "create-exam", `
-        <label class="mock-field"><span>Exam title</span><input name="title" maxlength="120" placeholder="Sample exam title" required></label>
-        <label class="mock-field"><span>Exam type</span><select name="type" required>${optionList(["Chapter test", "Subject test", "Monthly examination", "Midterm", "Final examination", "Mock test"])}</select></label>
-        <label class="mock-field"><span>Subject</span><select name="subject" required>${optionList(["Mathematics", "Reading and writing", "Science", "Technology"])}</select></label>
-        <label class="mock-field"><span>Chapter / scope</span><input name="chapter" placeholder="Chapter or exam scope" required></label>
-        <label class="mock-field"><span>Exam date</span><input name="date" type="date" required></label>
-        <label class="mock-field"><span>Question format</span><select name="format" required>${optionList(["MCQ", "Short answer", "Long answer", "Fill in the blanks", "True / false", "Matching", "Oral assessment", "Practical assessment"])}</select></label>
-        <label class="mock-field"><span>Number of questions</span><input name="questionCount" type="number" min="1" max="100" value="10" required></label>
-        <label class="mock-field"><span>Marking</span><select name="gradingMode" required>${optionList(["Illustrative auto result", "Manual marking preview"])}</select></label>`, "Schedule mock examination")}
-      ${renderLocalTimedExamPanel()}
-      <section class="panel">${window.appShared.cardHeader("Record a sample examination result")}<p class="demo-disclaimer">Any auto result below is a fabricated example, not generated from a real exam attempt.</p>${activeExams.length ? `<form class="mock-form" data-form="home-ops" data-home-flow="record-exam-result"><div class="mock-fields"><label class="mock-field"><span>Examination</span><select name="examId" required>${examOptions}</select></label><label class="mock-field"><span>Sample score</span><input name="score" type="number" min="0" max="1000" required></label><label class="mock-field"><span>Maximum score</span><input name="maxScore" type="number" min="1" max="1000" value="100" required></label><label class="mock-field"><span>Marker note</span><textarea name="markerNote" rows="2" placeholder="Optional sample marking note"></textarea></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save provisional result</button></div></form>` : '<p class="empty-state">Schedule a mock examination before recording a result.</p>'}</section>
-      <section class="panel">${window.appShared.cardHeader("Learner report card preview", `<span class="subtle-label">${learner.name.toUpperCase()} · NOT OFFICIAL</span>`)}<div class="report-stat-row"><div><strong>${gradedAssignments.length}</strong><span>Graded demo assignments</span></div><div><strong>${gradedExams.length}</strong><span>Recorded mock exams</span></div><div><strong>${currentPlan?.objectives?.filter((item) => item.status === "Complete").length ?? 0}</strong><span>Objectives checked</span></div></div><div class="spec-record-list">${examRows || '<p class="empty-state">No examinations recorded yet.</p>'}</div><div class="spec-record-actions"><button class="secondary-button" type="button" data-homeops-action="download-academic-report">Download demo report card CSV</button></div><p class="demo-disclaimer">The sample report includes only session data and is not an official transcript or report card.</p></section>
-      <section class="panel">${window.appShared.cardHeader("Subject performance comparison preview")}<p class="demo-disclaimer">Enter a fictional previous-period percentage to compare with current provisional marks. This is not a verified trend or school report.</p><form class="mock-form" data-form="home-ops" data-home-flow="save-performance-baseline"><div class="mock-fields"><label class="mock-field"><span>Subject</span><select name="subject" required>${optionList(comparisonSubjects)}</select></label><label class="mock-field"><span>Previous-period label</span><input name="period" maxlength="40" placeholder="e.g. Previous term · sample" required></label><label class="mock-field"><span>Previous-period score (%)</span><input name="previousPercent" type="number" min="0" max="100" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save comparison baseline</button></div></form><div class="spec-record-list">${comparisonRows}</div></section>`;
-  } else if (route === "parent-monitoring") {
-    const profileCards = state.profiles.map((profile) => {
-      const goals = state.goals.filter((item) => item.profileId === profile.id);
-      const completedObjectives = state.academicPlans[profile.id]?.objectives?.filter((item) => item.status === "Complete").length ?? 0;
-      return `<article class="panel parent-monitor-card"><div class="section-heading"><h2>${escapeHtml(profile.name)}</h2><span class="status-chip status-progress">${escapeHtml(profile.grade)} · demo</span></div><div class="report-stat-row"><div><strong>${goals.length}</strong><span>Family goals · demo</span></div><div><strong>${completedObjectives}</strong><span>Objectives checked · demo</span></div></div><p class="report-copy">This family overview contains local planning data only. Shared assignments, exam submissions, and educator-reviewed marks are shown in the schoolwork service.</p><a class="secondary-button" href="#exams-reports">Open shared schoolwork and report cards ${icon("arrow")}</a></article>`;
-    }).join("");
-    const goalRows = (state.goals ?? []).filter((item) => item.profileId === learner.id).map((item) => window.appShared.renderHomeOperationsRecord(item.title, `${item.target} · ${item.reviewDate || "Review date not set"}`, item.status)).join("");
-    const messageRows = (state.tutorMessages ?? []).filter((item) => item.profileId === learner.id).map((item) => window.appShared.renderHomeOperationsRecord(`Tutor check-in · ${item.subject}`, item.note, item.status)).join("");
-    const expenseRows = (state.expenses ?? []).filter((item) => item.profileId === learner.id).map((item) => window.appShared.renderHomeOperationsRecord(item.title, `${item.category} · ${item.amount} · ${item.date}`, "Planning note only")).join("");
-    content = `<div class="sample-banner">${icon("shield")}<span>Parent monitoring uses local demo records only. Home School schedule and attendance are maintained in the separate admin service.</span></div>
-      <div class="spec-record-actions"><a class="secondary-button" href="#timetable-attendance">Open Home School calendar and attendance ${icon("arrow")}</a></div>
-      <div class="homeops-monitor-grid">${profileCards}</div>${profileSwitcher}
-      ${formPanel("Set a family learning goal", "add-goal", `
-        <label class="mock-field"><span>Goal</span><input name="title" maxlength="100" placeholder="e.g. Read four days this week" required></label>
-        <label class="mock-field"><span>Goal category</span><select name="target" required>${optionList(["Study hours", "Lesson completion", "Homework", "Reading", "Offline activity", "Wellbeing break"])}</select></label>
-        <label class="mock-field"><span>Review date</span><input name="reviewDate" type="date"></label>
-        <label class="mock-field"><span>Family support note</span><input name="supportNote" placeholder="Optional reminder"></label>`, "Save family goal")}
-      <section class="panel">${window.appShared.cardHeader("Learning goals and tutor communication")}<div class="spec-record-list">${goalRows || '<p class="empty-state">Set a goal for the active learner.</p>'}${messageRows || ""}</div><form class="mock-form" data-form="home-ops" data-home-flow="send-tutor-message"><div class="mock-fields"><label class="mock-field"><span>Message topic</span><select name="subject" required>${optionList(["Learning plan check-in", "Assignment question", "Schedule adjustment", "General progress"])}</select></label><label class="mock-field"><span>Message preview</span><textarea name="note" rows="2" maxlength="400" placeholder="Fictional note only" required></textarea></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save tutor message preview</button></div></form></section>
-      <div class="homeops-two-column"><section class="panel">${window.appShared.cardHeader("Parent notifications and privacy")}<p class="report-copy">Choose a local preference; no email, SMS, push notification, or public ranking is sent.</p><form class="mock-form" data-form="home-ops" data-home-flow="save-parent-settings"><div class="mock-fields"><label class="mock-field"><span>Notification preference</span><select name="notifications" required>${["In-app preview", "Email · not connected", "SMS · not connected", "Off"].map((item) => `<option ${state.parentSettings.notifications === item ? "selected" : ""}>${escapeHtml(item)}</option>`).join("")}</select></label><label class="mock-check"><input name="assignmentAlerts" type="checkbox" ${state.parentSettings.assignmentAlerts ? "checked" : ""}><span>Assignment reminders</span></label><label class="mock-check"><input name="attendanceAlerts" type="checkbox" ${state.parentSettings.attendanceAlerts ? "checked" : ""}><span>Attendance summaries</span></label><label class="mock-check"><input name="leaderboardOptIn" type="checkbox" ${state.parentSettings.leaderboardOptIn ? "checked" : ""}><span>Opt this demo learner into fictional leaderboard previews</span></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save preference</button></div></form></section>
-      <section class="panel">${window.appShared.cardHeader("Learning expense note")}<form class="mock-form" data-form="home-ops" data-home-flow="add-expense"><div class="mock-fields"><label class="mock-field"><span>Expense description</span><input name="title" maxlength="100" placeholder="e.g. Art materials · demo" required></label><label class="mock-field"><span>Category</span><select name="category" required>${optionList(["Books and materials", "Tutor planning note", "Trip budget", "Other"])}</select></label><label class="mock-field"><span>Amount note</span><input name="amount" placeholder="Optional sample amount"></label><label class="mock-field"><span>Date</span><input name="date" type="date" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save expense note</button></div></form><div class="spec-record-list">${expenseRows || '<p class="empty-state">No demo expense notes.</p>'}</div></section></div>
-      <section class="panel">${window.appShared.cardHeader("Family activity report")}<div class="spec-record-actions"><button class="button button-primary" type="button" data-homeops-action="download-family-report">Download family activity CSV</button></div><p class="demo-disclaimer">The fictional activity export excludes calendar and attendance records, which are managed in the Super Admin Home School workspace.</p></section>`;
-  } else if (route === "family-rewards") {
-    const rewards = readLearningDemoState().rewards ?? { xp: 0, coins: 0, completedChallenges: [], redeemedRewards: [] };
-    const rewardRows = (state.rewardRequests ?? []).filter((item) => item.profileId === learner.id).map((item) => window.appShared.renderHomeOperationsRecord(
-      item.title,
-      `${item.milestone} · ${item.rewardType} · ${item.cost} demo coins`,
-      item.status,
-      item.status === "Awaiting parent approval" ? `<button class="secondary-button" type="button" data-homeops-action="approve-reward" data-reward-id="${escapeHtml(item.id)}">Approve demo reward</button>` : "",
-    )).join("");
-    content = `<div class="sample-banner">${icon("sparkles")}<span>XP and rewards have no monetary value. Certificates and competitions are participation previews, not qualifications or public rankings.</span></div>${profileSwitcher}
-      <div class="spec-stats"><article class="spec-stat-card"><strong>${rewards.xp ?? 0}</strong><small>Student demo XP</small></article><article class="spec-stat-card"><strong>${rewards.coins ?? 0}</strong><small>Demo coins · no cash value</small></article><article class="spec-stat-card"><strong>${rewards.completedChallenges?.length ?? 0}</strong><small>Sample challenges claimed</small></article></div>
-      ${formPanel("Request a parent-approved reward", "request-family-reward", `
-        <label class="mock-field"><span>Reward / milestone</span><input name="title" maxlength="100" placeholder="e.g. Choose a family activity" required></label>
-        <label class="mock-field"><span>Related achievement</span><select name="milestone" required>${optionList(["Daily learning streak", "Weekly challenge", "Subject progress", "Most improved · sample", "Creative project", "Reading milestone"])}</select></label>
-        <label class="mock-field"><span>Reward type</span><select name="rewardType" required>${optionList(["Family activity", "Demo store item", "Badge preview", "Certificate preview", "Competition entry"])}</select></label>
-        <label class="mock-field"><span>Demo coin cost</span><input name="cost" type="number" min="0" max="1000" value="0" required></label>`, "Submit reward request")}
-      <section class="panel">${window.appShared.cardHeader("Reward and competition requests")}<div class="spec-record-list">${rewardRows || '<p class="empty-state">No requests yet. Add a milestone for the active learner.</p>'}</div><div class="spec-record-actions"><a class="secondary-button" href="#challenges">Daily and weekly challenges ${icon("arrow")}</a><a class="secondary-button" href="#rewards">Student reward store ${icon("arrow")}</a><a class="secondary-button" href="#leaderboard">Private leaderboard preview ${icon("arrow")}</a></div></section>`;
-  } else if (route === "development-library") {
-    const developmentAreas = ["Reading", "Writing", "Communication", "Mathematics", "Science", "Technology and coding", "Creativity and arts", "Physical education", "Social skills", "Life skills", "Financial literacy", "Critical thinking"];
-    const resources = state.resources.map((item) => window.appShared.renderHomeOperationsRecord(
-      item.title,
-      `${item.format} · ${item.subject} · ${item.grade} · ${item.access}`,
-      item.bookmarked ? "Bookmarked · demo" : "Library preview",
-      `<span class="homeops-inline-actions"><button class="secondary-button" type="button" data-homeops-action="toggle-bookmark" data-resource-id="${escapeHtml(item.id)}">${item.bookmarked ? "Remove bookmark" : "Bookmark"}</button><button class="secondary-button" type="button" data-homeops-action="preview-download" data-resource-id="${escapeHtml(item.id)}">Offline preview</button></span>`,
-    )).join("");
-    const activityRows = state.development.filter((item) => item.profileId === learner.id).map((item) => window.appShared.renderHomeOperationsRecord(
-      `${item.area} · ${item.title}`,
-      `${item.minutes} minutes · ${item.reflection || "No reflection added"} · ${item.date}`,
-      "Portfolio activity · demo",
-    )).join("");
-    content = `<div class="sample-banner">${icon("book")}<span>The digital library contains fictional entries only. Bookmarks are saved to your account; offline preview buttons do not download files or contact a service.</span></div>${profileSwitcher}
-      ${formPanel("Add a family library resource", "add-resource", `
-        <label class="mock-field"><span>Resource title</span><input name="title" maxlength="120" placeholder="Book, worksheet, audio, or activity" required></label>
-        <label class="mock-field"><span>Format</span><select name="format" required>${optionList(["Digital book", "PDF worksheet", "Video", "Audio", "Flashcards", "Educational game", "Science experiment", "Reading material"])}</select></label>
-        <label class="mock-field"><span>Subject / development area</span><select name="subject" required>${optionList(developmentAreas)}</select></label>
-        <label class="mock-field"><span>Grade range</span><input name="grade" placeholder="e.g. Grades 5–7" required></label>
-        <label class="mock-field"><span>Source / note</span><input name="source" placeholder="Optional demo citation or note"></label>`, "Add library item")}
-      ${formPanel("Record a child-development activity", "add-development-activity", `
-        <label class="mock-field"><span>Development area</span><select name="area" required>${optionList(developmentAreas)}</select></label>
-        <label class="mock-field"><span>Activity</span><input name="title" maxlength="100" placeholder="e.g. Read a story aloud" required></label>
-        <label class="mock-field"><span>Minutes</span><input name="minutes" type="number" min="1" max="600" value="20" required></label>
-        <label class="mock-field"><span>Reflection</span><textarea name="reflection" rows="2" placeholder="What did the learner practise?"></textarea></label>`, "Add portfolio activity")}
-      <section class="panel">${window.appShared.cardHeader("Digital library", `<span class="subtle-label">${state.resources.length} SAMPLE ITEMS</span>`)}<div class="spec-record-list">${resources}</div></section>
-      <section class="panel">${window.appShared.cardHeader("Whole-child development portfolio", `<span class="subtle-label">${developmentAreas.length} DEVELOPMENT AREAS</span>`)}<div class="report-stat-row">${developmentAreas.map((area) => `<div><strong>${state.development.filter((item) => item.profileId === learner.id && item.area === area).length}</strong><span>${area}</span></div>`).join("")}</div><div class="spec-record-list">${activityRows || '<p class="empty-state">Log an activity to start a fictional child-development portfolio.</p>'}</div></section>`;
-  } else if (route === "tutor-management") {
-    const tutorOptions = state.tutors.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)} · ${escapeHtml(item.subjects)}</option>`).join("");
-    const tutorRows = state.tutors.map((item) => window.appShared.renderHomeOperationsRecord(
-      `${item.name} · ${item.subjects}`,
-      `${item.qualifications} · Availability: ${item.availability} · ${item.performance}`,
-      "Tutor profile · demo",
-    )).join("");
-    const tutorPerformanceRows = state.tutors.map((tutor) => {
-      const allocations = state.tutorAssignments.filter((item) => item.tutorId === tutor.id);
-      const graded = state.assignments.filter((item) => item.tutorId === tutor.id && item.status.startsWith("Graded"));
-      const average = graded.length
-        ? Math.round(graded.reduce((total, item) => total + (Number(item.score) / Number(item.maxScore)) * 100, 0) / graded.length)
-        : null;
-      return window.appShared.renderHomeOperationsRecord(
-        tutor.name,
-        `${allocations.length} learner allocations · ${graded.length} provisional reviews · ${average === null ? "No linked grade data" : `sample average ${average}%`}`,
-        "Performance preview · not verified",
-      );
-    }).join("");
-    const allocationRows = state.tutorAssignments.map((item) => {
-      const tutor = state.tutors.find((entry) => entry.id === item.tutorId);
-      const profile = state.profiles.find((entry) => entry.id === item.profileId);
-      return window.appShared.renderHomeOperationsRecord(`${profile?.name ?? "Learner"} · ${item.subject}`, `Assigned to ${tutor?.name ?? "Tutor"} · class schedule ${item.schedule || "not set"} · availability ${tutor?.availability ?? "not set"}`, item.status);
-    }).join("");
-    const tutorCommunicationRows = state.tutorMessages.map((item) => {
-      const profile = state.profiles.find((entry) => entry.id === item.profileId);
-      return window.appShared.renderHomeOperationsRecord(
-        `${profile?.name ?? "Learner"} · ${item.subject}`,
-        `${item.note} · ${item.createdAt ? new Date(item.createdAt).toLocaleString() : "No date"}`,
-        item.status,
-      );
-    }).join("");
-    content = `<div class="sample-banner">${icon("users")}<span>Tutor qualifications, availability, performance, and communication are fictional. No tutor is hired, contacted, paid, or assigned through this UI.</span></div>${profileSwitcher}
-      ${formPanel("Add a tutor profile", "add-tutor", `
-        <label class="mock-field"><span>Tutor name</span><input name="name" maxlength="80" placeholder="Fictional tutor name" required></label>
-        <label class="mock-field"><span>Qualifications</span><input name="qualifications" placeholder="Sample qualification" required></label>
-        <label class="mock-field"><span>Subjects</span><input name="subjects" placeholder="Mathematics, Science" required></label>
-        <label class="mock-field"><span>Availability</span><input name="availability" placeholder="Days and times · sample" required></label>
-        <label class="mock-field"><span>Performance review note</span><textarea name="performance" rows="2" placeholder="No verified performance data"></textarea></label>`, "Save tutor profile")}
-      <section class="panel">${window.appShared.cardHeader("Allocate tutor to learner and subject")}<form class="mock-form" data-form="home-ops" data-home-flow="assign-tutor"><div class="mock-fields"><label class="mock-field"><span>Tutor</span><select name="tutorId" required>${tutorOptions}</select></label><label class="mock-field"><span>Learner</span><select name="profileId" required>${profileOptions}</select></label><label class="mock-field"><span>Subject</span><select name="subject" required>${optionList(["Mathematics", "Reading and writing", "Science", "Technology", "Life skills"])}</select></label><label class="mock-field"><span>Class schedule</span><input name="schedule" placeholder="Availability slot · sample" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save tutor allocation</button></div></form><div class="spec-record-list">${allocationRows || '<p class="empty-state">No tutor allocations.</p>'}</div></section>
-      <section class="panel">${window.appShared.cardHeader("Tutor profiles and availability")}<div class="spec-record-list">${tutorRows}</div></section>`;
-    content += `<section class="panel">${window.appShared.cardHeader("Tutor performance report preview")}<div class="spec-record-list">${tutorPerformanceRows}</div><p class="demo-disclaimer">Only assignments explicitly linked to a tutor are counted. These sample figures are not a performance evaluation.</p></section><section class="panel">${window.appShared.cardHeader("Family communication previews")}<div class="spec-record-list">${tutorCommunicationRows || '<p class="empty-state">No family messages recorded. Parent previews are not sent to tutors.</p>'}</div></section>`;
-  } else if (route === "ai-learning-center") {
-    const previewRows = (state.aiPreviews ?? []).filter((item) => item.profileId === learner.id).map((item) => window.appShared.renderHomeOperationsRecord(
-      `${item.mode} · ${item.topic}`,
-      `${item.output} · ${item.createdAt}`,
-      "Scripted preview · not AI",
-    )).join("");
-    content = `<div class="sample-banner">${icon("sparkles")}<span>Every response below is a fixed local template. No AI model, learner profiling, voice/image input, adaptive difficulty, or automated decision-making is connected.</span></div>${profileSwitcher}
-      <section class="panel">${window.appShared.cardHeader("Learning assistant preview")}<form class="mock-form" data-form="home-ops" data-home-flow="run-ai-preview"><div class="mock-fields">
-        <label class="mock-field"><span>Preview mode</span><select name="mode" required>${optionList(["Quiz question", "Adaptive difficulty suggestion", "Learning gap analysis", "Weekly lesson plan", "Parent progress summary", "Tutor feedback draft", "Voice input preview", "Image input preview"])}</select></label>
-        <label class="mock-field"><span>Subject</span><select name="subject" required>${optionList(["Mathematics", "Reading and writing", "Science", "Technology", "Life skills"])}</select></label>
-        <label class="mock-field"><span>Topic or learning need</span><textarea name="topic" rows="2" maxlength="300" placeholder="Use fictional example text only" required></textarea></label>
-        <label class="mock-field"><span>Difficulty</span><select name="difficulty" required>${optionList(["Starting", "Practising", "Confident", "Not applicable"])}</select></label>
-      </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Show scripted preview</button></div></form></section>
-      <section class="panel">${window.appShared.cardHeader("Preview history")}<div class="spec-record-list">${previewRows || '<p class="empty-state">Run a sample preview to see it here.</p>'}</div><p class="demo-disclaimer">Generated text is not instructional advice. A parent or teacher should review any real learning plan.</p></section>`;
-  } else if (route === "school-admin-settings") {
-    const settings = state.adminSettings ?? {};
-    const publicSite = window.appShared.getPublicSiteAdminState();
-    const requestedEditorRoute = publicSite.editorRoute ?? "public-about";
-    const editorRoute = ["public-programs", "public-curriculum"].includes(requestedEditorRoute)
-      ? "public-about"
-      : requestedEditorRoute;
-    const editorPage = publicPageData[editorRoute] ?? publicPageData["public-about"];
-    const editorContent = publicSite.pages[editorRoute] ?? {};
-    const editorCards = Array.isArray(editorContent.cards)
-      ? editorContent.cards
-      : editorPage.cards;
-    const editorCardText = editorCards.map(([cardTitle, detail, note = "Explore the demo"]) => `${cardTitle} | ${detail} | ${note}`).join("\n");
-    const inquiryRows = publicSite.inquiries.map((item) => window.appShared.renderHomeOperationsRecord(
-      `${item.topic} · ${item.name}`,
-      `${item.email} · ${item.message} · email forwarding: ${item.emailDelivery || "not recorded"} · ${new Date(item.createdAt).toLocaleString()}`,
-      item.status,
-      `<div class="spec-record-actions">${item.status === "new" ? `<button class="secondary-button" type="button" data-action="public-inquiry-reviewed" data-inquiry-id="${escapeHtml(item.id)}">Mark reviewed</button>` : ""}${item.status !== "archived" ? `<button class="secondary-button" type="button" data-action="public-inquiry-archive" data-inquiry-id="${escapeHtml(item.id)}">Archive</button>` : ""}</div>`,
-    )).join("");
-    const roleRows = (state.roleEntries ?? []).map((item) => window.appShared.renderHomeOperationsRecord(
-      `${item.name} · ${item.role}`,
-      `${item.scope} · ${item.status}`,
-      "Access preview · not authorization",
-    )).join("");
-    const auditRows = (state.audit ?? []).slice(0, 8).map((item) => window.appShared.renderHomeOperationsRecord(
-      item.action,
-      `${item.actor} · ${item.savedAt} · ${item.summary}`,
-      "Local demo audit",
-    )).join("");
-    const recoveryRows = (state.recoveryEvents ?? []).slice(-5).reverse().map((item) => window.appShared.renderHomeOperationsRecord(
-      item.filename,
-      `${item.size} bytes · ${item.date}`,
-      item.status,
-    )).join("");
-    const publicSiteStatus = publicSite.loading
-      ? window.appShared.renderLoadingState("Loading published pages and inquiries…")
-      : publicSite.error
-        ? `<p class="form-feedback" role="alert">Public site data could not be loaded: ${escapeHtml(publicSite.error)}</p><button class="secondary-button" type="button" data-action="reload-public-site-admin">Retry</button>`
-        : "";
-    const inquiryList = publicSite.loading
-      ? window.appShared.renderLoadingState("Loading inquiries…")
-      : inquiryRows || '<p class="empty-state">No inquiries have been received.</p>';
-    content = `<div class="sample-banner">${icon("shield")}<span>Public page content and contact inquiries are managed in PostgreSQL. Other homeschool administration previews on this screen remain separate workflows.</span></div>
-      <div class="homeops-two-column"><section class="panel">${window.appShared.cardHeader("Academic session and curriculum settings")}<form class="mock-form" data-form="home-ops" data-home-flow="save-admin-settings"><div class="mock-fields">
-        <label class="mock-field"><span>Organization name</span><input name="organization" value="${escapeHtml(settings.organization ?? "Demo homeschool")}" maxlength="100" required></label>
-        <label class="mock-field"><span>Academic year</span><input name="academicYear" value="${escapeHtml(settings.academicYear ?? new Date().getFullYear() + "–" + (new Date().getFullYear() + 1))}" maxlength="20" required></label>
-        <label class="mock-field"><span>Curriculum framework</span><select name="curriculum" required>${optionList(["Custom homeschool plan", "National curriculum · sample", "International curriculum · sample", "Unmapped / draft"])}</select></label>
-        <label class="mock-field"><span>Term structure</span><select name="termStructure" required>${optionList(["Two semesters", "Three terms", "Four quarters", "Flexible year"])}</select></label>
-        <label class="mock-field"><span>Content approval</span><select name="approval" required>${optionList(["Parent review required", "Tutor review required", "Draft · no approval"])}</select></label>
-        <label class="mock-field"><span>Data retention note</span><select name="retention" required>${optionList(["Session only", "Demo: clear at session end", "No retention policy · preview"])}</select></label>
-        <label class="mock-check"><input name="privacyReviewed" type="checkbox" ${settings.privacyReviewed ? "checked" : ""}><span>Privacy notice preview reviewed</span></label>
-        <label class="mock-check"><input name="securityReviewed" type="checkbox" ${settings.securityReviewed ? "checked" : ""}><span>Security checklist preview reviewed</span></label>
-      </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save admin preview</button></div></form></section>
-      <section class="panel">${window.appShared.cardHeader("Role and access-control preview")}<p class="demo-disclaimer">Role entries are labels for the prototype only; they grant no access permissions.</p><form class="mock-form" data-form="home-ops" data-home-flow="add-role-entry"><div class="mock-fields"><label class="mock-field"><span>Name</span><input name="name" maxlength="80" placeholder="Fictional user" required></label><label class="mock-field"><span>Role</span><select name="role" required>${optionList(["Student", "Parent", "Teacher", "Tutor", "Admin"])}</select></label><label class="mock-field"><span>Scope</span><input name="scope" placeholder="e.g. Child profile · demo" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Add role preview</button></div></form><div class="spec-record-list">${roleRows || '<p class="empty-state">No role previews configured.</p>'}</div></section></div>
-      <div class="homeops-two-column"><section class="panel">${window.appShared.cardHeader("Backup and recovery preview")}<p class="report-copy">Download exports this browser demo's known fictional records. Restoring data from a file is disabled.</p><div class="spec-record-actions"><button class="button button-primary" type="button" data-homeops-action="download-demo-backup">Download demo backup JSON</button></div><div class="spec-record-list">${recoveryRows || '<p class="empty-state">No recovery requests recorded.</p>'}</div></section>
-      <section class="panel">${window.appShared.cardHeader("Privacy, security, and audit preview")}<div class="report-stat-row"><div><strong>${settings.privacyReviewed ? "Reviewed" : "Pending"}</strong><span>Privacy notice preview</span></div><div><strong>${settings.securityReviewed ? "Reviewed" : "Pending"}</strong><span>Security checklist preview</span></div><div><strong>Session only</strong><span>Data handling</span></div></div><div class="spec-record-list">${auditRows || '<p class="empty-state">Admin actions will appear in the local preview audit.</p>'}</div><p class="demo-disclaimer">Production-grade access control, consent records, encryption, retention, audit exports, and disaster recovery remain outside this UI prototype.</p></section></div>
-      <section class="panel">${window.appShared.cardHeader("Public website content editor", '<span class="subtle-label">PUBLISHED CONTENT</span>')}${publicSiteStatus}<form class="mock-form" data-form="public-content-editor"><div class="mock-fields">
-        <label class="mock-field"><span>Page</span><select name="page">${publicPageLinks.filter(([, target]) => editablePublicPageRoutes.includes(target)).map(([label, target]) => `<option value="${target}" ${target === editorRoute ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}</select></label>
-        <label class="mock-field"><span>Headline</span><input name="title" maxlength="120" value="${escapeHtml(editorContent.title ?? editorPage.title)}" required></label>
-        <label class="mock-field"><span>Introduction</span><textarea name="intro" rows="3" maxlength="400" required>${escapeHtml(editorContent.intro ?? editorPage.intro)}</textarea></label>
-        <label class="mock-field"><span>Feature cards · one per line: title | description | label</span><textarea name="cards" rows="5" maxlength="2400">${escapeHtml(editorCardText)}</textarea></label>
-      </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Publish page copy</button><button class="secondary-button" type="button" data-action="reset-public-content" data-page="${escapeHtml(editorRoute)}">Restore defaults</button></div></form><p class="report-copy">Changes are published immediately and appear on the public page.</p></section>
-      <section class="panel">${window.appShared.cardHeader(`Public inquiry inbox · ${publicSite.inquiries.length}`)}<p class="report-copy">New contact submissions are available here for review.</p><div class="spec-record-list">${inquiryList}</div></section>`;
-  }
-  const isPublicSiteAdmin = route === "school-admin-settings";
-  return content ? {
-    title,
-    subtitle: isPublicSiteAdmin ? "PUBLIC WEBSITE MANAGEMENT · DATABASE-BACKED" : subtitle,
-    content: isPublicSiteAdmin
-      ? content
-      : `<div class="sample-banner">${icon("shield")}<span>Session-only homeschool UI preview · fictional records · no production services connected.</span></div>${content}`,
-  } : null;
+  const settings = state.adminSettings ?? {};
+  const publicSite = window.appShared.getPublicSiteAdminState();
+  const requestedEditorRoute = publicSite.editorRoute ?? "public-about";
+  const editorRoute = ["public-programs", "public-curriculum"].includes(requestedEditorRoute)
+    ? "public-about"
+    : requestedEditorRoute;
+  const editorPage = publicPageData[editorRoute] ?? publicPageData["public-about"];
+  const editorContent = publicSite.pages[editorRoute] ?? {};
+  const editorCards = Array.isArray(editorContent.cards)
+    ? editorContent.cards
+    : editorPage.cards;
+  const editorCardText = editorCards.map(([cardTitle, detail, note = "Explore the demo"]) => `${cardTitle} | ${detail} | ${note}`).join("\n");
+  const inquiryRows = publicSite.inquiries.map((item) => window.appShared.renderHomeOperationsRecord(
+    `${item.topic} · ${item.name}`,
+    `${item.email} · ${item.message} · email forwarding: ${item.emailDelivery || "not recorded"} · ${new Date(item.createdAt).toLocaleString()}`,
+    item.status,
+    `<div class="spec-record-actions">${item.status === "new" ? `<button class="secondary-button" type="button" data-action="public-inquiry-reviewed" data-inquiry-id="${escapeHtml(item.id)}">Mark reviewed</button>` : ""}${item.status !== "archived" ? `<button class="secondary-button" type="button" data-action="public-inquiry-archive" data-inquiry-id="${escapeHtml(item.id)}">Archive</button>` : ""}</div>`,
+  )).join("");
+  const roleRows = (state.roleEntries ?? []).map((item) => window.appShared.renderHomeOperationsRecord(
+    `${item.name} · ${item.role}`,
+    `${item.scope} · ${item.status}`,
+    "Access preview · not authorization",
+  )).join("");
+  const auditRows = (state.audit ?? []).slice(0, 8).map((item) => window.appShared.renderHomeOperationsRecord(
+    item.action,
+    `${item.actor} · ${item.savedAt} · ${item.summary}`,
+    "Local demo audit",
+  )).join("");
+  const recoveryRows = (state.recoveryEvents ?? []).slice(-5).reverse().map((item) => window.appShared.renderHomeOperationsRecord(
+    item.filename,
+    `${item.size} bytes · ${item.date}`,
+    item.status,
+  )).join("");
+  const publicSiteStatus = publicSite.loading
+    ? window.appShared.renderLoadingState("Loading published pages and inquiries…")
+    : publicSite.error
+      ? `<p class="form-feedback" role="alert">Public site data could not be loaded: ${escapeHtml(publicSite.error)}</p><button class="secondary-button" type="button" data-action="reload-public-site-admin">Retry</button>`
+      : "";
+  const inquiryList = publicSite.loading
+    ? window.appShared.renderLoadingState("Loading inquiries…")
+    : inquiryRows || '<p class="empty-state">No inquiries have been received.</p>';
+  const content = `<div class="sample-banner">${icon("shield")}<span>Public page content and contact inquiries are managed in PostgreSQL. Other homeschool administration previews on this screen remain separate workflows.</span></div>
+    <div class="homeops-two-column"><section class="panel">${window.appShared.cardHeader("Academic session and curriculum settings")}<form class="mock-form" data-form="home-ops" data-home-flow="save-admin-settings"><div class="mock-fields">
+      <label class="mock-field"><span>Organization name</span><input name="organization" value="${escapeHtml(settings.organization ?? "Demo homeschool")}" maxlength="100" required></label>
+      <label class="mock-field"><span>Academic year</span><input name="academicYear" value="${escapeHtml(settings.academicYear ?? new Date().getFullYear() + "–" + (new Date().getFullYear() + 1))}" maxlength="20" required></label>
+      <label class="mock-field"><span>Curriculum framework</span><select name="curriculum" required>${optionList(["Custom homeschool plan", "National curriculum · sample", "International curriculum · sample", "Unmapped / draft"])}</select></label>
+      <label class="mock-field"><span>Term structure</span><select name="termStructure" required>${optionList(["Two semesters", "Three terms", "Four quarters", "Flexible year"])}</select></label>
+      <label class="mock-field"><span>Content approval</span><select name="approval" required>${optionList(["Parent review required", "Tutor review required", "Draft · no approval"])}</select></label>
+      <label class="mock-field"><span>Data retention note</span><select name="retention" required>${optionList(["Session only", "Demo: clear at session end", "No retention policy · preview"])}</select></label>
+      <label class="mock-check"><input name="privacyReviewed" type="checkbox" ${settings.privacyReviewed ? "checked" : ""}><span>Privacy notice preview reviewed</span></label>
+      <label class="mock-check"><input name="securityReviewed" type="checkbox" ${settings.securityReviewed ? "checked" : ""}><span>Security checklist preview reviewed</span></label>
+    </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save admin preview</button></div></form></section>
+    <section class="panel">${window.appShared.cardHeader("Role and access-control preview")}<p class="demo-disclaimer">Role entries are labels for the prototype only; they grant no access permissions.</p><form class="mock-form" data-form="home-ops" data-home-flow="add-role-entry"><div class="mock-fields"><label class="mock-field"><span>Name</span><input name="name" maxlength="80" placeholder="Fictional user" required></label><label class="mock-field"><span>Role</span><select name="role" required>${optionList(["Student", "Parent", "Teacher", "Tutor", "Admin"])}</select></label><label class="mock-field"><span>Scope</span><input name="scope" placeholder="e.g. Child profile · demo" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Add role preview</button></div></form><div class="spec-record-list">${roleRows || '<p class="empty-state">No role previews configured.</p>'}</div></section></div>
+    <div class="homeops-two-column"><section class="panel">${window.appShared.cardHeader("Backup and recovery preview")}<p class="report-copy">Download exports this browser demo's known fictional records. Restoring data from a file is disabled.</p><div class="spec-record-actions"><button class="button button-primary" type="button" data-homeops-action="download-demo-backup">Download demo backup JSON</button></div><div class="spec-record-list">${recoveryRows || '<p class="empty-state">No recovery requests recorded.</p>'}</div></section>
+    <section class="panel">${window.appShared.cardHeader("Privacy, security, and audit preview")}<div class="report-stat-row"><div><strong>${settings.privacyReviewed ? "Reviewed" : "Pending"}</strong><span>Privacy notice preview</span></div><div><strong>${settings.securityReviewed ? "Reviewed" : "Pending"}</strong><span>Security checklist preview</span></div><div><strong>Session only</strong><span>Data handling</span></div></div><div class="spec-record-list">${auditRows || '<p class="empty-state">Admin actions will appear in the local preview audit.</p>'}</div><p class="demo-disclaimer">Production-grade access control, consent records, encryption, retention, audit exports, and disaster recovery remain outside this UI prototype.</p></section></div>
+    <section class="panel">${window.appShared.cardHeader("Public website content editor", '<span class="subtle-label">PUBLISHED CONTENT</span>')}${publicSiteStatus}<form class="mock-form" data-form="public-content-editor"><div class="mock-fields">
+      <label class="mock-field"><span>Page</span><select name="page">${publicPageLinks.filter(([, target]) => editablePublicPageRoutes.includes(target)).map(([label, target]) => `<option value="${target}" ${target === editorRoute ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}</select></label>
+      <label class="mock-field"><span>Headline</span><input name="title" maxlength="120" value="${escapeHtml(editorContent.title ?? editorPage.title)}" required></label>
+      <label class="mock-field"><span>Introduction</span><textarea name="intro" rows="3" maxlength="400" required>${escapeHtml(editorContent.intro ?? editorPage.intro)}</textarea></label>
+      <label class="mock-field"><span>Feature cards · one per line: title | description | label</span><textarea name="cards" rows="5" maxlength="2400">${escapeHtml(editorCardText)}</textarea></label>
+    </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Publish page copy</button><button class="secondary-button" type="button" data-action="reset-public-content" data-page="${escapeHtml(editorRoute)}">Restore defaults</button></div></form><p class="report-copy">Changes are published immediately and appear on the public page.</p></section>
+    <section class="panel">${window.appShared.cardHeader(`Public inquiry inbox · ${publicSite.inquiries.length}`)}<p class="report-copy">New contact submissions are available here for review.</p><div class="spec-record-list">${inquiryList}</div></section>`;
+  return { title: screen.title, subtitle: "PUBLIC WEBSITE MANAGEMENT · DATABASE-BACKED", content };
 }
 
 
