@@ -4995,32 +4995,17 @@ async function renderAdminOperationsPage(route) {
       content = `<div class="sample-banner">${icon("shield")}<span>These are real customer refund requests and recorded finance decisions. Approving or declining records a decision only; no payment provider is connected to issue or settle a refund.</span></div>
         <section class="learning-review-list">${refunds || '<section class="panel"><h2>No refund requests</h2><p>Customer requests in this organization will appear here.</p></section>'}</section>`;
     } else if (route === "access-admin") {
-      const [data, educatorData] = await Promise.all([
-        edupilotApi.request("/api/access/users"),
-        edupilotApi.request("/api/educator-applications"),
-      ]);
+      const data = await edupilotApi.request("/api/access/users");
       const users = data.users.map((user) => `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(user.email)}</span><h2>${escapeHtml(user.name)}</h2></div><span class="status-chip status-complete">${escapeHtml(user.account_approval_status.replaceAll("_", " "))}</span></div>
-        <p>Current access: ${escapeHtml(user.role)}${user.secondary_role ? ` + ${escapeHtml(user.secondary_role)}` : ""}${["teacher", "tutor"].includes(user.role) ? ` · Educator approval: ${escapeHtml(user.educator_approval_status)}` : ""} · Account: ${user.is_active ? "Active" : "Deactivated"}</p>
+        <p>Current access: ${escapeHtml(user.role)}${user.secondary_role ? ` + ${escapeHtml(user.secondary_role)}` : ""} · Account: ${user.is_active ? "Active" : "Deactivated"}</p>
         ${user.id === account.id ? "" : `<button class="secondary-button" type="button" data-action="toggle-user-active" data-user-id="${escapeHtml(user.id)}" data-next-active="${String(!user.is_active)}">${user.is_active ? "Deactivate account" : "Reactivate account"}</button>`}
         ${account.role === "system" ? `<form class="mock-form" data-form="operations-access-role" data-user-id="${escapeHtml(user.id)}"><div class="mock-fields">
           <label class="mock-field"><span>Primary role</span><select name="role" required>${["student", "parent", "teacher", "tutor"].map((role) => `<option value="${role}" ${role === user.role ? "selected" : ""}>${role}</option>`).join("")}</select></label>
           <label class="mock-field"><span>Additional educator workspace</span><select name="secondaryRole"><option value="">None</option>${["teacher", "tutor"].map((role) => `<option value="${role}" ${role === user.secondary_role ? "selected" : ""}>${role}</option>`).join("")}</select></label>
         </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Update access</button></div></form>` : ""}
       </article>`).join("");
-      const educatorApplications = educatorData.applications.map((application) => {
-        const profile = application.professional_profile || {};
-        const reviewForm = application.status === "pending_review"
-          ? `<form class="mock-form" data-form="educator-review" data-application-id="${escapeHtml(application.id)}"><div class="mock-fields">
-              <label class="mock-field"><span>Decision</span><select name="status"><option value="approved">Approve educator</option><option value="rejected">Reject / request changes</option></select></label>
-              <label class="mock-field"><span>Review note</span><textarea name="reviewNote" rows="2" maxlength="1000" placeholder="Required when rejecting"></textarea></label>
-            </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save educator decision</button></div></form>`
-          : `<p class="report-copy">${escapeHtml(application.review_note || "No review note.")}</p>`;
-        return `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(application.role)} · ${escapeHtml(application.email)}</span><h3>${escapeHtml(application.name)}</h3></div><span class="status-chip ${application.status === "approved" ? "status-complete" : application.status === "rejected" ? "status-locked" : "status-progress"}">${escapeHtml(application.status.replaceAll("_", " "))}</span></div>
-          <p>${escapeHtml(profile.professionalTitle || "Educator")} · ${escapeHtml(application.subject_specialization || "Subject not provided")} · ${escapeHtml(application.qualification || "Qualification not provided")}</p>
-          <p>${escapeHtml(profile.bio || "No profile biography provided.")}</p>${reviewForm}</article>`;
-      }).join("");
       const canCreateStudents = ["admin", "system"].includes(account.role);
-      content = `<div class="sample-banner">${icon("shield")}<span>Approved accounts in your authorized organization are listed below. Administrator role management is limited to the real Super Admin. Account activation and educator decisions are audited; deactivation revokes all active sessions.</span></div>
+      content = `<div class="sample-banner">${icon("shield")}<span>Approved accounts in your authorized organization are listed below. Administrator role management is limited to the real Super Admin. Account activation is audited; deactivation revokes all active sessions.</span></div>
         ${canCreateStudents ? `<section class="panel">${cardHeader("Create a student account")}<p class="report-copy">Create an account for a student. Access becomes active once the learner verifies their email. Do not enter a password on behalf of someone without authorization.</p>
           <form class="mock-form" data-form="admin-create-student"><div class="mock-fields">
             <label class="mock-field"><span>Student name</span><input name="name" maxlength="100" required></label>
@@ -5029,7 +5014,6 @@ async function renderAdminOperationsPage(route) {
             ${account.role === "system" ? '<label class="mock-field"><span>Organization ID</span><input name="tenantId" type="number" min="1" value="1" required></label>' : ""}
             <label class="mock-check"><input type="checkbox" name="authorizationConfirmed" required><span>I confirm I am authorized to create this student account.</span></label>
           </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Create student</button></div></form></section>` : ""}
-        <section class="panel">${cardHeader(`Educator approval requests · ${educatorData.applications.filter((item) => item.status === "pending_review").length}`)}<div class="learning-review-list">${educatorApplications || '<p class="empty-state">No completed educator profiles are waiting for review.</p>'}</div></section>
         <section class="learning-review-list">${users || '<section class="panel"><h2>No eligible accounts</h2><p>Non-demo accounts in this organization will appear here.</p></section>'}</section>`;
     } else if (route === "plan-admin") {
       const data = await edupilotApi.request("/api/admin/plans");
@@ -8582,27 +8566,6 @@ document.addEventListener("submit", async (event) => {
       );
       if (feedback) feedback.textContent = `${result.message} Continue to student sign in.`;
       form.reset();
-    } catch (error) {
-      if (feedback) feedback.textContent = error.message;
-      if (button) button.disabled = false;
-    }
-    return;
-  }
-  if (form.dataset.form === "educator-review") {
-    const values = new FormData(form);
-    const feedback = form.querySelector(".mock-feedback");
-    const button = form.querySelector('button[type="submit"]');
-    if (button) button.disabled = true;
-    try {
-      const result = await edupilotApi.request(`/api/educator-applications/${encodeURIComponent(form.dataset.applicationId)}`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          status: String(values.get("status") || ""),
-          reviewNote: String(values.get("reviewNote") || "").trim(),
-        }),
-      });
-      showDemoToast(result.message);
-      await renderAdminOperationsPage(window.location.hash.slice(1) === "applicants" ? "applicants" : "access-admin");
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
       if (button) button.disabled = false;
