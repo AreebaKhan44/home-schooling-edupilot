@@ -436,6 +436,111 @@ function standardBoardName(value) {
 const splitList = (value) => [...new Set((Array.isArray(value) ? value : String(value ?? "").split(/[,\n]/))
   .map((item) => String(item ?? "").replace(/\s+/g, " ").trim()).filter(Boolean))];
 
+// Typed subject names → library subjects. "Maths", "Islamiat" and
+// "Islamiyat" all find the same library subject.
+const subjectAliases = new Map([
+  ["maths", "mathematics"], ["math", "mathematics"], ["eng", "english"], ["comp", "computer"],
+  ["computer studies", "computer science"], ["computers", "computer science"], ["isl", "islamiat"],
+  ["islamiyat", "islamiat"], ["islamic studies", "islamiat"], ["pak studies", "pakistan studies"],
+  ["social study", "social studies"], ["gen science", "general science"], ["g science", "general science"],
+]);
+function subjectKey(name) {
+  const key = String(name || "").toLowerCase().replace(/&/g, "and").replace(/[^a-z0-9]+/g, " ").trim();
+  return subjectAliases.get(key) || key;
+}
+
+// available: [{id,name}]. Returns { matched: ids[], pairs: [{name,id}], unmatched: names[] };
+// a name whose subject is already matched is dropped.
+function matchLibrarySubjects(names, available) {
+  const matched = [];
+  const pairs = [];
+  const unmatched = [];
+  for (const name of names) {
+    const key = subjectKey(name);
+    if (!key) continue;
+    const subject = available.find((item) => subjectKey(item.name) === key)
+      || available.find((item) => {
+        const itemKey = subjectKey(item.name);
+        return key.length >= 4 && itemKey.length >= 4 && (itemKey.startsWith(key) || key.startsWith(itemKey));
+      });
+    if (subject && !matched.includes(subject.id)) {
+      matched.push(subject.id);
+      pairs.push({ name, id: subject.id });
+    } else if (!subject && !unmatched.some((item) => subjectKey(item) === key)) unmatched.push(name);
+  }
+  return { matched, pairs, unmatched };
+}
+
+// The library subjects a learner of this class and group can take.
+const subjectsForGroup = (subjects, group) => (subjects || []).filter((subject) => !subject.groups?.length || subject.groups.includes(group || ""));
+
+/*
+ * A saved academic profile whose board and class are in the library: links its
+ * typed subject names to library subjects. available: the class's approved
+ * subjects [{id,name,groups}]. A linked subject keeps the family's name in
+ * subjects (plans, goals and "who teaches it" use that name); subjects[i]
+ * belongs to subjectIds[i]. Typed names that match nothing stay as
+ * extraSubjects. Returns the changed profile, or null when nothing changes.
+ */
+function linkAcademicSubjects(academic, available) {
+  if (!academic || typeof academic !== "object" || !academic.boardSlug || !academic.gradeCode) return null;
+  const offered = subjectsForGroup(available, academic.group);
+  const fromLibrary = academic.source === "library";
+  const linkedIds = (fromLibrary && Array.isArray(academic.subjectIds) ? academic.subjectIds : []).map(String);
+  const ownNames = Array.isArray(academic.subjects) ? academic.subjects : [];
+  const linked = linkedIds.map((id, index) => ({ id, own: ownNames[index], library: (available || []).find((subject) => subject.id === id)?.name }));
+  const typed = fromLibrary
+    ? (Array.isArray(academic.extraSubjects) ? academic.extraSubjects : [])
+    : (Array.isArray(academic.subjects) ? academic.subjects : splitList(academic.subjects));
+  const taken = new Set(linked.flatMap((item) => [item.own, item.library]).filter(Boolean).map(subjectKey));
+  const { matched, pairs, unmatched } = matchLibrarySubjects(
+    typed.filter((name) => !taken.has(subjectKey(name))),
+    offered.filter((subject) => !linkedIds.includes(subject.id)),
+  );
+  const extras = unmatched.map((name) => String(name).replace(/\s+/g, " ").trim()).filter(Boolean);
+  if (!matched.length && extras.length === typed.length) return null;
+  const ids = [...linkedIds, ...matched];
+  const names = [...linked.map((item) => item.own || item.library || "Subject"), ...pairs.map((pair) => String(pair.name).replace(/\s+/g, " ").trim())];
+  return {
+    ...academic,
+    subjects: [...names, ...extras],
+    subjectIds: ids, extraSubjects: extras,
+    medium: academic.medium || "English", group: academic.group || "",
+    source: "library",
+  };
+}
+
+// The parent links one typed subject to a library subject of the class by hand.
+// Returns { academicProfile } or { error }.
+function linkSubjectByHand(academic, name, subjectId, available) {
+  if (!academic || typeof academic !== "object" || !academic.boardSlug || !academic.gradeCode) {
+    return { error: "This child's board and class aren't in the library yet, so there's nothing to link to." };
+  }
+  const subject = subjectsForGroup(available, academic.group).find((item) => item.id === String(subjectId || ""));
+  if (!subject) return { error: "Choose one of this class's library subjects." };
+  const fromLibrary = academic.source === "library";
+  const ownNames = Array.isArray(academic.subjects) ? academic.subjects.map(String) : splitList(academic.subjects);
+  const ids = (fromLibrary && Array.isArray(academic.subjectIds) ? academic.subjectIds : []).map(String);
+  const linkedNames = ids.map((id, index) => ownNames[index] || (available || []).find((item) => item.id === id)?.name || "Subject");
+  const typed = fromLibrary ? (Array.isArray(academic.extraSubjects) ? academic.extraSubjects.map(String) : []) : ownNames;
+  const wantedKey = String(name || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const wanted = typed.find((item) => item.replace(/\s+/g, " ").trim().toLowerCase() === wantedKey);
+  if (!wantedKey || !wanted) return { error: "That subject isn't waiting to be linked. Refresh and try again." };
+  const extras = typed.filter((item) => item !== wanted);
+  if (!ids.includes(subject.id)) {
+    ids.push(subject.id);
+    linkedNames.push(wanted);
+  }
+  return {
+    academicProfile: {
+      ...academic,
+      subjects: [...linkedNames, ...extras], subjectIds: ids, extraSubjects: extras,
+      medium: academic.medium || "English", group: academic.group || "", source: "library",
+    },
+    subject,
+  };
+}
+
 /*
  * Checks a learner's board / class / medium / group / subjects choice.
  * input: { board: slug | "other", grade, medium, group, subjectIds[], extraSubjects,
@@ -480,8 +585,11 @@ function resolveLearnerCurriculum(input, library) {
   const ids = [...new Set((Array.isArray(value.subjectIds) ? value.subjectIds : []).map(String))];
   const chosen = ids.map((id) => available.find((subject) => subject.id === id));
   if (chosen.some((subject) => !subject)) return { error: "One of the subjects isn't offered for this class and group." };
+  // Typed "not listed" names that are in fact library subjects get linked.
+  const typed = matchLibrarySubjects(splitList(value.extraSubjects), available.filter((subject) => !ids.includes(subject.id)));
+  chosen.push(...typed.matched.map((id) => available.find((subject) => subject.id === id)));
   const names = chosen.map((subject) => subject.name);
-  const extras = splitList(value.extraSubjects).filter((name) => !names.some((own) => own.toLowerCase() === name.toLowerCase()));
+  const extras = typed.unmatched.filter((name) => !names.some((own) => subjectKey(own) === subjectKey(name)));
   if (extras.length > 10 || extras.some((item) => item.length > 80)) return { error: "Add up to 10 other subjects, each up to 80 characters." };
   if (!names.length && !extras.length) return { error: "Choose at least one subject." };
   const gradeName = gradeLabel(library.grade.code);
@@ -532,6 +640,10 @@ module.exports = {
   standardBoardName,
   resolveLearnerCurriculum,
   standardizeAcademicProfile,
+  subjectKey,
+  matchLibrarySubjects,
+  linkAcademicSubjects,
+  linkSubjectByHand,
   curriculumGrades,
   curriculumMediums,
   libraryStatuses,

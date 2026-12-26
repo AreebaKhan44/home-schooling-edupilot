@@ -6,7 +6,7 @@
 // file is in document-import.js.
 // The checks below are plain functions so they can be tested on their own.
 
-const { normalizeGradeCode, gradeLabel, curriculumMediums } = require("./curriculum-library");
+const { normalizeGradeCode, gradeLabel, curriculumMediums, matchLibrarySubjects } = require("./curriculum-library");
 const { calculateAge, normalizeDateOfBirth } = require("./student-profile-validation");
 
 const learnerImportMaxAge = 25;
@@ -42,17 +42,6 @@ const tidyField = (value, max) => {
 };
 const comparable = (value) => String(value || "").toLowerCase().replace(/&/g, "and").replace(/[^a-z0-9]+/g, " ").trim();
 
-const subjectAliases = new Map([
-  ["maths", "mathematics"], ["math", "mathematics"], ["eng", "english"], ["comp", "computer"],
-  ["computer studies", "computer science"], ["computers", "computer science"], ["isl", "islamiat"],
-  ["islamiyat", "islamiat"], ["islamic studies", "islamiat"], ["pak studies", "pakistan studies"],
-  ["social study", "social studies"], ["gen science", "general science"], ["g science", "general science"],
-]);
-const subjectKey = (name) => {
-  const key = comparable(name);
-  return subjectAliases.get(key) || key;
-};
-
 function findBoard(boards, value) {
   const wanted = comparable(value);
   if (!wanted) return null;
@@ -60,22 +49,6 @@ function findBoard(boards, value) {
   return boards.find((board) => names(board).includes(wanted))
     || boards.find((board) => names(board).some((name) => name.length >= 4 && wanted.length >= 4 && (name.includes(wanted) || wanted.includes(name))))
     || null;
-}
-
-function matchSubjects(names, available) {
-  const matched = [];
-  const unmatched = [];
-  for (const name of names) {
-    const key = subjectKey(name);
-    const subject = available.find((item) => subjectKey(item.name) === key)
-      || available.find((item) => {
-        const itemKey = subjectKey(item.name);
-        return key.length >= 4 && itemKey.length >= 4 && (itemKey.startsWith(key) || key.startsWith(itemKey));
-      });
-    if (subject && !matched.includes(subject.id)) matched.push(subject.id);
-    else if (!subject) unmatched.push(name);
-  }
-  return { matched, unmatched };
 }
 
 // The curriculum picker's starting state (see client/components/curriculum-picker.js),
@@ -119,7 +92,7 @@ function importedCurriculumState(raw, boards, notes) {
   if (grade.groups?.length && !group) notes.push("Choose the learner's group to see the subjects.");
   if (!subjects.length) return { ...base, board: board.slug, grade: grade.code, group };
   const available = (grade.subjects || []).filter((subject) => !group || !subject.groups?.length || subject.groups.includes(group));
-  const { matched, unmatched } = matchSubjects(subjects, available);
+  const { matched, unmatched } = matchLibrarySubjects(subjects, available);
   if (unmatched.length) notes.push(`Not in this class's subject list, added under "Subject not listed": ${unmatched.join(", ")}.`);
   return { ...base, board: board.slug, grade: grade.code, group, subjectIds: matched, extraSubjects: unmatched.join(", ") };
 }

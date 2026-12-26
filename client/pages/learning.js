@@ -3,7 +3,7 @@
 //   learn-chapter   one chapter: Book · Learn · Practice · From my teacher
 //   learning-week   one weekly calendar per learner (lessons, study plans, homework, live classes)
 //   learning-map    syllabus map: chapter and objective status per subject
-//   learning-report printable monthly or term report
+//   learning-report monthly or term report, with download
 // Server: curriculum-learning-routes.js. Styles: client/styles/learning.css.
 import { icon, escapeHtml, classText } from "../utils.js";
 import { epBadge, epEmptyState, epLoadingState, epPage, epStat, epNotice } from "../components/ui-kit.js";
@@ -13,6 +13,7 @@ import {
   dayKey, weekStart, parseDay, addDays, formatWhen, formatDay, openChapter, openSubject, openPlan, openPlanEditor, errorCard,
 } from "../components/learning-common.js";
 import { addMaterialFor } from "./materials.js";
+import { registerDownload, downloadButton, block } from "../components/document-download.js";
 
 export const learningRoutes = new Set(["learn-subject", "learn-chapter", "learning-week", "learning-map", "learning-report"]);
 
@@ -31,7 +32,7 @@ const state = {
 const titles = {
   "learning-week": () => [role() === "student" ? "My week" : "Learning week", "LESSONS · STUDY PLANS · HOMEWORK · LIVE CLASSES"],
   "learning-map": () => [role() === "student" ? "My syllabus" : "Syllabus map", "CHAPTERS · OBJECTIVES · PROGRESS"],
-  "learning-report": () => ["Progress report", "MONTH OR TERM · PRINTABLE"],
+  "learning-report": () => ["Progress report", "MONTH OR TERM · VIEW AND DOWNLOAD"],
   "learn-subject": () => ["Subject", "CHAPTERS · NOTES · PRACTICE"],
   "learn-chapter": () => ["Chapter", "BOOK · LEARN · PRACTICE · FROM MY TEACHER"],
 };
@@ -209,6 +210,25 @@ function mapSubject(subject, canPlan) {
   </article>`;
 }
 
+// Subjects the family typed that aren't linked to the curriculum library yet.
+function unlinkedPanel(data) {
+  const names = data.unlinked || [];
+  if (!names.length) return "";
+  const parent = role() === "parent";
+  const canLink = parent && data.academic.libraryClass;
+  const why = !data.academic.libraryClass
+    ? "This board or class isn't in the curriculum library yet, so these subjects have no chapters here."
+    : parent ? "Link each one to a library subject in Child access to see its chapters here."
+      : role() === "student" ? "Ask your parent to link these in Child access. Their chapters then appear here."
+        : "The family can link these in Child access. Their chapters then appear here.";
+  return `<section class="ep-card lm-unlinked">
+    <header class="lm-unlinked-head"><span class="lm-unlinked-icon">${icon("info")}</span>
+      <div><h3>Not linked to the library</h3><p>${why}</p></div>
+      ${canLink ? '<a class="ep-button ep-button-secondary cl-small" href="#family-setup">Link in Child access</a>' : ""}</header>
+    <ul class="lm-unlinked-list">${names.map((name) => `<li><span>${escapeHtml(name)}</span><span class="ep-badge ep-tone-orange">Not in library</span></li>`).join("")}</ul>
+  </section>`;
+}
+
 function renderMap(data, learners, learnerId) {
   const all = data.subjects.flatMap((subject) => subject.chapters);
   const count = (status) => all.filter((chapter) => chapter.status === status).length;
@@ -216,6 +236,7 @@ function renderMap(data, learners, learnerId) {
   const head = `<section class="ep-card lh-hero"><span class="lh-hero-icon">${icon("layers")}</span>
     <div><p class="lh-kicker">${escapeHtml(data.learner.name)}</p><h2>${escapeHtml(classText(data.academic.grade) || "Class not set")}</h2>
     <p>${escapeHtml([data.academic.board, data.academic.medium && `${data.academic.medium} medium`, data.academic.group].filter(Boolean).join(" · "))}</p></div></section>`;
+  if (!data.subjects.length && data.unlinked?.length) return `${hubTabs("learning-map", learners, learnerId)}${head}${unlinkedPanel(data)}`;
   if (!data.subjects.length) {
     return `${hubTabs("learning-map", learners, learnerId)}${head}${epEmptyState({
       title: "No library subjects chosen",
@@ -231,6 +252,7 @@ function renderMap(data, learners, learnerId) {
       ${epStat({ value: String(count("not_started")), label: "Not started", iconName: "circle-dot", tone: "slate" })}
     </div>
     <div class="lm-grid">${data.subjects.map((subject) => mapSubject(subject, canPlan)).join("")}</div>
+    ${unlinkedPanel(data)}
     <p class="ep-caption">A chapter is mastered when Practice scores reach 80% or all its objectives are met. Teachers mark objectives when they mark a lesson as taught.</p>`;
 }
 
@@ -252,6 +274,28 @@ async function showMap({ quiet = false } = {}) {
 
 const objectiveWords = { met: "Met", partly: "Partly", not_yet: "Not yet" };
 
+function reportDocument(data) {
+  const { summary, learner, academic } = data;
+  return {
+    title: `Progress report · ${learner.name}`,
+    subtitle: data.period.label,
+    fileName: `Progress report - ${learner.name} - ${data.period.label}`,
+    meta: [["Learner", learner.name], ["Class", [classText(academic.grade), academic.board, academic.medium && `${academic.medium} medium`].filter(Boolean).join(" · ")],
+      ["Prepared", new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })]],
+    blocks: [
+      block.stats([["Chapters covered", summary.chaptersCovered], ["Lessons taught", summary.lessonsTaught], ["Lessons attended", summary.attended], ["Objectives met", summary.objectivesMet],
+        ["Still working on", summary.objectivesWorking], ["Practice average", summary.practiceAverage === null ? "–" : `${summary.practiceAverage}%`]]),
+      summary.lessonsMissed ? block.text(`${summary.lessonsMissed} planned lesson${summary.lessonsMissed === 1 ? " was" : "s were"} not taught this period.`) : null,
+      ...block.section("Syllabus so far", block.table(["Subject", "Chapters", "Mastered", "Practised", "Taught", "Not started"], data.subjects.map((subject) => [subject.name, subject.total, subject.counts.mastered, subject.counts.practised, subject.counts.taught, subject.counts.not_started]))),
+      ...block.section("Chapters covered this period", block.table(["Subject", "Chapter", "Title"], data.chapters.map((chapter) => [chapter.subject, chapter.number, chapter.title]))),
+      ...block.section("Practice", block.table(["Subject", "Quizzes taken", "Average score"], data.practice.map((row) => [row.subject, row.attempts, `${row.average}%`]))),
+      ...block.section("Learning objectives", block.table(["Subject", "Objective", "Result"], data.objectives.map((row) => [row.subject, [row.code, row.text].filter(Boolean).join(" "), objectiveWords[row.status]]))),
+      ...block.section("Notes from teachers", block.table(["Date", "Lesson", "Teacher", "Note"], data.teacherNotes.map((note) => [note.date ? new Date(note.date).toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "", note.title, note.author || "", note.note]))),
+    ],
+    footer: "EduPilot · Learn and Practice content is written by EduPilot, not copied from textbooks.",
+  };
+}
+
 function renderReport(data, learners, learnerId) {
   const summary = data.summary;
   const table = (head, rows) => `<table class="ep-table lr-table"><thead><tr>${head.map((cell) => `<th scope="col">${cell}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
@@ -262,7 +306,7 @@ function renderReport(data, learners, learnerId) {
         <button type="button" class="${state.reportPeriod === "term" ? "is-active" : ""}" data-lr-period="term">Term</button>
       </div>
       <label class="ep-field lr-month"><span>${state.reportPeriod === "term" ? "Any month in the term" : "Month"}</span><input type="month" value="${state.reportMonth}" data-lr-month></label>
-      <button class="ep-button ep-button-primary" type="button" data-lr-print>${icon("download")}Print or save as PDF</button>
+      ${downloadButton("learning-report", { tone: "primary" })}
     </section>
     <article class="ep-card lr-report" aria-label="Progress report">
       <header class="lr-head">
@@ -303,6 +347,7 @@ async function showReport({ quiet = false } = {}) {
     if (!learnerId) return shell(route, noLearner());
     const data = await api(`/api/progress/report?learnerId=${learnerId}&period=${state.reportPeriod}&date=${state.reportMonth}`);
     if (currentRoute() !== route) return;
+    registerDownload("learning-report", () => reportDocument(data));
     shell(route, renderReport(data, learners, learnerId));
   } catch (error) {
     if (currentRoute() === route) shell(route, errorCard("Report unavailable", error));
@@ -580,7 +625,6 @@ document.addEventListener("click", (event) => {
     state.reportPeriod = data.lrPeriod;
     return void showReport();
   }
-  if ("lrPrint" in data) return window.print();
   if (data.lcBook) {
     state.bookId = data.lcBook;
     return shell("learn-subject", renderSubject(state.data), state.data.subject.name);

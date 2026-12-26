@@ -261,3 +261,16 @@
   .ms-open { width: 100%; justify-content: center; }
 }
 .ms-chapters { width: fit-content; margin: 0 0 4px; }
+
+/* ---------- Child access: subjects linked to the library (audit Phase 4) ---------- */
+.cp-status { display: grid; gap: 8px; }
+.cp-status-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.cp-status-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 8px 10px; border: 1px solid #e1eaf6; border-radius: 12px; background: #fbfdff; }
+.cp-status-row.is-unlinked { border-color: #f6e2c4; background: #fffaf3; }
+.cp-status-name { display: grid; flex: 1 1 140px; min-width: 0; font-weight: 600; color: #17325a; }
+.cp-status-name small { color: #5b6b82; font-weight: 500; }
+.cp-status-row .ep-badge .icon { width: 14px; height: 14px; }
+.cp-link-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 1 1 100%; }
+.cp-link-form select { min-width: 0; flex: 1 1 180px; max-width: 280px; min-height: 38px; padding: 6px 10px; border: 1px solid #cfdcee; border-radius: 10px; background: #fff; font: inherit; }
+.cp-link-form .mock-feedback { flex-basis: 100%; margin: 0; font-size: 13px; color: #b42318; }
+.cp-link-form .mock-feedback:empty { display: none; }

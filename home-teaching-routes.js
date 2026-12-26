@@ -18,6 +18,7 @@ const {
   reportPeriods, reportRange,
 } = require("./home-teaching");
 const { markPractice, practiceForLearner } = require("./curriculum-learning");
+const { subjectKey: librarySubjectKey } = require("./curriculum-library");
 
 const homeTeachingSchemaSql = `
   CREATE TABLE IF NOT EXISTS home_school_profiles (
@@ -483,7 +484,8 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
   // and comment on it.
 
   const day = (value) => (value ? (value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10)) : null);
-  const subjectKey = (value) => String(value || "").trim().toLowerCase();
+  // "Maths" and "Mathematics", "Islamiat" and "Islamiyat" are the same subject.
+  const subjectKey = (value) => librarySubjectKey(value);
   const isEducator = (req) => ["teacher", "tutor"].includes(req.user.role);
 
   async function planRow(id) {
@@ -504,6 +506,17 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
         subject: String(item.subject || ""), who: item.who, teacherId,
         name: item.who === "teacher" ? names.find((row) => row.id === teacherId)?.name || "Teacher"
           : item.who === "family" ? item.name || "Family member" : "Parent",
+      });
+    }
+    // A subject linked to the library keeps the family's name, but suggested goals
+    // use the library name ("Computing" → "Computer Education"): both find the owner.
+    const learner = owners.size ? await learnerInfo(learnerId) : null;
+    if (learner?.subjectIds.length) {
+      const library = (await pool.query("SELECT id,name FROM curriculum_subjects WHERE id=ANY($1::uuid[])", [learner.subjectIds])).rows;
+      learner.subjectIds.forEach((id, index) => {
+        const own = owners.get(subjectKey(learner.subjects[index]));
+        const libraryName = library.find((row) => row.id === id)?.name;
+        if (own && libraryName && !owners.has(subjectKey(libraryName))) owners.set(subjectKey(libraryName), own);
       });
     }
     return owners;

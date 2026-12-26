@@ -8,7 +8,7 @@ const {
   normalizeSpreadsheetRows, spreadsheetColumns, spreadsheetExample, safeHttpsUrl, cleanText,
   parseAiChapters, parseAiObjectives, normalizeMedium,
   boardCurricula, teacherExtraGrades, teacherExtraBoards, resolveLearnerCurriculum,
-  standardizeAcademicProfile, standardGradeLabel, standardBoardName,
+  standardizeAcademicProfile, standardGradeLabel, standardBoardName, linkAcademicSubjects, subjectKey,
 } = require("./curriculum-library");
 const { parseCsvRows } = require("./curriculum-catalog-validation");
 const { buildLibraryExport, checkLibraryFile, applyLibrary } = require("./curriculum-transfer");
@@ -211,6 +211,35 @@ async function convertLegacyCurriculumValues(pool) {
     if (JSON.stringify(grades) === JSON.stringify(profile.grades || []) && JSON.stringify(boards) === JSON.stringify(profile.boards || [])) continue;
     await pool.query("UPDATE teacher_public_profiles SET profile=$1::jsonb WHERE user_id=$2", [JSON.stringify({ ...profile, grades, boards }), row.user_id]);
   }
+}
+
+// One time: children saved with typed subject names get them linked to the
+// library subjects of their class, so the syllabus map, plans and practice
+// work. Names with no match stay for the parent to link in Child access.
+const SUBJECT_LINK_RUN = "subject-links-v1";
+async function linkLearnerLibrarySubjects(pool) {
+  const ran = await pool.query("INSERT INTO curriculum_seed_runs(version) VALUES ($1) ON CONFLICT DO NOTHING RETURNING version", [SUBJECT_LINK_RUN]);
+  if (!ran.rowCount) return 0;
+  const learners = await pool.query(
+    `SELECT id,tenant_id,profile FROM family_account_applications
+     WHERE role='student' AND jsonb_typeof(profile->'academicProfile')='object'
+       AND profile->'academicProfile'->>'boardSlug' IS NOT NULL AND profile->'academicProfile'->>'gradeCode' IS NOT NULL`,
+  );
+  const libraries = new Map();
+  let changed = 0;
+  for (const row of learners.rows) {
+    if (!libraries.has(row.tenant_id)) libraries.set(row.tenant_id, await offeredLibrary(pool, row.tenant_id));
+    const academic = row.profile.academicProfile;
+    const grade = libraries.get(row.tenant_id).find((board) => board.slug === academic.boardSlug)?.grades.find((item) => item.code === academic.gradeCode);
+    const linked = grade && linkAcademicSubjects(academic, grade.subjects);
+    if (!linked) continue;
+    await pool.query(
+      "UPDATE family_account_applications SET profile=jsonb_set(profile,'{academicProfile}',$1::jsonb,true),updated_at=NOW() WHERE id=$2",
+      [JSON.stringify(linked), row.id],
+    );
+    changed += 1;
+  }
+  return changed;
 }
 
 // The boards and classes this organization offers, with approved subjects.
@@ -1072,7 +1101,8 @@ function registerCurriculumRoutes(app, deps) {
       )).rows
       : [];
     const medium = academic?.medium || "";
-    const listed = new Set(subjects.map((row) => row.name.toLowerCase()));
+    const listed = new Set(subjects.map((row) => subjectKey(row.name)));
+    const typed = academic?.source === "library" ? academic.extraSubjects : academic?.subjects;
     res.set("Cache-Control", "no-store");
     res.json({
       learner: { id: learnerId, name: found.rows[0].name },
@@ -1092,8 +1122,8 @@ function registerCurriculumRoutes(app, deps) {
             })),
           };
         }),
-        ...(Array.isArray(academic?.subjects) ? academic.subjects : [])
-          .filter((name) => !listed.has(String(name).toLowerCase()))
+        ...(Array.isArray(typed) ? typed : [])
+          .filter((name) => !listed.has(subjectKey(name)))
           .map((name) => ({ id: null, name: String(name), inLibrary: false, books: [] })),
       ],
     });
@@ -1185,5 +1215,5 @@ function registerCurriculumRoutes(app, deps) {
 
 module.exports = {
   registerCurriculumRoutes, seedCurriculumLibrary, curriculumSchemaSql,
-  convertLegacyCurriculumValues, checkLearnerCurriculum, recordCurriculumRequest, offeredLibrary, teacherOptionLists,
+  convertLegacyCurriculumValues, linkLearnerLibrarySubjects, checkLearnerCurriculum, recordCurriculumRequest, offeredLibrary, teacherOptionLists,
 };

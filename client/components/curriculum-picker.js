@@ -223,3 +223,35 @@ document.addEventListener("click", (event) => {
   const total = root.querySelectorAll("[data-cp-subject]").length;
   if (count) count.textContent = `${checked ? total : 0} of ${total} chosen`;
 });
+
+// Child access: each of the child's subjects marked "Linked to library" or
+// "Not in library", with a picker to link a typed subject by hand. The form
+// (data-form="family-subject-link") is handled in app.js.
+export function subjectLibraryStatus(academic, learnerId) {
+  if (!academic) return "";
+  const board = optionsCache?.boards.find((item) => item.slug === academic.boardSlug);
+  const grade = board?.grades.find((item) => item.code === academic.gradeCode);
+  const fromLibrary = academic.source === "library";
+  const names = Array.isArray(academic.subjects) ? academic.subjects.map(String) : splitNames(academic.subjects);
+  const ids = fromLibrary && Array.isArray(academic.subjectIds) ? academic.subjectIds.map(String) : [];
+  const allSubjects = grade?.subjects || [];
+  const linked = ids.map((id, index) => ({ name: names[index] || allSubjects.find((item) => item.id === id)?.name || "Subject", library: allSubjects.find((item) => item.id === id)?.name || "" }));
+  const typed = fromLibrary ? (Array.isArray(academic.extraSubjects) ? academic.extraSubjects.map(String) : []) : names;
+  if (!linked.length && !typed.length) return "";
+  const choices = availableSubjects(grade, academic.group || "").filter((item) => !ids.includes(item.id));
+  const linkedRows = linked.map((item) => `<li class="cp-status-row"><span class="cp-status-name">${escapeHtml(item.name)}${item.library && item.library.toLowerCase() !== item.name.toLowerCase() ? `<small>Library: ${escapeHtml(item.library)}</small>` : ""}</span>
+      <span class="ep-badge ep-tone-green">${icon("check")}Linked to library</span></li>`).join("");
+  const typedRows = typed.map((name) => `<li class="cp-status-row is-unlinked"><span class="cp-status-name">${escapeHtml(name)}</span>
+      <span class="ep-badge ep-tone-orange">Not in library</span>
+      ${grade && choices.length ? `<form class="cp-link-form" data-form="family-subject-link" data-learner-id="${escapeHtml(learnerId)}">
+        <input type="hidden" name="name" value="${escapeHtml(name)}">
+        <select name="subjectId" aria-label="Library subject for ${escapeHtml(name)}" required><option value="">Link to…</option>${choices.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}</option>`).join("")}</select>
+        <button class="ep-button ep-button-secondary cl-small" type="submit">Link</button><span class="mock-feedback" role="status" aria-live="polite"></span>
+      </form>` : ""}</li>`).join("");
+  const note = !grade
+    ? "This board or class isn't in the curriculum library yet, so its subjects can't be linked. The EduPilot team has been asked to add it."
+    : typed.length
+      ? "A linked subject gets its chapters in the Syllabus map, Practice and plan suggestions. Link a subject that has another name in the library, or leave it as your own."
+      : "Every subject is linked. Their chapters appear in the Syllabus map, Practice and plan suggestions.";
+  return `<div class="cp-status"><ul class="cp-status-list">${linkedRows}${typedRows}</ul><p class="ep-caption">${note}</p></div>`;
+}

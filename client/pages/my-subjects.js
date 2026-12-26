@@ -1,9 +1,11 @@
 // Child: My subjects (route #my-subjects). The subjects in the learner's
 // class, with their textbooks from the curriculum library.
-// Server: GET /api/curriculum/my-subjects. Styles: ms-* in client/styles/curriculum.css.
+// Server: GET /api/curriculum/my-subjects, and GET /api/teach/my-exam-pathways for the
+// "Exams I'm preparing for" list the parent keeps. Styles: ms-* in client/styles/curriculum.css.
 import { icon, escapeHtml, classText } from "../utils.js";
 import { currentApiUser } from "../session.js";
 import { epBadge, epEmptyState, epLoadingState, epPage, epStat } from "../components/ui-kit.js";
+import { myExamPathwaysPanel } from "./exam-pathways.js";
 
 export const mySubjectsRoutes = new Set(["my-subjects"]);
 
@@ -33,10 +35,10 @@ function subjectCard(subject, index) {
   </article>`;
 }
 
-function renderPage(data) {
+function renderPage(data, exams = []) {
   const academic = data.academic;
   if (!academic || !data.subjects.length) {
-    return epPage(epEmptyState({
+    return epPage(myExamPathwaysPanel(exams) + epEmptyState({
       title: "No subjects yet",
       text: "Your class and subjects appear here once they are chosen. Your parent sets them in Child access, or you can add them in My profile.",
       action: '<a class="ep-button ep-button-primary" href="#my-profile">Open My profile</a>',
@@ -56,6 +58,7 @@ function renderPage(data) {
       ${epStat({ value: String(totalBooks), label: totalBooks === 1 ? "Textbook" : "Textbooks", iconName: "book", tone: "teal" })}
       ${epStat({ value: String(totalChapters), label: totalChapters === 1 ? "Chapter listed" : "Chapters listed", iconName: "clipboard-check", tone: "purple" })}
     </div>
+    ${myExamPathwaysPanel(exams)}
     <div class="ms-grid">${data.subjects.map(subjectCard).join("")}</div>
     <p class="ep-caption">Books open on the board's own website. Each subject's chapters have EduPilot's own notes and Practice quizzes once they are ready.</p>`);
 }
@@ -76,9 +79,13 @@ export async function renderMySubjectsPage() {
   }
   app.innerHTML = shell(epLoadingState("Loading your subjects…"));
   try {
-    const data = await window.edupilotApi.request("/api/curriculum/my-subjects");
+    const [data, exams] = await Promise.all([
+      window.edupilotApi.request("/api/curriculum/my-subjects"),
+      // The exam list is extra: the page still shows if it can't load.
+      window.edupilotApi.request("/api/teach/my-exam-pathways").then((result) => result.pathways).catch(() => []),
+    ]);
     if (window.location.hash.slice(1) !== "my-subjects") return;
-    app.innerHTML = shell(renderPage(data));
+    app.innerHTML = shell(renderPage(data, exams));
   } catch (error) {
     if (window.location.hash.slice(1) !== "my-subjects") return;
     app.innerHTML = shell(epPage(`<section class="ep-card ep-message"><h2>Subjects unavailable</h2><p>${escapeHtml(error.message)}</p></section>`));

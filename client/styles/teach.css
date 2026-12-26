@@ -222,3 +222,40 @@ span.th-chip-link { cursor: default; }
   .th-entry, .th-report-card { border: 1px solid #d9e5f5; }
   .th-portfolio { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Exam pathways (Family → Exam pathways) and the child's list in My subjects */
+.xp-list { display: grid; gap: 16px; }
+.xp-card { display: grid; gap: 12px; padding: 18px 20px; }
+.xp-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.xp-title { display: grid; gap: 2px; min-width: 0; }
+.xp-title h3 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
+.xp-title small { color: #5b6b82; }
+.xp-badges, .xp-status { display: flex; flex-wrap: wrap; gap: 6px; }
+.xp-body { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; }
+.xp-dates { display: grid; gap: 8px; margin: 0; }
+.xp-dates div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; padding: 8px 12px; border: 1px solid #e1eaf6; border-radius: 12px; background: #fff; }
+.xp-dates dt { display: inline-flex; align-items: center; gap: 6px; color: #4d6a92; font-size: 13px; font-weight: 600; }
+.xp-dates dt .icon { width: 16px; height: 16px; color: #2868eb; }
+.xp-dates dd { margin: 0; font-weight: 700; color: #153354; }
+.xp-source { display: flex; gap: 6px; margin: 10px 0 0; overflow-wrap: anywhere; }
+.xp-source > .icon { flex: none; width: 16px; height: 16px; margin-top: 3px; color: #2868eb; }
+.xp-source a { display: inline-flex; align-items: center; gap: 4px; }
+.xp-source a .icon { width: 14px; height: 14px; }
+.xp-notes { padding: 10px 12px; border-radius: 12px; background: #f6f9fe; }
+.xp-checklist { padding: 12px 14px; border: 1px solid #e1eaf6; border-radius: 14px; background: #fbfdff; }
+.xp-checklist-head { display: flex; justify-content: space-between; gap: 8px; margin: 0 0 8px; }
+.xp-checklist-head small { color: #5b6b82; }
+.xp-checklist ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.xp-checklist li { display: flex; align-items: flex-start; gap: 8px; color: #5b6b82; font-size: 14px; }
+.xp-checklist li .icon { flex: none; width: 18px; height: 18px; margin-top: 1px; color: #9aaccc; }
+.xp-checklist li.is-done { color: #153354; }
+.xp-checklist li.is-done .icon { color: #1f9d55; }
+.xp-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-top: 10px; border-top: 1px solid #edf2fa; }
+.xp-mine { display: grid; gap: 8px; padding: 16px 20px; margin-bottom: 16px; }
+.xp-mine-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.xp-mine-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid #e1eaf6; border-radius: 12px; background: #fff; }
+.xp-mine-list .th-grow { display: grid; gap: 2px; }
+.xp-mine-list small { color: #5b6b82; }
+@media (max-width: 900px) {
+  .xp-body { grid-template-columns: 1fr; }
+}

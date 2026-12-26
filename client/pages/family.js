@@ -3,44 +3,10 @@ import { currentApiUser, currentApiUserId } from "../session.js";
 import { learningServiceError, renderLearningStudyPlan } from "./student.js";
 import { formatPublicPlanPrice, formatInvoiceStatus, invoiceStatusClass, publicPageData, editablePublicPageRoutes } from "./public.js";
 import { publicPageLinks } from "../components/site-shell.js";
+import { registerDownload, downloadButton, block } from "../components/document-download.js";
 import {
   epActionCard, epAvatar, epBadge, epEmptyState, epIconBadge, epLoadingState, epMetaChips, epNotice, epPage, epProgress, epRecord, epStat, epWave,
 } from "../components/ui-kit.js";
-
-export const homeschoolDefaults = {
-  enrollmentStatus: "Draft",
-  guardianVerified: false,
-  consentComplete: false,
-  consents: {},
-  baselineComplete: false,
-  ilpStatus: "Draft",
-  blocks: [
-    { time: "08:30", title: "Morning planning and check-in", subject: "Daily goals", status: "Planned" },
-    { time: "08:45", title: "Mathematics concepts and practice", subject: "Mathematics · Fractions", status: "Planned" },
-    { time: "09:30", title: "Reading and writing", subject: "Language arts", status: "Planned" },
-    { time: "10:15", title: "Movement and outdoor break", subject: "Offline activity", status: "Planned" },
-    { time: "10:45", title: "Science investigation", subject: "Science · observations", status: "Planned" },
-    { time: "11:30", title: "Creative project", subject: "STEAM · build and reflect", status: "Planned" },
-    { time: "12:00", title: "Daily reflection", subject: "Review and plan", status: "Planned" },
-  ],
-  portfolio: [],
-  mentorRequests: [],
-  examPathway: { jurisdiction: "", board: "", eligibility: "Not verified", source: "", reviewedOn: "" },
-  reportExports: [],
-};
-
-export function readHomeschoolState() {
-  try {
-    return { ...JSON.parse(JSON.stringify(homeschoolDefaults)), ...JSON.parse(sessionStorage.getItem("edupilotHomeschool") ?? "{}") };
-  } catch (error) {
-    console.error("Unable to read Home School demo state.", error);
-    return { ...homeschoolDefaults };
-  }
-}
-
-export function writeHomeschoolState(state) {
-  window.appShared.writePersistentSessionState("edupilotHomeschool", JSON.stringify(state));
-}
 
 export const homeOperationsDefaults = {
   activeProfileId: "",
@@ -203,6 +169,24 @@ export function renderFamilyLearningInsights(data = {}) {
     <p class="ep-caption">Assessment scores remain provisional until an assigned educator completes review. These counts are descriptive only and do not determine learner ability or progress.</p></div></section>`;
 }
 
+function familyInsightsDocument(data) {
+  const learners = data.learners || [];
+  const when = (value) => (value && !Number.isNaN(new Date(value).getTime()) ? new Date(value).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }) : "None recorded");
+  return {
+    title: "Family learning insights",
+    subtitle: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }),
+    blocks: learners.flatMap((learner) => [
+      block.heading(learner.learnerName),
+      block.table(["What", "Now"], [
+        ["Lessons completed", `${learner.completedLessons} of ${learner.availableLessons}`], ["Active courses", learner.enrolledCourses], ["Last learning activity", when(learner.lastLearningActivity)],
+        ["Active family goals", learner.activeGoals], ["Goals past review date", learner.overdueGoals], ["Published assignments and exams", learner.assignedSchoolwork],
+        ["Assessment attempts reviewed", learner.reviewedAssessments], ["Assessment attempts awaiting review", learner.pendingAssessments],
+        ["Academic plans", learner.academicPlans], ["Learning resources", learner.learningResources], ["Family submissions", learner.sharedRecords]]),
+    ]),
+    footer: "Assessment scores remain provisional until an assigned educator completes review. These counts are descriptive only and do not determine learner ability or progress.",
+  };
+}
+
 export async function renderFamilyInsightsService() {
   const app = document.querySelector("#app");
   const route = "family-insights";
@@ -215,7 +199,8 @@ export async function renderFamilyInsightsService() {
   try {
     const data = await window.edupilotApi.request("/api/family/insights");
     if (window.location.hash.slice(1) !== route) return;
-    app.innerHTML = window.appShared.renderShell(epPage(renderFamilyLearningInsights(data)), title, "PRIVATE FAMILY DATA · LIVE SCHOOLWORK AND ASSESSMENTS");
+    registerDownload("family-insights", () => familyInsightsDocument(data));
+    app.innerHTML = window.appShared.renderShell(epPage(`${data.learners?.length ? `<div class="ep-actions">${downloadButton("family-insights")}</div>` : ""}${renderFamilyLearningInsights(data)}`), title, "PRIVATE FAMILY DATA · LIVE SCHOOLWORK AND ASSESSMENTS");
   } catch (error) {
     if (window.location.hash.slice(1) !== route) return;
     app.innerHTML = window.appShared.renderShell(epPage(`<section class="ep-card ep-message"><h2>Family insights unavailable</h2><p role="alert">${escapeHtml(error.message)}</p></section>`), title, "PRIVATE FAMILY DATA");
@@ -560,6 +545,26 @@ export function renderFamilyPlannerPage(route) {
   if (familyPlannerState.loading && familyPlannerState.accountId === currentApiUserId()) {
     return { title, subtitle, content: epLoading("Loading your family planner…") };
   }
+  // Monitoring keeps only its own panels; routines, goals, activities and expenses live in Family planning.
+  if (route === "parent-monitoring") {
+    const planner = familyPlannerState.error ? null : data;
+    const counts = planner ? [
+      ["calendar-check", `${planner.routines.filter((item) => item.isActive).length} active routines`],
+      ["target", `${planner.goals.filter((item) => item.status === "active").length} active goals`],
+      ["calendar", `${planner.activities.filter((item) => item.status === "planned" && Date.parse(item.startsAt) >= Date.now()).length} upcoming activities`],
+    ] : [];
+    const plannerLink = `<section class="ep-panel">${window.appShared.panelHeader("Family planning", "", "calendar")}<div class="ep-card ep-panel-body">
+        <p>Weekly routines, family goals, activities and learning expenses are kept in Family planning.</p>
+        ${counts.length ? epMetaChips(counts) : ""}
+        <div class="ep-actions"><a class="ep-button ep-button-secondary" href="#family-planner">Open Family planning ${icon("arrow")}</a></div>
+      </div></section>`;
+    return {
+      title,
+      subtitle,
+      content: epPage(`<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Choose what your children share on the leaderboard and approve their in-app reward requests.</span></div>
+        <div class="ep-split ep-panel-grid ep-monitor-grid">${leaderboardConsentPanel}${rewardApprovalPanel}</div>${plannerLink}`),
+    };
+  }
   if (familyPlannerState.error) {
     const error = familyPlannerState.error;
     const plannerErrorPanel = `<section class="ep-card ep-message"><h2>Planner unavailable</h2><p>${escapeHtml(error.message)}</p><button class="ep-button ep-button-secondary" type="button" data-planner-action="reload">Try again</button></section>`;
@@ -608,7 +613,6 @@ export function renderFamilyPlannerPage(route) {
 
   const content = `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Planner entries are saved to your family account. They're separate from attendance managed by Home School admins and don't sync with outside calendars.</span></div>
     <div class="ep-grid ep-stats">${epStat({ value: `${data.routines.filter((item) => item.isActive).length}`, label: "Active weekly routines", iconName: "calendar-check", tone: "teal" })}${epStat({ value: `${data.goals.filter((item) => item.status === "active").length}`, label: "Active family goals", iconName: "target", tone: "purple" })}${epStat({ value: `${upcoming}`, label: "Upcoming activities", iconName: "video", tone: "teal" })}${epStat({ value: `PKR ${(monthExpenses / 100).toLocaleString("en-PK", { maximumFractionDigits: 2 })}`, label: "Expenses this month", iconName: "credit", tone: "orange" })}</div>
-    ${route === "parent-monitoring" ? `<div class="ep-split ep-panel-grid ep-monitor-grid">${leaderboardConsentPanel}${rewardApprovalPanel}</div>` : ""}
     <div class="ep-split ep-panel-grid">
       <section class="ep-panel">${window.appShared.panelHeader("Create a weekly routine", "", "calendar")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="family-planner" data-planner-kind="routine"><div class="ep-fields">
         <label class="ep-field"><span>Routine name</span><input name="title" maxlength="120" required></label>
@@ -850,39 +854,6 @@ export async function handleFamilyPlannerAction(button) {
 
 
 
-export function renderHomeBlocks(blocks, controls = true) {
-  return `<div class="ep-record-list">${blocks.map((block, index) => {
-    const complete = block.status === "Complete";
-    return epRecord({
-      title: `${block.time} · ${block.title}`, detail: block.subject,
-      iconName: complete ? "check" : "clock", tone: complete ? "green" : "blue", badge: block.status,
-      actions: controls && !complete ? `<button class="ep-button ep-button-secondary" type="button" data-home-block="${index}" data-home-action="complete-block">Complete</button><button class="ep-button ep-button-secondary" type="button" aria-label="Reschedule activity" data-home-block="${index}" data-home-action="reschedule-block">${icon("calendar")}</button>` : "",
-    });
-  }).join("")}</div>`;
-}
-
-// Only the exam pathways page is left here; the other Home School screens are now Teach (client/pages/teach*.js).
-export function renderHomeSchoolPage(route) {
-  const state = readHomeschoolState();
-  const examChecks = [
-    ["Jurisdiction and exam board recorded", Boolean(state.examPathway?.jurisdiction && state.examPathway?.board)],
-    ["Private-candidate eligibility status", state.examPathway?.eligibility === "Provider confirmed"],
-    ["Provider source and review date recorded", Boolean(state.examPathway?.source && state.examPathway?.reviewedOn)],
-  ];
-  const examDone = examChecks.filter(([, done]) => done).length;
-  const pages = {
-    "home-exams": {
-      title: "External exam pathways",
-      subtitle: "INFORMATIONAL ONLY · VERIFY WITH PROVIDERS",
-      content: `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>EduPilot is not automatically a registered school or exam body. Eligibility, syllabus availability, practical requirements, and registration must be checked directly with the relevant provider and local authority.</span></div><div class="ep-split ep-panel-grid ep-home-split"><section class="ep-panel">${window.appShared.panelHeader("Record an exam-pathway check")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="home-workflow" data-home-flow="exam-pathway"><div class="ep-fields"><label class="ep-field"><span>Jurisdiction</span><input name="jurisdiction" value="${escapeHtml(state.examPathway?.jurisdiction ?? "")}" placeholder="Country or region" required></label><label class="ep-field"><span>Exam board / provider</span><input name="board" value="${escapeHtml(state.examPathway?.board ?? "")}" placeholder="Name of board or provider" required></label><label class="ep-field"><span>Eligibility status recorded</span><select name="eligibility"><option ${!state.examPathway?.eligibility || state.examPathway.eligibility === "Not verified" ? "selected" : ""}>Not verified</option><option ${state.examPathway?.eligibility === "Contacted provider" ? "selected" : ""}>Contacted provider</option><option ${state.examPathway?.eligibility === "Provider confirmed" ? "selected" : ""}>Provider confirmed</option></select></label><label class="ep-field"><span>Official source or contact reference</span><input name="source" value="${escapeHtml(state.examPathway?.source ?? "")}" placeholder="URL or office/contact reference" required></label><label class="ep-field"><span>Last checked</span><input name="reviewedOn" type="date" value="${escapeHtml(state.examPathway?.reviewedOn ?? "")}" required></label></div><p class="ep-caption">This only saves your own note. EduPilot does not verify the source or eligibility claim.</p><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">Save pathway notes ${icon("arrow")}</button></div></form></div></section><aside class="ep-panel">${window.appShared.panelHeader("Pathway checklist", `<span class="ep-panel-note">${examDone} OF ${examChecks.length} RECORDED</span>`)}<div class="ep-card ep-panel-body"><div class="ep-checklist ep-home-checklist">${examChecks.map(([label, done]) => `<div class="${done ? "is-done" : ""}"><span class="ep-check-mark ${done ? "is-done" : ""}">${done ? icon("check") : icon("help")}</span><span>${label}</span><strong>${done ? "Recorded · not verified" : "Needs review"}</strong></div>`).join("")}</div><p class="ep-caption">Portfolio exports from this platform are learning records, not state-recognized qualifications.</p></div></aside></div>`,
-    },
-  };
-  const page = pages[route];
-  return page ? { ...page, content: epPage(page.content) } : null;
-}
-
-
-
 export const familyCollaborationRoutes = {
   "family-records": {
     kind: "profile",
@@ -920,7 +891,7 @@ export const familyCollaborationRoutes = {
     title: "Tutor support and management",
     description: "Ask an educator assigned to your learner about tutoring or a schedule. This is a request, not a hire, booking, or payment.",
     educatorTitle: "Tutoring requests",
-    educatorDescription: "Record a tutoring or schedule note for a learner in your course. Their family can see it and reply. This is not a booking or payment.",
+    educatorDescription: "Record a tutoring or schedule note for a learner you teach. Their family can see it and reply. This is not a booking or payment.",
   },
   "competition-center": {
     kind: "competition_entry",
@@ -932,7 +903,7 @@ export const familyCollaborationRoutes = {
     title: "Experiential project",
     description: "Create a project record, share progress with an assigned educator, and receive feedback and a final review. This does not certify skills or execute experiments.",
     educatorTitle: "Project studio",
-    educatorDescription: "Create a project for a learner in your course, then give feedback and a final review. Their family can see it and reply. This does not certify skills.",
+    educatorDescription: "Create a project for a learner you teach, then give feedback and a final review. Their family can see it and reply. This does not certify skills.",
   },
 };
 
@@ -1192,14 +1163,14 @@ export async function renderFamilyCollaborationPage(route) {
           <div class="ep-fields">
             <label class="ep-field"><span>${student ? "Your learner account" : "Linked learner"}</span><select name="learnerId" data-family-learner required ${student ? "disabled" : ""}>${learnerOptions}</select>${student ? `<input type="hidden" name="learnerId" value="${escapeHtml(account.id)}">` : ""}</label>
             ${parent || student
-              ? `<label class="ep-field"><span>${student ? "Assigned educator" : "Assigned educator (optional)"}</span><select name="assignedTo" data-family-educator ${student ? "required" : ""}><option value="">${student ? "Choose an assigned educator" : "Any educator assigned to this learner"}</option>${educatorOptions}</select><small class="ep-caption">Only educators assigned to this learner’s published courses are listed.</small></label>`
-              : `<input type="hidden" name="assignedTo" value="${escapeHtml(account.id)}"><p class="ep-caption">Your educator account must currently be assigned to this learner’s published course.</p>`}
+              ? `<label class="ep-field"><span>${student ? "Assigned educator" : "Assigned educator (optional)"}</span><select name="assignedTo" data-family-educator ${student ? "required" : ""}><option value="">${student ? "Choose an assigned educator" : "Any educator assigned to this learner"}</option>${educatorOptions}</select><small class="ep-caption">Teachers your family connected with and educators of this learner’s courses are listed.</small></label>`
+              : `<input type="hidden" name="assignedTo" value="${escapeHtml(account.id)}"><p class="ep-caption">Learners appear here when their family connects with you or they join a course you teach.</p>`}
             ${renderFamilyRecordFields(route, {}, true, approvedCurricula)}
             ${window.appShared.familyRecordFileField()}
           </div>
           <div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-secondary" type="submit" name="intent" value="draft">Save draft</button><button class="ep-button ep-button-primary" type="submit" name="intent" value="submit">Submit for review ${icon("arrow")}</button></div>
         </form></div></section>${renderFamilyRecordHowItWorks(parent)}</div>` : teacherRole
-        ? `<section class="ep-card ep-message"><h2>No learners yet</h2><p>Learners appear here once they are actively enrolled in a course you created or are assigned to.</p><a class="ep-button ep-button-secondary" href="#tutor-roster">Open my learners ${icon("arrow")}</a></section>`
+        ? `<section class="ep-card ep-message"><h2>No learners yet</h2><p>Learners appear here when a family connects with you or a learner joins a course you teach.</p><a class="ep-button ep-button-secondary" href="#tutor-roster">Open my learners ${icon("arrow")}</a></section>`
         : `<section class="ep-card ep-message"><h2>No approved linked learners</h2><p>Complete parent/student account approval and link an approved learner before submitting records.</p><a class="ep-button ep-button-secondary" href="#family-setup">Open family setup ${icon("arrow")}</a></section>`;
     }
     const rows = recordsData.records.map((record) => renderFamilyRecordCard(record, account, route, approvedCurricula)).join("");

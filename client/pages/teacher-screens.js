@@ -30,8 +30,8 @@ function screenTitle(route, role) {
 }
 
 const subtitles = {
-  "tutor-dashboard": "YOUR COURSES · LEARNERS · WORK TO REVIEW",
-  "tutor-roster": "LEARNERS IN YOUR ASSIGNED COURSES",
+  "tutor-dashboard": "YOUR LEARNERS · COURSES · WORK TO REVIEW",
+  "tutor-roster": "CONNECTED FAMILIES · LEARNERS IN YOUR COURSES",
   "tutor-scheduling": "SCHEDULED SESSIONS · INVITED LEARNERS",
   "rubric-workspace": "WRITTEN WORK · ASSESSMENT ATTEMPTS",
   "educator-studio": "ASSIGNMENTS · PARENT MESSAGES · ROSTER",
@@ -66,10 +66,6 @@ function statusBadge(status) {
   return epBadge(text.charAt(0).toUpperCase() + text.slice(1), statusTones[status] || "orange");
 }
 
-function learnerRecord(name, detail, status) {
-  return `<article class="ep-record tp-person">${epAvatar(name)}<span class="ep-record-copy"><strong>${escapeHtml(name)}</strong><small>${escapeHtml(detail)}</small></span>${status ? statusBadge(status) : ""}</article>`;
-}
-
 function record({ title, detail, iconName, tone = "blue", badge = "", actions = "" }) {
   return `<article class="ep-record"><span class="ep-record-mark ep-tone-${tone}">${icon(iconName)}</span><span class="ep-record-copy"><strong>${escapeHtml(title)}</strong><small>${escapeHtml(detail)}</small></span>${badge}${actions}</article>`;
 }
@@ -90,43 +86,89 @@ const options = (items, valueKey, labelFor, placeholder) => `<option value="">${
   `<option value="${escapeHtml(item[valueKey])}">${escapeHtml(labelFor(item))}</option>`).join("")}`;
 
 const uniqueLearners = (roster) => [...new Map(roster.map((row) => [row.learner_id, row])).values()];
+
+// Everyone the teacher teaches: Teacher Connect connections and course enrollments (GET /api/teacher/learners).
+const loadTeacherLearners = () => window.edupilotApi.request("/api/teacher/learners").then((data) => data.learners);
+
+function howLinked(learner) {
+  const parts = [];
+  if (learner.mySubjects.length) parts.push(`You teach ${learner.mySubjects.join(", ")}`);
+  if (learner.courses.length) parts.push(learner.courses.map((course) => course.title).join(", "));
+  if (!parts.length) parts.push(learner.connected ? "Connected · no subject given to you yet" : "");
+  return [learner.grade, ...parts].filter(Boolean).join(" · ");
+}
+
+const linkBadges = (learner) => `${learner.connected ? epBadge("Connected", "teal", "users") : ""}${learner.courses.length ? epBadge(plural(learner.courses.length, "course"), "blue", "book-open") : ""}`;
+
+function learnerSummary(learner) {
+  return `<article class="ep-record tp-person">${epAvatar(learner.name)}<span class="ep-record-copy"><strong>${escapeHtml(learner.name)}</strong><small>${escapeHtml(howLinked(learner))}</small></span><span class="tp-link-badges">${linkBadges(learner)}</span></article>`;
+}
+
+function learnerCard(learner) {
+  const subjects = learner.mySubjects.length
+    ? `<p class="tp-learner-line">${icon("target")}<span><strong>You teach:</strong> ${escapeHtml(learner.mySubjects.join(", "))}</span></p>`
+    : learner.connected ? `<p class="tp-learner-line is-muted">${icon("info")}<span>No subject given to you yet. The family chooses who teaches each subject in Home-school setup.</span></p>` : "";
+  const courses = learner.courses.map((course) => `<p class="tp-learner-line">${icon("book-open")}<span>${escapeHtml(course.title)} · ${escapeHtml(course.subject)} · ${escapeHtml(course.grade)}</span>${statusBadge(course.status)}</p>`).join("");
+  const family = learner.guardians.length ? `Parent: ${learner.guardians.join(", ")}` : "";
+  return `<article class="ep-card tp-learner">
+    <header class="tp-learner-head">${epAvatar(learner.name)}
+      <span class="ep-record-copy"><strong>${escapeHtml(learner.name)}</strong><small>${escapeHtml([learner.grade, learner.board, family].filter(Boolean).join(" · "))}</small></span>
+      <span class="tp-link-badges">${linkBadges(learner)}</span></header>
+    ${subjects}${courses}
+    <div class="cl-actions tp-learner-actions">
+      ${learner.connected && learner.mySubjects.length ? `<button class="ep-button ep-button-secondary" type="button" data-tp-plans="${learner.id}">${icon("target")}Learner plans</button>` : ""}
+      ${learner.chatId ? `<button class="ep-button ep-button-secondary" type="button" data-tp-chat="${escapeHtml(learner.chatId)}">${icon("message")}Message the family</button>` : ""}
+      <a class="ep-button ep-button-ghost" href="#teaching-progress">${icon("chart")}Progress</a>
+    </div>
+  </article>`;
+}
+
+document.addEventListener("click", (event) => {
+  const target = event.target.closest?.("[data-tp-plans], [data-tp-chat]");
+  if (!target || !["tutor-roster", "tutor-dashboard", "educator-studio"].includes(window.location.hash.slice(1))) return;
+  if (target.dataset.tpPlans) {
+    sessionStorage.setItem("edupilotTeachLearner", target.dataset.tpPlans);
+    window.location.hash = "teach-learner-plans";
+  } else {
+    sessionStorage.setItem("edupilotActiveChat", target.dataset.tpChat);
+    window.location.hash = "messages";
+  }
+});
 const schoolworkList = (items, role) => `<div class="ep-stack tp-schoolwork">${items.map((item) => window.appShared.renderSchoolworkItem(item, role)).join("")}</div>`;
 
 /* ---------- screens ---------- */
 
 async function dashboard(role) {
   const canReview = reviewerRoles.includes(role);
-  const [rosterData, reviewData, schoolwork] = await Promise.all([
-    window.edupilotApi.request("/api/learning/roster"),
+  const [learners, reviewData, schoolwork] = await Promise.all([
+    loadTeacherLearners(),
     canReview ? window.edupilotApi.request("/api/learning/reviews") : Promise.resolve({ reviews: [] }),
     canReview ? window.edupilotApi.request("/api/schoolwork?kind=assignment") : Promise.resolve({ items: [] }),
   ]);
-  const roster = rosterData.roster;
-  const learners = uniqueLearners(roster);
-  const courseCount = new Set(roster.map((row) => row.course_id)).size;
+  const courseCount = new Set(learners.flatMap((learner) => learner.courses.map((course) => course.id))).size;
   const submitted = schoolwork.items.filter((item) => item.submission_status === "submitted");
   const attempts = reviewData.reviews.length;
   const workRows = submitted.slice(0, 5).map((item) => record({
     title: item.title, detail: `${item.learner_name || "Learner"} · ${item.course_title}`, iconName: "clipboard-check", tone: "orange",
     badge: epBadge("Submitted", "orange"),
   })).join("");
-  return `${noticeLine("Counts come from your assigned courses, active enrollments, submitted written work and assessment attempts.")}
+  return `${noticeLine("Your learners are the families who connected with you and the learners in courses you teach. Work and attempts come from your courses and families.")}
     <div class="ep-grid ep-stats">
       ${epStat({ value: `${courseCount}`, label: "Assigned courses", iconName: "book-open", tone: "blue" })}
-      ${epStat({ value: `${learners.length}`, label: "Active learners", iconName: "users", tone: "teal" })}
+      ${epStat({ value: `${learners.length}`, label: learners.length === 1 ? "Learner" : "Learners", iconName: "users", tone: "teal" })}
       ${epStat({ value: `${submitted.length}`, label: "Written work to review", iconName: "clipboard-check", tone: "orange" })}
       ${epStat({ value: `${attempts}`, label: "Assessment attempts to review", iconName: "clock", tone: "purple" })}
     </div>
     <section class="ep-panel">${window.appShared.panelHeader("Teaching actions", "", "actions")}
       <div class="ep-grid ep-grid-2 tp-actions">
-        ${epActionCard({ title: "My learners", text: "Learners enrolled in your courses.", iconName: "users", tone: "teal", href: "#tutor-roster", linkLabel: "Open learners" })}
+        ${epActionCard({ title: "My learners", text: "Connected families and learners in your courses.", iconName: "users", tone: "teal", href: "#tutor-roster", linkLabel: "Open learners" })}
         ${epActionCard({ title: "Classes", text: "Schedule and run live classes.", iconName: "video", tone: "blue", href: "#tutor-scheduling", linkLabel: "Open classes" })}
         ${epActionCard({ title: "Rubric review", text: submitted.length ? `${plural(submitted.length, "piece")} of written work waiting.` : "No written work is waiting.", iconName: "clipboard-check", tone: "orange", href: "#rubric-workspace", linkLabel: "Review work" })}
         ${epActionCard({ title: "Marking queue", text: attempts ? `${plural(attempts, "assessment attempt")} waiting.` : "No assessment attempts are waiting.", iconName: "check", tone: "purple", href: "#marking-queue", linkLabel: "Open queue" })}
       </div>
     </section>
     <div class="ep-split ep-panel-grid">
-      ${panel("Your learners", `<div class="ep-record-list">${learners.slice(0, 6).map((row) => learnerRecord(row.learner_name, `${row.course_title} · ${row.subject} · ${row.grade}`, row.enrollment_status)).join("") || emptyLine("No learners are enrolled in your courses yet.")}</div>`,
+      ${panel("Your learners", `<div class="ep-record-list">${learners.slice(0, 6).map(learnerSummary).join("") || emptyLine("No learners yet. Families connect with you from Find teachers.")}</div>`,
         { action: learners.length ? pillLink("tutor-roster", "All learners") : "", category: "learners" })}
       ${panel("Waiting for your review", `<div class="ep-record-list">${workRows || emptyLine("Nothing is waiting for your review.")}</div>`,
         { action: submitted.length ? pillLink("rubric-workspace", "Review all") : "", category: "review" })}
@@ -134,23 +176,17 @@ async function dashboard(role) {
 }
 
 async function roster() {
-  const data = await window.edupilotApi.request("/api/learning/roster");
-  const groups = new Map();
-  for (const row of data.roster) {
-    if (!groups.has(row.course_id)) groups.set(row.course_id, { title: row.course_title, subject: row.subject, grade: row.grade, learners: [] });
-    groups.get(row.course_id).learners.push(row);
-  }
-  const learners = uniqueLearners(data.roster);
-  const sections = [...groups.values()].map((group) => panel(group.title,
-    `<p class="ep-caption tp-course-meta">${icon("book-open")}${escapeHtml(group.subject)} · ${escapeHtml(group.grade)}</p>
-     <div class="ep-grid ep-grid-2 tp-people">${group.learners.map((learner) => learnerRecord(learner.learner_name, `${learner.learner_email} · enrolled ${new Date(learner.enrolled_at).toLocaleDateString()}`, learner.enrollment_status)).join("")}</div>`,
-    { action: epBadge(plural(group.learners.length, "active learner"), "green"), category: "learners" })).join("");
-  return `${noticeLine("Learners appear here once they're approved and actively enrolled in a course assigned to you.")}
-    ${groups.size ? `<div class="ep-grid ep-stats">
-      ${epStat({ value: `${groups.size}`, label: "Assigned courses", iconName: "book-open", tone: "blue" })}
-      ${epStat({ value: `${learners.length}`, label: "Active learners", iconName: "users", tone: "teal" })}
-    </div>` : ""}
-    ${sections || epEmptyState({ title: "No learners yet", text: "Approved learners appear here after they're enrolled in a published course assigned to you." })}`;
+  const learners = await loadTeacherLearners();
+  const connected = learners.filter((learner) => learner.connected).length;
+  const inCourses = learners.filter((learner) => learner.courses.length).length;
+  return `${noticeLine("Learners appear here when a family connects with you (Requests) or when they're enrolled in a course you teach.")}
+    ${learners.length ? `<div class="ep-grid ep-stats">
+      ${epStat({ value: `${learners.length}`, label: learners.length === 1 ? "Learner" : "Learners", iconName: "users", tone: "teal" })}
+      ${epStat({ value: `${connected}`, label: "Connected families", iconName: "user-plus", tone: "blue" })}
+      ${epStat({ value: `${inCourses}`, label: "In your courses", iconName: "book-open", tone: "purple" })}
+    </div>
+    <div class="tp-learner-grid">${learners.map(learnerCard).join("")}</div>`
+    : epEmptyState({ title: "No learners yet", text: "When a family connects with you, or a learner joins a course you teach, they appear here.", action: '<a class="ep-button ep-button-primary" href="#teacher-requests">Open Requests</a>' })}`;
 }
 
 async function classes() {
@@ -182,10 +218,11 @@ async function rubricReview(role) {
 }
 
 async function teachingStudio(role) {
-  const [rosterData, coursesData, schoolworkData] = await Promise.all([
+  const [rosterData, coursesData, schoolworkData, taught] = await Promise.all([
     window.edupilotApi.request("/api/learning/roster"),
     window.edupilotApi.request("/api/schoolwork/courses"),
     window.edupilotApi.request("/api/schoolwork?kind=assignment"),
+    loadTeacherLearners(),
   ]);
   const roster = rosterData.roster;
   const courses = coursesData.courses.filter((course) => course.enrolled_learners > 0);
@@ -226,9 +263,9 @@ async function teachingStudio(role) {
         </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-secondary" type="submit">Send to parents ${icon("send")}</button></div></form>`,
       { category: "message" })
     : "";
-  return `${noticeLine("Your roster, assignments and submissions come from your assigned courses. Publishing an assignment or giving feedback tells learners and their parents in the app.")}
+  return `${noticeLine("Assignments and submissions come from your courses. Your learners include connected families too. Publishing an assignment or giving feedback tells learners and their parents in the app.")}
     <div class="ep-grid ep-stats">
-      ${epStat({ value: `${learners.length}`, label: "Assigned learners", iconName: "users", tone: "teal" })}
+      ${epStat({ value: `${taught.length}`, label: taught.length === 1 ? "Learner" : "Learners", iconName: "users", tone: "teal" })}
       ${epStat({ value: `${assignments.length}`, label: "Published assignments", iconName: "clipboard", tone: "purple" })}
       ${epStat({ value: `${submitted.length}`, label: "Submissions to review", iconName: "clipboard-check", tone: "orange" })}
     </div>
@@ -241,8 +278,8 @@ async function teachingStudio(role) {
     </section>
     <div class="${guardianForm ? "ep-split ep-panel-grid" : ""}">${createAssignment}${guardianForm}</div>
     <div class="ep-split ep-panel-grid">
-      ${panel("Assigned learners", `<div class="ep-record-list">${learners.map((learner) => learnerRecord(learner.learner_name, `${learner.course_title} · ${learner.subject} · ${learner.grade}`, learner.enrollment_status)).join("") || emptyLine("No learners are enrolled in your courses yet.")}</div>`,
-        { category: "learners" })}
+      ${panel("Your learners", `<div class="ep-record-list">${taught.map(learnerSummary).join("") || emptyLine("No learners yet. Families connect with you from Find teachers.")}</div>`,
+        { action: taught.length ? pillLink("tutor-roster", "All learners") : "", category: "learners" })}
       ${panel("Published assignments", `<div class="ep-record-list">${assignmentRows || emptyLine("Assignments you publish appear here.")}</div>`,
         { action: assignments.length ? pillLink("assignments-hub", "Assignment hub") : "", category: "assignment" })}
     </div>

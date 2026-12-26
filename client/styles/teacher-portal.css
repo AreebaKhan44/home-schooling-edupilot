@@ -43,3 +43,17 @@
 .app-shell .ep-portal .tp-note { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 8px 12px; border-radius: 10px; background: #f4f8fd; color: #2b4568; }
 .app-shell .ep-portal .tp-note .icon { flex: none; width: 16px; height: 16px; margin-top: 3px; }
 .app-shell .ep-portal .tp-released { justify-self: start; }
+
+/* My learners: one card per learner (connected families and course learners) */
+.app-shell .ep-portal .tp-link-badges { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.app-shell .ep-portal .tp-learner-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
+.app-shell .ep-portal .tp-learner { display: grid; align-content: start; gap: 10px; padding: 18px 20px; }
+.app-shell .ep-portal .tp-learner-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.app-shell .ep-portal .tp-learner-head .ep-avatar { flex: none; width: 44px; height: 44px; font-size: 15px; }
+.app-shell .ep-portal .tp-learner-head .ep-record-copy { display: grid; flex: 1 1 160px; gap: 2px; min-width: 0; }
+.app-shell .ep-portal .tp-learner-head .ep-record-copy :is(strong, small) { overflow-wrap: anywhere; }
+.app-shell .ep-portal .tp-learner-line { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin: 0; color: #153354; }
+.app-shell .ep-portal .tp-learner-line > .icon { flex: none; width: 18px; height: 18px; margin-top: 2px; color: #2868eb; }
+.app-shell .ep-portal .tp-learner-line > span { flex: 1 1 180px; }
+.app-shell .ep-portal .tp-learner-line.is-muted { color: #5b6b82; }
+.app-shell .ep-portal .tp-learner-actions { margin-top: 4px; }

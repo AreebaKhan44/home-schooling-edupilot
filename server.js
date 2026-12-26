@@ -23,9 +23,10 @@ const { normalizeRubricCriteria, sumRubricScores } = require("./academy-validati
 const { normalizeHomeFamilyDetails } = require("./home-family-validation");
 const { fetchStbbCurriculumDrafts } = require("./stbb-curriculum-sync");
 const {
-  registerCurriculumRoutes, seedCurriculumLibrary, convertLegacyCurriculumValues,
+  registerCurriculumRoutes, seedCurriculumLibrary, convertLegacyCurriculumValues, linkLearnerLibrarySubjects,
   checkLearnerCurriculum, recordCurriculumRequest, offeredLibrary, teacherOptionLists,
 } = require("./curriculum-routes");
+const { linkSubjectByHand } = require("./curriculum-library");
 const {
   importMaxBytes, importMinTextChars, importFileKind, isImageKind, importImageUrl, extractImportText, parseAiJsonReply,
 } = require("./document-import");
@@ -34,6 +35,8 @@ const { teacherCvOptions, teacherCvSystemPrompt, normalizeImportedTeacherCv } = 
 const { registerLearningRoutes, setupLearning } = require("./curriculum-learning-routes");
 const { registerMaterialRoutes, setupMaterials } = require("./materials-routes");
 const { registerHomeTeachingRoutes, setupHomeTeaching, homePermissionAllows } = require("./home-teaching-routes");
+const { registerExamPathwayRoutes, setupExamPathways, startExamPathwayReminders } = require("./exam-pathway-routes");
+const { registerDocumentExportRoutes } = require("./document-export");
 const { normalizeAdminApplicationInput } = require("./admin-application-validation");
 const { normalizeSuperAdminBootstrapInput } = require("./super-admin-bootstrap-validation");
 const { calculateAge, normalizeDateOfBirth, normalizeStudentProfile } = require("./student-profile-validation");
@@ -282,6 +285,8 @@ app.use(helmet({
       connectSrc: ["'self'", "ws:", "wss:"],
       fontSrc: ["'self'", "https://fonts.gstatic.com"],
       formAction: ["'self'"],
+      // The download window shows the finished PDF in a frame.
+      frameSrc: ["'self'", "blob:"],
       frameAncestors: ["'none'"],
       imgSrc: ["'self'", "data:", "blob:"],
       objectSrc: ["'none'"],
@@ -4908,6 +4913,74 @@ app.get("/api/educator-roster", authenticate, requireRole("teacher", "tutor"), a
   res.json({ students: roster.rows, requests: requests.rows });
 });
 
+// Teacher / tutor: every learner they teach, from both sources: accepted Teacher Connect
+// connections and enrollments in published courses they staff. The dashboard, My learners and
+// Teaching studio all use this list, so their counts match.
+async function teacherLearners(tenantId, teacherId) {
+  const [connected, enrolled] = await Promise.all([
+    pool.query(
+      `SELECT r.learner_id,r.accepted_at FROM educator_connection_requests r
+       JOIN users u ON u.id=r.learner_id AND u.role='student' AND u.is_demo=false
+       WHERE r.tenant_id=$1 AND r.teacher_id=$2 AND r.status='accepted'`,
+      [tenantId, teacherId],
+    ),
+    pool.query(
+      `SELECT e.learner_id,c.id AS course_id,c.title,c.subject,c.grade,e.status,e.enrolled_at
+       FROM learning_courses c
+       JOIN learning_enrollments e ON e.course_id=c.id AND e.tenant_id=c.tenant_id
+       JOIN users u ON u.id=e.learner_id AND u.tenant_id=c.tenant_id
+       JOIN users creator ON creator.id=c.created_by AND creator.is_demo=false
+       JOIN learning_course_staff s ON s.course_id=c.id AND s.staff_user_id=$2
+       WHERE c.tenant_id=$1 AND c.status='published'
+         AND u.role='student' AND u.account_approval_status='approved' AND u.is_demo=false
+       ORDER BY c.title`,
+      [tenantId, teacherId],
+    ),
+  ]);
+  const ids = [...new Set([...connected.rows, ...enrolled.rows].map((row) => row.learner_id))];
+  if (!ids.length) return [];
+  const details = await pool.query(
+    `SELECT u.id,u.name,fa.profile->'academicProfile' AS academic,p.subject_teachers,
+       COALESCE((SELECT json_agg(g.name ORDER BY g.name) FROM family_links f JOIN users g ON g.id=f.guardian_id
+                 WHERE f.learner_id=u.id AND f.revoked_at IS NULL),'[]'::json) AS guardians,
+       (SELECT c.id FROM conversations c
+        WHERE c.teacher_id=$2 AND c.status='accepted'
+          AND (c.family_id=u.id OR c.family_id IN (SELECT guardian_id FROM family_links WHERE learner_id=u.id AND revoked_at IS NULL))
+        ORDER BY c.last_message_at DESC NULLS LAST LIMIT 1) AS chat_id
+     FROM users u
+     LEFT JOIN family_account_applications fa ON fa.user_id=u.id AND fa.role='student'
+     LEFT JOIN home_school_profiles p ON p.learner_id=u.id
+     WHERE u.id=ANY($1::int[])
+     ORDER BY u.name`,
+    [ids, teacherId],
+  );
+  return details.rows.map((row) => {
+    const connection = connected.rows.find((item) => item.learner_id === row.id);
+    const subjects = (Array.isArray(row.subject_teachers) ? row.subject_teachers : [])
+      .filter((item) => item?.who === "teacher" && Number(item.teacherId) === Number(teacherId) && item.subject)
+      .map((item) => String(item.subject));
+    return {
+      id: row.id,
+      name: row.name,
+      grade: row.academic?.grade || "",
+      board: row.academic?.board || "",
+      guardians: row.guardians,
+      connected: Boolean(connection),
+      connectedAt: connection?.accepted_at || null,
+      courses: enrolled.rows.filter((item) => item.learner_id === row.id).map((item) => ({
+        id: item.course_id, title: item.title, subject: item.subject, grade: item.grade, status: item.status, enrolledAt: item.enrolled_at,
+      })),
+      mySubjects: [...new Set(subjects)],
+      chatId: row.chat_id || null,
+    };
+  });
+}
+
+app.get("/api/teacher/learners", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json({ learners: await teacherLearners(req.user.tenant_id, req.user.id) });
+});
+
 app.get("/api/educator-batches", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
   const result = await pool.query(
     `SELECT b.id,b.name,b.created_at,
@@ -9053,6 +9126,29 @@ const homeFamilyRecordKinds = new Set([
 ]);
 const studentFamilyRecordKinds = new Set(["competition_entry", "experiential_project", "library"]);
 
+// SQL condition: the educator teaches the learner. Either the learner has an active enrollment in a
+// published course the educator staffs, or the educator accepted a Teacher Connect connection with
+// them. Arguments are SQL expressions (columns or $n parameters).
+function educatorTeachesLearnerSql(educator, learner, tenant) {
+  return `(EXISTS (
+      SELECT 1 FROM learning_enrollments tl_e
+      JOIN learning_courses tl_c ON tl_c.id=tl_e.course_id AND tl_c.tenant_id=tl_e.tenant_id AND tl_c.status='published'
+      JOIN learning_course_staff tl_s ON tl_s.course_id=tl_c.id AND tl_s.staff_user_id=${educator}
+      WHERE tl_e.tenant_id=${tenant} AND tl_e.learner_id=${learner} AND tl_e.status='active'
+    ) OR EXISTS (
+      SELECT 1 FROM educator_connection_requests tl_r
+      WHERE tl_r.tenant_id=${tenant} AND tl_r.teacher_id=${educator} AND tl_r.learner_id=${learner} AND tl_r.status='accepted'
+    ))`;
+}
+
+// SQL: approved educators who teach the learner (see educatorTeachesLearnerSql), as rows of user_id.
+function educatorsOfLearnerSql(learner, tenant, onlyEducator = "NULL") {
+  return `SELECT educator.id AS user_id FROM users educator
+    WHERE educator.tenant_id=${tenant} AND educator.role IN ('teacher','tutor') AND educator.educator_approval_status='approved'
+      AND (${onlyEducator}::int IS NULL OR educator.id=${onlyEducator}::int)
+      AND ${educatorTeachesLearnerSql("educator.id", learner, tenant)}`;
+}
+
 async function canReadHomeFamilyRecord(req, recordId, client = pool, lock = false) {
   const result = await client.query(
     `SELECT r.id,r.tenant_id,r.guardian_id,r.learner_id,r.created_by,r.assigned_to,r.kind,r.title,r.details,r.status
@@ -9090,13 +9186,7 @@ async function canReadHomeFamilyRecord(req, recordId, client = pool, lock = fals
                AND approved_learner.account_approval_status='approved'
            )
            AND (r.assigned_to IS NULL OR r.assigned_to=$4)
-           AND EXISTS (
-             SELECT 1 FROM learning_enrollments e
-             JOIN learning_course_staff s ON s.course_id=e.course_id AND s.staff_user_id=$4
-             JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
-             WHERE e.tenant_id=r.tenant_id AND e.learner_id=r.learner_id
-               AND e.status='active' AND c.status='published'
-           )
+           AND ${educatorTeachesLearnerSql("$4", "r.learner_id", "r.tenant_id")}
          )
        )
      ${lock ? "FOR UPDATE OF r" : ""}`,
@@ -9133,29 +9223,47 @@ app.get("/api/home-school/family-workspace/candidates", authenticate, requireRol
        JOIN users learner ON learner.id=f.learner_id AND learner.tenant_id=f.tenant_id
          AND learner.account_approval_status='approved'
        JOIN users guardian ON guardian.id=f.guardian_id AND guardian.tenant_id=f.tenant_id
-       JOIN learning_enrollments e ON e.tenant_id=f.tenant_id AND e.learner_id=f.learner_id AND e.status='active'
-       JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id AND c.status='published'
-       JOIN learning_course_staff s ON s.course_id=c.id AND s.staff_user_id=$2
        WHERE f.tenant_id=$1 AND f.revoked_at IS NULL
+         AND ${educatorTeachesLearnerSql("$2", "learner.id", "f.tenant_id")}
        ORDER BY learner.id,f.created_at DESC`,
       [req.user.tenant_id, req.user.id],
     );
   const educators = ["parent", "student"].includes(req.user.role)
     ? await pool.query(
-      `SELECT DISTINCT u.id AS educator_id,u.name AS educator_name,u.role,
-              e.learner_id,string_agg(DISTINCT c.subject,', ' ORDER BY c.subject) AS subjects
-       FROM family_links f
-       JOIN users learner ON learner.id=f.learner_id AND learner.tenant_id=f.tenant_id
-         AND learner.account_approval_status='approved'
-       JOIN learning_enrollments e ON e.tenant_id=f.tenant_id AND e.learner_id=f.learner_id AND e.status='active'
-       JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id AND c.status='published'
-       JOIN learning_course_staff s ON s.course_id=c.id
-       JOIN users u ON u.id=s.staff_user_id AND u.tenant_id=c.tenant_id
-         AND u.role IN ('teacher','tutor') AND u.educator_approval_status='approved'
-       WHERE f.tenant_id=$1 AND f.revoked_at IS NULL
-         AND ($2::text='parent' AND f.guardian_id=$3 OR $2::text='student' AND f.learner_id=$3)
-       GROUP BY u.id,u.name,u.role,e.learner_id
-       ORDER BY u.name`,
+      // Course staff (with the course subjects) and connected teachers (with the subjects the
+      // family gave them in Home-school setup).
+      `SELECT x.educator_id,x.educator_name,x.role,x.learner_id,
+              string_agg(DISTINCT x.subject,', ' ORDER BY x.subject) AS subjects
+       FROM (
+         SELECT u.id AS educator_id,u.name AS educator_name,u.role,e.learner_id,c.subject
+         FROM family_links f
+         JOIN users learner ON learner.id=f.learner_id AND learner.tenant_id=f.tenant_id
+           AND learner.account_approval_status='approved'
+         JOIN learning_enrollments e ON e.tenant_id=f.tenant_id AND e.learner_id=f.learner_id AND e.status='active'
+         JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id AND c.status='published'
+         JOIN learning_course_staff s ON s.course_id=c.id
+         JOIN users u ON u.id=s.staff_user_id AND u.tenant_id=c.tenant_id
+           AND u.role IN ('teacher','tutor') AND u.educator_approval_status='approved'
+         WHERE f.tenant_id=$1 AND f.revoked_at IS NULL
+           AND ($2::text='parent' AND f.guardian_id=$3 OR $2::text='student' AND f.learner_id=$3)
+         UNION ALL
+         SELECT u.id,u.name,u.role,r.learner_id,taught.subject
+         FROM family_links f
+         JOIN users learner ON learner.id=f.learner_id AND learner.tenant_id=f.tenant_id
+           AND learner.account_approval_status='approved'
+         JOIN educator_connection_requests r ON r.tenant_id=f.tenant_id AND r.learner_id=f.learner_id AND r.status='accepted'
+         JOIN users u ON u.id=r.teacher_id AND u.tenant_id=f.tenant_id
+           AND u.role IN ('teacher','tutor') AND u.educator_approval_status='approved'
+         LEFT JOIN LATERAL (
+           SELECT st->>'subject' AS subject FROM home_school_profiles p
+           CROSS JOIN jsonb_array_elements(p.subject_teachers) st
+           WHERE p.learner_id=r.learner_id AND st->>'who'='teacher' AND st->>'teacherId'=u.id::text
+         ) taught ON true
+         WHERE f.tenant_id=$1 AND f.revoked_at IS NULL
+           AND ($2::text='parent' AND f.guardian_id=$3 OR $2::text='student' AND f.learner_id=$3)
+       ) x
+       GROUP BY x.educator_id,x.educator_name,x.role,x.learner_id
+       ORDER BY x.educator_name`,
       [req.user.tenant_id, req.user.role, req.user.id],
     )
     : { rows: [] };
@@ -9231,13 +9339,7 @@ app.get("/api/home-school/family-records", authenticate, requireRole("parent", "
                AND learner.account_approval_status='approved'
            )
            AND (r.assigned_to IS NULL OR r.assigned_to=$3)
-           AND EXISTS (
-             SELECT 1 FROM learning_enrollments e
-             JOIN learning_course_staff s ON s.course_id=e.course_id AND s.staff_user_id=$3
-             JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
-             WHERE e.tenant_id=r.tenant_id AND e.learner_id=r.learner_id
-               AND e.status='active' AND c.status='published'
-           )
+           AND ${educatorTeachesLearnerSql("$3", "r.learner_id", "r.tenant_id")}
          )
        )
      ORDER BY r.updated_at DESC,r.id
@@ -9307,11 +9409,9 @@ app.post(
           `SELECT f.guardian_id FROM users learner
            JOIN family_links f ON f.learner_id=learner.id AND f.tenant_id=learner.tenant_id
              AND f.revoked_at IS NULL
-           JOIN learning_enrollments e ON e.tenant_id=f.tenant_id AND e.learner_id=learner.id AND e.status='active'
-           JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id AND c.status='published'
-           JOIN learning_course_staff s ON s.course_id=c.id AND s.staff_user_id=$3
            WHERE learner.id=$1 AND learner.tenant_id=$2 AND learner.role='student'
              AND learner.account_approval_status='approved'
+             AND ${educatorTeachesLearnerSql("$3", "learner.id", "learner.tenant_id")}
            ORDER BY f.created_at DESC LIMIT 1
            FOR SHARE OF learner,f`,
           [learnerId, req.user.tenant_id, req.user.id],
@@ -9326,12 +9426,7 @@ app.post(
           `SELECT 1 FROM users educator
            WHERE educator.id=$1 AND educator.tenant_id=$2
              AND educator.role IN ('teacher','tutor') AND educator.educator_approval_status='approved'
-             AND EXISTS (
-               SELECT 1 FROM learning_enrollments e
-               JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
-               JOIN learning_course_staff s ON s.course_id=c.id AND s.staff_user_id=educator.id
-               WHERE e.tenant_id=$2 AND e.learner_id=$3 AND e.status='active' AND c.status='published'
-             )`,
+             AND ${educatorTeachesLearnerSql("educator.id", "$3", "$2")}`,
           [effectiveAssignedTo, req.user.tenant_id, learnerId],
         );
         if (!eligible.rowCount) {
@@ -9353,14 +9448,7 @@ app.post(
          FROM (
            SELECT $1::int AS user_id
            UNION
-           SELECT s.staff_user_id
-           FROM learning_enrollments e
-           JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
-           JOIN learning_course_staff s ON s.course_id=c.id
-           JOIN users staff ON staff.id=s.staff_user_id
-             AND staff.role IN ('teacher','tutor') AND staff.educator_approval_status='approved'
-           WHERE e.tenant_id=$2 AND e.learner_id=$5 AND e.status='active'
-             AND c.status='published' AND ($6::int IS NULL OR s.staff_user_id=$6)
+           ${educatorsOfLearnerSql("$5", "$2", "$6")}
            UNION
            SELECT id FROM users WHERE tenant_id=$2 AND role='admin'
          ) targets
@@ -9421,15 +9509,7 @@ app.patch("/api/home-school/family-records/:recordId", authenticate, requireRole
     );
     if (status === "submitted") {
       const recipients = await client.query(
-        `SELECT DISTINCT s.staff_user_id AS user_id
-         FROM learning_enrollments e
-         JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
-         JOIN learning_course_staff s ON s.course_id=c.id
-         JOIN users educator ON educator.id=s.staff_user_id
-           AND educator.tenant_id=c.tenant_id AND educator.role IN ('teacher','tutor')
-           AND educator.educator_approval_status='approved'
-         WHERE e.tenant_id=$1 AND e.learner_id=$2 AND e.status='active'
-           AND c.status='published' AND ($3::int IS NULL OR s.staff_user_id=$3)`,
+        educatorsOfLearnerSql("$2", "$1", "$3"),
         [req.user.tenant_id, record.learner_id, record.assigned_to],
       );
       const noticeResult = await client.query(
@@ -9602,12 +9682,7 @@ app.post("/api/home-school/family-records/:recordId/messages", authenticate, req
          WHERE u.tenant_id=$1 AND u.role IN ('teacher','tutor')
            AND u.educator_approval_status='approved'
            AND ($2::int IS NULL OR u.id=$2)
-           AND EXISTS (
-               SELECT 1 FROM learning_enrollments e
-               JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
-               JOIN learning_course_staff s ON s.course_id=c.id AND s.staff_user_id=u.id
-               WHERE e.tenant_id=$1 AND e.learner_id=$3 AND e.status='active' AND c.status='published'
-           )`,
+           AND ${educatorTeachesLearnerSql("u.id", "$3", "$1")}`,
         [req.user.tenant_id, record.assigned_to, record.learner_id],
       )
       : await client.query(
@@ -12646,6 +12721,8 @@ registerLearningRoutes(app, {
 });
 registerMaterialRoutes(app, { pool, authenticate, requireRole, audit, broadcast, rateLimit, uploadDirectory });
 registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
+registerExamPathwayRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
+registerDocumentExportRoutes(app, { authenticate, rateLimit });
 
 // Teach → Permissions: a parent can turn off the AI tutor for their child.
 async function requireHomeAiAllowed(req, res, next) {
@@ -16517,6 +16594,50 @@ app.put("/api/family/learners/:learnerId/curriculum-selection", authenticate, re
   res.status(201).json({ selection: saved, message: "Curriculum selected and shared with the linked learner and connected educators." });
 });
 
+// Child access: link one of the child's typed subjects to a library subject of their class.
+app.post("/api/family/learners/:learnerId/subject-links", authenticate, requireRole("parent"), async (req, res) => {
+  const learnerId = Number(req.params.learnerId);
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1) return res.status(400).json({ error: "Choose a valid linked learner." });
+  const client = await pool.connect();
+  let linked;
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT fa.id,fa.profile->'academicProfile' academic FROM family_links f
+       JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id
+       JOIN family_account_applications fa ON fa.user_id=u.id AND fa.tenant_id=u.tenant_id AND fa.role='student'
+       WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.learner_id=$3 AND f.revoked_at IS NULL AND u.role='student' AND u.is_demo=false
+       FOR UPDATE OF fa`,
+      [req.user.tenant_id, req.user.id, learnerId],
+    );
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Actively linked learner not found." });
+    }
+    const academic = found.rows[0].academic || null;
+    const boards = await offeredLibrary(client, req.user.tenant_id);
+    const grade = boards.find((board) => board.slug === academic?.boardSlug)?.grades.find((item) => item.code === academic?.gradeCode);
+    linked = linkSubjectByHand(academic, req.body?.name, req.body?.subjectId, grade?.subjects || []);
+    if (linked.error) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: linked.error });
+    }
+    await client.query(
+      "UPDATE family_account_applications SET profile=jsonb_set(profile,'{academicProfile}',$1::jsonb,true),updated_at=NOW() WHERE id=$2",
+      [JSON.stringify(linked.academicProfile), found.rows[0].id],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "family.curriculum.link_subject", "user", String(learnerId), { subjectId: linked.subject.id });
+  await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, learnerId);
+  res.json({ academicProfile: linked.academicProfile, message: `Linked to ${linked.subject.name} in the library.` });
+});
+
 app.delete("/api/family/curriculum-selections/:selectionId", authenticate, requireRole("parent"), async (req, res) => {
   if (!isUuid(req.params.selectionId)) return res.status(400).json({ error: "A valid curriculum selection is required." });
   const result = await pool.query(
@@ -18566,9 +18687,13 @@ async function start() {
   }
   await seedCurriculumLibrary(pool);
   await convertLegacyCurriculumValues(pool);
+  const linkedLearners = await linkLearnerLibrarySubjects(pool);
+  if (linkedLearners) console.log(`Linked typed subjects to the curriculum library for ${linkedLearners} learner(s).`);
   await setupLearning(pool);
   await setupMaterials(pool);
   await setupHomeTeaching(pool);
+  await setupExamPathways(pool);
+  startExamPathwayReminders(pool, broadcast);
   const host = process.env.HOST || (isProduction ? "0.0.0.0" : "127.0.0.1");
   void syncConnectionChats().catch((error) => console.error("[chats] start-up sync failed:", error.message));
   server.listen(port, host, () => {

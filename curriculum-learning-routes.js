@@ -1309,7 +1309,12 @@ function registerLearningRoutes(app, deps) {
     const info = await learnerAcademic(learnerId);
     const academic = info?.academic || {};
     const subjectIds = (Array.isArray(academic.subjectIds) ? academic.subjectIds : []).filter(isUuid);
-    if (!subjectIds.length) return { learner: { id: learnerId, name: info?.name || "" }, academic, subjects: [] };
+    // Subjects the family typed that aren't linked to the library yet (linked in Child access).
+    const typed = academic.source === "library" ? academic.extraSubjects : academic.subjects;
+    const unlinked = (Array.isArray(typed) ? typed : []).map((name) => String(name || "").trim()).filter(Boolean);
+    const libraryClass = Boolean(academic.boardSlug && academic.gradeCode);
+    const academicView = { board: academic.board || "", grade: academic.grade || "", medium: academic.medium || "", group: academic.group || "", libraryClass };
+    if (!subjectIds.length) return { learner: { id: learnerId, name: info?.name || "" }, academic: academicView, subjects: [], unlinked };
     const subjects = (await pool.query("SELECT id,name FROM curriculum_subjects WHERE id=ANY($1::uuid[]) AND status='approved' ORDER BY sort_order,name", [subjectIds])).rows;
     const books = (await pool.query(
       "SELECT id,subject_id,title,medium,official_url FROM curriculum_books WHERE subject_id=ANY($1::uuid[]) AND status='approved' ORDER BY array_position(ARRAY['English','Urdu','Sindhi',''],medium),title",
@@ -1328,7 +1333,8 @@ function registerLearningRoutes(app, deps) {
     const objectiveMap = await objectiveResults(learnerId, objectives.map((item) => item.id));
     return {
       learner: { id: learnerId, name: info?.name || "" },
-      academic: { board: academic.board || "", grade: academic.grade || "", medium: academic.medium || "", group: academic.group || "" },
+      academic: academicView,
+      unlinked,
       subjects: subjects.map((subject) => {
         const book = chosenBooks.find((item) => item.subject_id === subject.id);
         const own = chapters.filter((row) => row.book_id === book?.id).map((row) => ({

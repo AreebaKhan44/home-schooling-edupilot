@@ -47,15 +47,16 @@ import { enhancePublicPage } from "./client/components/public-motion.js";
 
 // Hidden from a child whose parent turned the AI tutor off.
 const studentAiRoutes = new Set(["tutor", "ai-assistant-lab", "tutor-agent-hub", "ai-learning-center"]);
-import { loadCurriculumOptions, curriculumPicker, pickerStateFrom, readCurriculumChoice, moveToNextClass } from "./client/components/curriculum-picker.js";
+import { loadCurriculumOptions, curriculumPicker, pickerStateFrom, readCurriculumChoice, moveToNextClass, subjectLibraryStatus } from "./client/components/curriculum-picker.js";
 import { learnerImportStrip } from "./client/components/learner-import.js";
+import { registerDownload, downloadButton, block } from "./client/components/document-download.js";
 import {
-  readHomeschoolState, writeHomeschoolState, readHomeOperationsState, writeHomeOperationsState,
+  readHomeOperationsState, writeHomeOperationsState,
   homeOperationsId, homeOperationsAudit, homeOperationsFormValues,
   renderFamilyInsightsService,
   renderParentDashboardPage, renderParentPortalPage, summarizeCourseEnrollmentRequests,
   parentBillingState, familyPlannerState, loadParentBillingData, loadFamilyPlannerPage,
-  handleFamilyPlannerForm, handleFamilyPlannerAction, renderHomeSchoolPage,
+  handleFamilyPlannerForm, handleFamilyPlannerAction,
   familyRecordDetailsFromForm, familyRecordTitleFromForm, renderFamilyCollaborationPage,
   familyCollaborationRoutes, renderHomeOperationsPage, renderFamilyStudyPlanService,
 } from "./client/pages/family.js";
@@ -67,7 +68,6 @@ import {
 localStorage.removeItem("edupilotApiToken");
 sessionStorage.removeItem("edupilotMfaSetup");
 const persistentStateKeys = new Set([
-  "edupilotHomeschool",
   "edupilotHomeOperations",
   "edupilotAcademyActions",
   "edupilotAcademyWorkflow",
@@ -327,6 +327,8 @@ function connectRealtime() {
         if (message.type === "teach-updated" || message.type === "schoolwork-updated") {
           handleTeachRealtime(message);
           handleAttendanceRealtime(message);
+          // My subjects lists the exams the parent records (Exam pathways).
+          if (message.type === "teach-updated" && learningRoute === "my-subjects" && currentApiUser()?.role === "student") void renderMySubjectsPage();
           if (message.type === "teach-updated") return;
         }
         if (typeof message.type === "string" && (message.type.startsWith("chat-") || message.type.startsWith("call-"))) {
@@ -789,12 +791,8 @@ const navigation = [
   { label: "Assessments", icon: "clipboard", route: "assessments" },
   { label: "Live classes", icon: "video", route: "live-classes" },
   { label: "Progress", icon: "chart", route: "progress" },
-  { label: "Learning profile", icon: "chart", route: "adaptive-profile" },
-  { label: "Learning intelligence", icon: "chart", route: "learning-intelligence" },
   { label: "Recommendations", icon: "sparkles", route: "recommendation-center" },
   { label: "Learning library", icon: "book", route: "learning-experience-hub" },
-  { label: "AI assistant", icon: "sparkles", route: "ai-assistant-lab" },
-  { label: "Tutor agents", icon: "sparkles", route: "tutor-agent-hub" },
   { label: "Assessment engine", icon: "clipboard", route: "assessment-intelligence" },
   { label: "Project studio", icon: "book", route: "experiential-studio" },
   { label: "Learning systems", icon: "grid", route: "learning-systems" },
@@ -818,7 +816,7 @@ const workspaceScreenAreas = {
 };
 
 const workspaceExtraRoutes = {
-  "Student learning": ["assignments-hub", "exams-reports", "family-rewards", "development-library", "ai-learning-center", "learning-intelligence", "recommendation-center", "tutor-agent-hub", "assessment-intelligence", "experiential-studio", "learning-systems", "analytics-studio", "family-insights", "competition-center"],
+  "Student learning": ["assignments-hub", "exams-reports", "family-rewards", "development-library", "recommendation-center", "assessment-intelligence", "experiential-studio", "learning-systems", "analytics-studio", "family-insights", "competition-center"],
   "Parent portal": [],
   "Tutor portal": ["educator-studio", "assessment-studio", "family-records", "academic-year", "learning-materials", "timetable-attendance", "assignments-hub", "exams-reports", "tutor-management", "tutor-agent-hub", "assessment-intelligence", "experiential-studio", "analytics-studio"],
   "Content operations": ["assessment-blueprint", "academic-studio", "assessment-studio", "academic-year", "learning-materials", "assignments-hub", "exams-reports", "tutor-management", "assessment-intelligence"],
@@ -826,6 +824,21 @@ const workspaceExtraRoutes = {
   "Finance operations": ["invoices", "analytics-overview"],
   "System operations": ["platform-controls", "interoperability-hub", "analytics-overview", "school-admin-settings", "platform-architecture", "development-roadmap", "analytics-studio", "competition-center", "homeschool-admin", "assessment-blueprint", "academic-studio", "assessment-studio", "academic-year", "learning-materials", "assignments-hub", "exams-reports", "tutor-management", "assessment-intelligence", "content-ingestion", "gamification-admin", "invoices"],
 };
+
+// Extra-menu screens that duplicate a main menu item. Students: A05 is My profile, A57/A75/A83 are the
+// AI tutor, A56/A79 are Recommendations. Teachers: A05 is My profile, A23 is Classes.
+const mergedExtraRoutes = {
+  "Student learning": new Set(["account-profile", "ai-assistant-lab", "ai-learning-center", "tutor-agent-hub", "adaptive-profile", "learning-intelligence"]),
+  "Tutor portal": new Set(["account-profile", "live-classes"]),
+};
+
+// Old routes of merged screens open the screen that replaced them.
+function mergedRoute(route, role) {
+  if (role === "student" && ["ai-assistant-lab", "ai-learning-center", "tutor-agent-hub"].includes(route)) return "tutor";
+  if (["adaptive-profile", "learning-intelligence"].includes(route)) return "recommendation-center";
+  if (["teacher", "tutor"].includes(role) && route === "live-classes") return "tutor-scheduling";
+  return null;
+}
 
 const workspaceHomeRoutes = {
   "Student learning": "dashboard",
@@ -2262,7 +2275,13 @@ async function renderOperationsAnalyticsPage(route = "analytics-overview") {
       ];
     const staff = ["admin", "system"].includes(currentApiUser()?.role);
     const looks = [["shield", "green"], ["chart", "blue"], ["clock", "orange"], ["clipboard-check", "purple"], ["book-open", "teal"]];
-    const content = epPage(`${growthSection}<div class="ep-notice ep-notice-line ep-tone-blue">${icon("chart")}<span>${isTenant ? escapeHtml(data.notice) : isEducator ? "These numbers come from the courses you created or are assigned to. They do not predict results, grades or mastery." : "These numbers come from your own saved activity. They do not predict results, grades or mastery."}</span></div>
+    registerDownload("analytics", () => ({
+      title,
+      subtitle: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }),
+      blocks: [block.table(["Measure", "Value"], cards.map(([value, label]) => [label, value ?? 0]), { primary: true })],
+      footer: "Counted from records saved in EduPilot. A zero means nothing has been recorded yet. These numbers do not predict results, grades or mastery.",
+    }));
+    const content = epPage(`<div class="ep-actions">${downloadButton("analytics")}</div>${growthSection}<div class="ep-notice ep-notice-line ep-tone-blue">${icon("chart")}<span>${isTenant ? escapeHtml(data.notice) : isEducator ? "These numbers come from the courses you created or are assigned to. They do not predict results, grades or mastery." : "These numbers come from your own saved activity. They do not predict results, grades or mastery."}</span></div>
       <div class="ep-grid ep-stats">${cards.map(([value, label], index) => epStat({ value, label, iconName: looks[index % looks.length][0], tone: looks[index % looks.length][1] })).join("")}</div>
       <section class="ep-panel">${panelHeader("What these numbers mean", "", "evidence")}<div class="ep-card ep-panel-body"><p>${isTenant ? "Values are calculated from records saved in this organization." : isEducator ? "Only learners actively enrolled in your courses are counted. The average shows a dash until an attempt has been reviewed." : "Only activity saved on this account is counted. A score shows a dash until there is something to average."} A zero means nothing has been recorded yet.</p>
         ${staff ? '<div class="ep-actions"><a class="ep-button ep-button-secondary" href="#analytics-studio">Open analytics detail</a><a class="ep-button ep-button-secondary" href="#audit-integrations">Open audit and backup tools</a></div>' : currentApiUser()?.role === "student" ? '<div class="ep-actions"><a class="ep-button ep-button-secondary" href="#progress">Open learning report</a></div>' : isEducator ? '<div class="ep-actions"><a class="ep-button ep-button-secondary" href="#teaching-progress">Open learner progress</a></div>' : ""}</div></section>`);
@@ -2754,9 +2773,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Study plan", "calendar", "study-plan"], ["Assessments", "clipboard", "assessments"],
       ["Live classes", "video", "live-classes"], ["Find teachers", "search", "find-teachers"],
       ["My teachers", "users", "my-teachers"], ["Messages", "message", "messages"], ["Progress", "chart", "progress"],
-      ["Learning profile", "chart", "adaptive-profile"], ["Learning intelligence", "chart", "learning-intelligence"],
       ["Recommendations", "sparkles", "recommendation-center"], ["Learning library", "book", "learning-experience-hub"],
-      ["AI assistant", "sparkles", "ai-assistant-lab"], ["Tutor agents", "sparkles", "tutor-agent-hub"],
       ["Assessment engine", "clipboard", "assessment-intelligence"], ["Project studio", "book", "experiential-studio"],
       ["Learning systems", "grid", "learning-systems"], ["Advanced analytics", "chart", "analytics-studio"],
       ["Rewards & competitions", "sparkles", "competition-center"], ["Challenges", "clipboard", "challenges"],
@@ -2832,8 +2849,8 @@ function renderShell(content, title, subtitle = "Your learning space") {
   for (const screen of screenCatalog) {
     const [id, area, label, route, audience] = screen;
     if (["login", "forgot", "signup"].includes(route) || primaryRoutes.has(route)) continue;
-    // Teachers and tutors already have "My profile" in the main menu; A05 opens the same page.
-    if (navArea === "Tutor portal" && route === "account-profile") continue;
+    // Screens merged into another menu item are left out; their routes redirect (see mergedRoute in render()).
+    if (mergedExtraRoutes[navArea]?.has(route)) continue;
     const audienceText = audience.toLowerCase();
     const audienceMatchesWorkspace = area === "Shared communication"
       || route === "account-profile"
@@ -4103,7 +4120,7 @@ async function renderAccountServicePage(route) {
                   <div class="ep-detail-wide"><dt>Address</dt><dd>${shown(personal.address)}</dd></div>
                   <div class="ep-detail-wide"><dt>About</dt><dd>${shown(personal.bio)}</dd></div>
                   <div class="ep-detail-wide"><dt>Board and class</dt><dd>${academicProfile ? `${escapeHtml(academicProfile.board)} · ${escapeHtml(academicProfile.curriculum)} · ${escapeHtml(classLabel(academicProfile.grade))}` : "Not provided"}</dd></div>
-                  <div class="ep-detail-wide"><dt>Subjects</dt><dd>${escapeHtml(academicProfile ? academicSubjects : "Not provided")}</dd></div>
+                  <div class="ep-detail-wide"><dt>Subjects</dt><dd>${academicProfile ? subjectLibraryStatus(academicProfile, learner.learner_id) || escapeHtml(academicSubjects) : "Not provided"}</dd></div>
                   <div class="ep-detail-wide"><dt>Certificate files</dt><dd>${certificates.map((certificate) => `<a href="${escapeHtml(certificate.downloadUrl)}">${escapeHtml(certificate.title)}</a> · ${escapeHtml(certificate.issuingOrganization || "Issuer not listed")} · ${escapeHtml(certificate.issueDate || "Issue date not listed")}`).join("<br>") || "None"}</dd></div>
                 </dl>
               </div>
@@ -4313,7 +4330,7 @@ async function renderAccountServicePage(route) {
 
 async function handleAccountServiceForm(form) {
   const formType = form.dataset.form;
-  if (!["family-link", "family-curriculum-selection", "family-learner-edit", "family-learner-password", "account-profile", "family-profile-update", "student-academic-profile", "educator-profile-update",
+  if (!["family-link", "family-curriculum-selection", "family-subject-link", "family-learner-edit", "family-learner-password", "account-profile", "family-profile-update", "student-academic-profile", "educator-profile-update",
     "change-password", "support-request", "support-reply", "support-response"].includes(formType)) return false;
   const values = new FormData(form);
   const feedback = form.querySelector(".mock-feedback");
@@ -4321,6 +4338,15 @@ async function handleAccountServiceForm(form) {
   if (button) button.disabled = true;
   if (feedback) feedback.textContent = "Saving…";
   try {
+    if (formType === "family-subject-link") {
+      const saved = await edupilotApi.request(
+        `/api/family/learners/${encodeURIComponent(form.dataset.learnerId)}/subject-links`,
+        { method: "POST", body: JSON.stringify({ name: values.get("name"), subjectId: values.get("subjectId") }) },
+      );
+      showDemoToast(saved.message || "Subject linked to the library.");
+      await renderAccountServicePage("family-setup");
+      return true;
+    }
     if (formType === "family-curriculum-selection") {
       const payload = { curriculumChoice: readCurriculumChoice(form) };
       const saved = await edupilotApi.request(
@@ -4707,6 +4733,7 @@ function renderFamilyAccountOnboardingPage() {
 /* Screens a notification can open, matched on its title and the reader's role. */
 const notificationTargets = [
   [/support/i, { any: "support" }],
+  [/^exam registration deadline/i, { parent: "home-exams" }],
   [/^new exam scheduled/i, { student: "exams-reports", parent: "exams-reports", educator: "exams-reports", staff: "exams-reports" }],
   [/schoolwork|^new assignment published/i, { student: "assignments-hub", parent: "assignments-hub", educator: "assignments-hub", staff: "assignments-hub" }],
   [/live class|class follow-up/i, { student: "live-classes", parent: "live-classes", educator: "tutor-scheduling" }],
@@ -4891,6 +4918,16 @@ function renderParentReportSummary(rows, learnerCount) {
     </div>`;
 }
 
+registerDownload("schoolwork-report", () => ({
+  title: "Unofficial report card",
+  subtitle: "Educator-reviewed marks",
+  fileName: "EduPilot unofficial report card",
+  meta: [["Prepared", new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })]],
+  blocks: [block.table(["Learner", "Course", "Subject", "Schoolwork", "Type", "Score", "Out of", "Reviewed", "Educator feedback"], schoolworkReportRows.map((row) => [
+    row.learner_name, row.course_title, row.subject, row.title, row.kind, Number(row.score), Number(row.max_score), formatSchoolworkDate(row.reviewed_at), row.feedback || ""]), { primary: true })],
+  footer: "Reviewed marks are shown individually; no weighted average or official grade is calculated. This is not a certified transcript or an official school record.",
+}));
+
 function renderSchoolworkReport(rows, role) {
   schoolworkReportRows = rows;
   const grouped = new Map();
@@ -4915,7 +4952,7 @@ function renderSchoolworkReport(rows, role) {
   return epPage(`<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Unofficial report cards contain only educator-reviewed marks for learners you are authorized to view. They are not certified transcripts or official school records.</span></div>
     ${role === "parent" && rows.length ? renderParentReportSummary(rows, grouped.size) : ""}
     ${learnerReports || `<section class="ep-card ep-message"><h2>No reviewed marks yet</h2><p>${role === "parent" ? "Reviewed records for actively linked learners will appear here." : "Educator-reviewed marks will appear here. Unsubmitted and provisional work is excluded."}</p></section>`}
-    <div class="ep-actions"><button class="ep-button ep-button-secondary" type="button" data-action="schoolwork-download-report" ${rows.length ? "" : "disabled"}>${icon("download")} Download unofficial report CSV</button></div>`);
+    <div class="ep-actions">${downloadButton("schoolwork-report", { label: "Download report", disabled: !rows.length })}</div>`);
 }
 
 async function renderContentIntakePage(route) {
@@ -5355,6 +5392,11 @@ function render() {
     window.location.hash = "admin-forgot";
     return;
   }
+  const replacement = mergedRoute(route, account?.role);
+  if (replacement) {
+    window.location.replace(`#${replacement}`);
+    return;
+  }
   // The old demo Home School screens open their real Teach screen.
   if (legacyTeachRoutes[route]) {
     window.location.replace(`#${legacyTeachRoutes[route]}`);
@@ -5567,11 +5609,6 @@ function render() {
   }
   if (familyCollaborationRoutes[route]) {
     void renderFamilyCollaborationPage(route);
-    return;
-  }
-  const homePage = renderHomeSchoolPage(route);
-  if (homePage) {
-    app.innerHTML = renderShell(homePage.content, homePage.title, homePage.subtitle);
     return;
   }
   if (["refund-admin", "access-admin", "safety-review", "plan-admin", "applicants"].includes(route) || peopleRoutes[route]
@@ -5852,7 +5889,7 @@ document.addEventListener("click", async (event) => {
     await handleFamilyPlannerAction(plannerButton);
     return;
   }
-  const actionButton = event.target.closest("[data-action], [data-home-action], [data-parent-action], [data-homeops-action]");
+  const actionButton = event.target.closest("[data-action], [data-parent-action], [data-homeops-action]");
   const action = actionButton?.dataset.action;
   if (action === "review-educator-connection") {
     try {
@@ -6009,17 +6046,6 @@ document.addEventListener("click", async (event) => {
       showDemoToast(`Unable to update assignment: ${error.message}`);
       actionButton.disabled = false;
     }
-    return;
-  }
-  if (action === "schoolwork-download-report") {
-    if (!schoolworkReportRows.length) return;
-    downloadDemoCsv("edupilot-unofficial-schoolwork-report.csv", [
-      ["Learner", "Course", "Subject", "Schoolwork", "Type", "Reviewed score", "Maximum score", "Reviewed at", "Educator feedback"],
-      ...schoolworkReportRows.map((row) => [
-        row.learner_name, row.course_title, row.subject, row.title, row.kind,
-        row.score, row.max_score, formatSchoolworkDate(row.reviewed_at), row.feedback || "",
-      ]),
-    ]);
     return;
   }
   if (action === "add-ai-recommendation") {
@@ -6303,7 +6329,6 @@ document.addEventListener("click", async (event) => {
       generatedAt: new Date().toISOString(),
       disclaimer: "Fictional account-saved demo data; not a production backup.",
       homeschoolOperations: state,
-      homeschoolWorkflow: readHomeschoolState(),
       studentLearning: readLearningDemoState(),
       advancedFeatures: readAdvancedFeatureState(),
       publicSite: readPublicSiteState(),
@@ -7221,20 +7246,6 @@ document.addEventListener("click", async (event) => {
     saveAcademyDemoAction("support", "Tutor response concern saved locally; no report was sent.");
     showDemoToast("Sample concern noted in this UI only. No ticket was created or sent.");
   }
-  if (action === "download-home-report") {
-    const state = readHomeschoolState();
-    const rows = [["Record type", "Date", "Activity", "Demo status"]];
-    state.blocks.forEach((block) => rows.push(["Schedule activity", "", `${block.time} · ${block.title}`, block.status]));
-    state.portfolio.forEach((entry) => rows.push(["Portfolio activity", entry.createdAt, entry.title, entry.status]));
-    downloadDemoCsv("edupilot-home-learning-demo-report.csv", rows);
-    state.reportExports.push({
-      format: "CSV",
-      createdAt: new Date().toLocaleString(),
-      status: "Demo activity export · not a qualification",
-    });
-    writeHomeschoolState(state);
-    render();
-  }
   if (action === "download-audit-report") {
     const events = readAcademyWorkflowEvents();
     const rows = [["Workspace", "Status", "Summary", "Saved at"]];
@@ -7256,32 +7267,6 @@ document.addEventListener("click", async (event) => {
       ["Safety and quality checks", "Not configured", "Not live telemetry"],
     ]);
     saveAcademyDemoAction("ai-monitoring", "Fabricated sample usage summary exported; no telemetry was queried.");
-    render();
-  }
-  if (actionButton?.dataset.homeAction) {
-    const homeAction = actionButton.dataset.homeAction;
-    const state = readHomeschoolState();
-    if (homeAction === "complete-block" || homeAction === "reschedule-block") {
-      const blockIndex = Number(actionButton.dataset.homeBlock);
-      if (!Number.isInteger(blockIndex) || !state.blocks[blockIndex]) return;
-      state.blocks[blockIndex].status = homeAction === "complete-block" ? "Complete" : "Rescheduled";
-    } else if (homeAction === "reschedule-all") {
-      state.blocks = state.blocks.map((block) => block.status === "Complete" ? block : { ...block, status: "Rescheduled" });
-    } else if (homeAction === "pause-day") {
-      state.blocks = state.blocks.map((block) => block.status === "Complete" ? block : { ...block, status: "Paused" });
-    } else if (homeAction === "verify-entry") {
-      const entry = state.portfolio[Number(actionButton.dataset.entry)];
-      if (!entry || !["parent", "homeschool-parent"].includes(sessionStorage.getItem("edupilotRole"))) {
-        showDemoToast("Only a guardian can verify a submitted offline activity.");
-        return;
-      }
-      entry.status = "Parent verified";
-    } else if (homeAction === "lesson-hint") {
-      const hint = document.querySelector(".home-hint");
-      if (hint) hint.hidden = !hint.hidden;
-      return;
-    }
-    writeHomeschoolState(state);
     render();
   }
   if (event.target.closest("[data-prompt]")) {
@@ -8959,37 +8944,6 @@ document.addEventListener("submit", async (event) => {
       return;
     }
     if (feedback) feedback.textContent = "This demo workflow is not available.";
-    return;
-  }
-  if (form.dataset.form === "home-workflow") {
-    const state = readHomeschoolState();
-    const formData = new FormData(form);
-    const feedback = form.querySelector(".mock-feedback");
-    // The other Home School demo flows were replaced by Teach (client/pages/teach*.js).
-    if (form.dataset.homeFlow === "exam-pathway") {
-      state.examPathway = {
-        jurisdiction: String(formData.get("jurisdiction") ?? "").trim(),
-        board: String(formData.get("board") ?? "").trim(),
-        eligibility: String(formData.get("eligibility") ?? "Not verified"),
-        source: String(formData.get("source") ?? "").trim(),
-        reviewedOn: String(formData.get("reviewedOn") ?? ""),
-      };
-      if (feedback) feedback.textContent = state.examPathway.eligibility === "Provider confirmed"
-        ? "Your note is saved. Provider eligibility was not verified by EduPilot."
-        : "Pathway notes saved to your account; confirm requirements with the provider.";
-    } else if (form.dataset.homeFlow === "lesson") {
-      const answer = String(formData.get("answer") ?? "");
-      if (!answer) {
-        if (feedback) feedback.textContent = "Choose an answer to see sample guidance.";
-        return;
-      }
-      if (feedback) feedback.textContent = answer === "2/4"
-        ? "That shows two of four equal parts. This is sample feedback only; mastery was not updated."
-        : "Try counting the shaded parts and the total equal parts. This is not graded.";
-      return;
-    }
-    writeHomeschoolState(state);
-    if (form.dataset.homeFlow !== "observation") render();
     return;
   }
   if (form.dataset.form === "study-plan") {
