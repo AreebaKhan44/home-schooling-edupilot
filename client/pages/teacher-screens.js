@@ -234,7 +234,7 @@ async function teachingStudio(role) {
     </div>
     <section class="ep-panel">${window.appShared.panelHeader("Teaching actions", "", "actions")}
       <div class="ep-grid ep-grid-3 tp-actions">
-        ${epActionCard({ title: "Study plans", text: "Plans for your connected learners.", iconName: "calendar", tone: "teal", href: "#study-plan", linkLabel: "Open plans" })}
+        ${epActionCard({ title: "Learner plans", text: "Plan the subjects families gave you.", iconName: "target", tone: "teal", href: "#teach-learner-plans", linkLabel: "Open plans" })}
         ${epActionCard({ title: "Course material", text: "Write lessons and course drafts.", iconName: "book-open", tone: "blue", href: "#academic-studio", linkLabel: "Create material" })}
         ${epActionCard({ title: "Schedule a class", text: "Set up a live class for learners.", iconName: "video", tone: "purple", href: "#tutor-scheduling", linkLabel: "Open classes" })}
       </div>

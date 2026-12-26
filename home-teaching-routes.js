@@ -4,7 +4,8 @@
 //  - Home-school profile and permissions for each linked child (permissions are enforced
 //    by server.js through homePermissionAllows()).
 //  - Learning plan per term: goals per subject, linked to library chapters, lesson plans
-//    and My materials; a suggested weekly pace; optional review by a connected teacher.
+//    and My materials; a suggested weekly pace. Each subject is planned by whoever teaches it:
+//    the parent, or the connected teacher the parent chose for that subject.
 //  - Teaching log: lessons done or skipped (with time spent) and other activities.
 //  - Assigned work through Schoolwork (the parent's own "Home teaching" course).
 //  - Portfolio, starting checks, reports, the Today screen and help requests.
@@ -84,6 +85,8 @@ const homeTeachingSchemaSql = `
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
   CREATE INDEX IF NOT EXISTS idx_home_goals_plan ON home_plan_goals(plan_id, target_date);
+  ALTER TABLE home_plan_goals ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
+  ALTER TABLE home_plan_goals ADD COLUMN IF NOT EXISTS updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
   CREATE TABLE IF NOT EXISTS home_goal_links (
     goal_id UUID NOT NULL REFERENCES home_plan_goals(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('lesson','material','work')),
@@ -474,31 +477,128 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
   });
 
   /* ================= Phase 2: learning plan ================= */
+  // One plan per child per term. Each subject belongs to whoever teaches it (Home-school setup →
+  // "Who teaches it"): the parent edits the subjects taught at home (parent or a family member),
+  // a connected teacher edits the subjects the parent gave them. Both can read the whole plan
+  // and comment on it.
 
   const day = (value) => (value ? (value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10)) : null);
+  const subjectKey = (value) => String(value || "").trim().toLowerCase();
+  const isEducator = (req) => ["teacher", "tutor"].includes(req.user.role);
 
   async function planRow(id) {
     if (!isUuid(id)) return null;
     return (await pool.query("SELECT * FROM home_learning_plans WHERE id=$1", [id])).rows[0] || null;
   }
 
-  // The parent of the plan's child, or a teacher it is shared with (who must still be connected).
+  // Who teaches each subject, keyed by lower-case subject name.
+  async function subjectOwners(learnerId) {
+    const row = (await pool.query("SELECT subject_teachers FROM home_school_profiles WHERE learner_id=$1", [learnerId])).rows[0];
+    const list = Array.isArray(row?.subject_teachers) ? row.subject_teachers : [];
+    const teacherIds = [...new Set(list.filter((item) => item.who === "teacher").map((item) => Number(item.teacherId)))];
+    const names = teacherIds.length ? (await pool.query("SELECT id,name FROM users WHERE id=ANY($1::int[])", [teacherIds])).rows : [];
+    const owners = new Map();
+    for (const item of list) {
+      const teacherId = item.who === "teacher" ? Number(item.teacherId) : null;
+      owners.set(subjectKey(item.subject), {
+        subject: String(item.subject || ""), who: item.who, teacherId,
+        name: item.who === "teacher" ? names.find((row) => row.id === teacherId)?.name || "Teacher"
+          : item.who === "family" ? item.name || "Family member" : "Parent",
+      });
+    }
+    return owners;
+  }
+
+  const ownerOf = (owners, subject) => owners.get(subjectKey(subject)) || { subject: String(subject || ""), who: "parent", teacherId: null, name: "Parent" };
+
+  function canEditSubject(access, userId, owners, subject) {
+    const owner = ownerOf(owners, subject);
+    if (access === "parent") return owner.who !== "teacher";
+    if (access === "teacher") return owner.who === "teacher" && owner.teacherId === userId;
+    return false;
+  }
+
+  const assignedSubjects = (owners, teacherId) => [...owners.values()].filter((owner) => owner.who === "teacher" && owner.teacherId === teacherId).map((owner) => owner.subject);
+
+  async function learnerInfo(learnerId) {
+    const row = (await pool.query(
+      `SELECT u.id,u.name,fa.profile->'academicProfile' academic,COALESCE(p.teaching_on,false) teaching_on FROM users u
+       LEFT JOIN family_account_applications fa ON fa.user_id=u.id AND fa.role='student'
+       LEFT JOIN home_school_profiles p ON p.learner_id=u.id WHERE u.id=$1 AND u.role='student'`,
+      [learnerId],
+    )).rows[0];
+    return row ? learnerView(row) : null;
+  }
+
+  async function guardiansOf(learnerId) {
+    return (await pool.query("SELECT guardian_id FROM family_links WHERE learner_id=$1 AND revoked_at IS NULL", [learnerId])).rows.map((row) => row.guardian_id);
+  }
+
+  // Everyone who should see a plan change straight away.
+  async function planAudience(learnerId, plan = null) {
+    const owners = await subjectOwners(learnerId);
+    return [...await guardiansOf(learnerId), ...[...owners.values()].map((owner) => owner.teacherId), ...(plan?.shared_with || []), plan?.created_by];
+  }
+
+  // A teacher's changes are told to the child's parents.
+  async function tellParents(req, learnerId, text) {
+    if (!isEducator(req)) return;
+    for (const guardianId of await guardiansOf(learnerId)) await notify(guardianId, "A teacher changed a learning plan", text);
+  }
+
+  // A parent's linked child, or a connected learner where this teacher teaches a subject or was shared or made a plan.
+  async function learnerAccess(req, raw) {
+    const id = Number(raw);
+    if (!Number.isSafeInteger(id) || id < 1) return null;
+    if (req.user.role === "parent") {
+      const learner = await myLearner(req, id);
+      return learner ? { access: "parent", learner, owners: await subjectOwners(id), assigned: [] } : null;
+    }
+    if (!isEducator(req) || !await teacherConnected(req.user.id, id)) return null;
+    const owners = await subjectOwners(id);
+    const assigned = assignedSubjects(owners, req.user.id);
+    const sharedOrOwn = (await pool.query(
+      "SELECT 1 FROM home_learning_plans WHERE learner_id=$1 AND ($2=ANY(shared_with) OR created_by=$2) LIMIT 1",
+      [id, req.user.id],
+    )).rowCount > 0;
+    if (!assigned.length && !sharedOrOwn) return null;
+    const learner = await learnerInfo(id);
+    return learner ? { access: "teacher", learner, owners, assigned } : null;
+  }
+
+  // "parent" for the child's parent; "teacher" for a connected teacher who teaches one of the child's
+  // subjects, made the plan, or had it shared with them.
   async function planAccess(req, plan) {
     if (!plan) return null;
     if (req.user.role === "parent") return (await myLearner(req, plan.learner_id)) ? "parent" : null;
-    if (["teacher", "tutor"].includes(req.user.role) && plan.shared_with.includes(req.user.id)
-        && await teacherConnected(req.user.id, plan.learner_id)) return "teacher";
-    return null;
+    if (!isEducator(req) || !await teacherConnected(req.user.id, plan.learner_id)) return null;
+    if (plan.shared_with.includes(req.user.id) || plan.created_by === req.user.id) return "teacher";
+    return assignedSubjects(await subjectOwners(plan.learner_id), req.user.id).length ? "teacher" : null;
   }
 
-  async function plansView(plans) {
+  // The subjects someone can see in the plan screens, with who teaches each and whether they can edit it.
+  function subjectList(context) {
+    const names = new Map();
+    for (const name of [...context.learner.subjects, ...[...context.owners.values()].map((owner) => owner.subject)]) {
+      if (name && !names.has(subjectKey(name))) names.set(subjectKey(name), name);
+    }
+    return [...names.values()].map((name) => {
+      const owner = ownerOf(context.owners, name);
+      return { name, owner: { who: owner.who, name: owner.name, teacherId: owner.teacherId }, canEdit: canEditSubject(context.access, context.userId, context.owners, name) };
+    });
+  }
+
+  async function plansView(plans, viewer = null) {
     if (!plans.length) return [];
     const ids = plans.map((plan) => plan.id);
-    const [goals, comments, teachers] = await Promise.all([
+    const ownersByLearner = new Map();
+    for (const learnerId of new Set(plans.map((plan) => plan.learner_id))) ownersByLearner.set(learnerId, await subjectOwners(learnerId));
+    const [goals, comments, people] = await Promise.all([
       pool.query(
-        `SELECT g.*,ch.number chapter_number,ch.title chapter_title,
+        `SELECT g.*,ch.number chapter_number,ch.title chapter_title,cb.name created_by_name,ub.name updated_by_name,
            COALESCE((SELECT jsonb_agg(jsonb_build_object('kind',l.kind,'refId',l.ref_id)) FROM home_goal_links l WHERE l.goal_id=g.id),'[]'::jsonb) links
          FROM home_plan_goals g LEFT JOIN curriculum_chapters ch ON ch.id=g.chapter_id
+         LEFT JOIN users cb ON cb.id=g.created_by LEFT JOIN users ub ON ub.id=g.updated_by
          WHERE g.plan_id=ANY($1::uuid[]) ORDER BY g.target_date NULLS LAST,g.subject_name,g.created_at`,
         [ids],
       ),
@@ -507,7 +607,7 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
          LEFT JOIN users u ON u.id=c.author_id WHERE c.plan_id=ANY($1::uuid[]) ORDER BY c.created_at`,
         [ids],
       ),
-      pool.query("SELECT id,name FROM users WHERE id=ANY($1::int[])", [[...new Set(plans.flatMap((plan) => plan.shared_with))]]),
+      pool.query("SELECT id,name FROM users WHERE id=ANY($1::int[])", [[...new Set(plans.flatMap((plan) => [...plan.shared_with, plan.created_by]).filter(Boolean))]]),
     ]);
     const lessonIds = goals.rows.flatMap((goal) => goal.links.filter((link) => link.kind === "lesson").map((link) => link.refId));
     const materialIds = goals.rows.flatMap((goal) => goal.links.filter((link) => link.kind === "material").map((link) => link.refId));
@@ -517,56 +617,121 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
       materialIds.length ? pool.query("SELECT id,title FROM learning_materials WHERE id=ANY($1::uuid[])", [materialIds]) : { rows: [] },
       workIds.length ? pool.query("SELECT id,title,due_at FROM schoolwork_items WHERE id=ANY($1::uuid[])", [workIds]) : { rows: [] },
     ]);
-    return plans.map((plan) => ({
-      id: plan.id, learnerId: plan.learner_id, title: plan.title, startDate: day(plan.start_date), endDate: day(plan.end_date), status: plan.status,
-      sharedWith: teachers.rows.filter((row) => plan.shared_with.includes(row.id)),
-      goals: goals.rows.filter((goal) => goal.plan_id === plan.id).map((goal) => ({
-        id: goal.id, subjectName: goal.subject_name, subjectId: goal.subject_id, chapterId: goal.chapter_id,
-        chapter: goal.chapter_id ? { number: goal.chapter_number, title: goal.chapter_title } : null,
-        objectiveIds: goal.objective_ids, title: goal.title, targetDate: day(goal.target_date), status: goal.status, notes: goal.notes,
-        lessons: goal.links.filter((link) => link.kind === "lesson").map((link) => lessons.rows.find((row) => row.id === link.refId)).filter(Boolean)
-          .map((row) => ({ id: row.id, title: row.title, status: row.status, scheduledAt: row.scheduled_at })),
-        materials: goal.links.filter((link) => link.kind === "material").map((link) => materials.rows.find((row) => row.id === link.refId)).filter(Boolean)
-          .map((row) => ({ id: row.id, title: row.title })),
-        work: goal.links.filter((link) => link.kind === "work").map((link) => work.rows.find((row) => row.id === link.refId)).filter(Boolean)
-          .map((row) => ({ id: row.id, title: row.title, dueAt: row.due_at })),
-      })),
-      comments: comments.rows.filter((comment) => comment.plan_id === plan.id).map((comment) => ({
-        id: comment.id, body: comment.body, at: comment.created_at,
-        author: { id: comment.author_id, name: comment.author_name || "Former user", role: comment.author_role || "" },
-      })),
-    }));
+    return plans.map((plan) => {
+      const owners = ownersByLearner.get(plan.learner_id);
+      const access = viewer?.access || null;
+      const userId = viewer?.userId || null;
+      const planGoals = goals.rows.filter((goal) => goal.plan_id === plan.id).map((goal) => {
+        const owner = ownerOf(owners, goal.subject_name);
+        return {
+          id: goal.id, subjectName: goal.subject_name, subjectId: goal.subject_id, chapterId: goal.chapter_id,
+          chapter: goal.chapter_id ? { number: goal.chapter_number, title: goal.chapter_title } : null,
+          objectiveIds: goal.objective_ids, title: goal.title, targetDate: day(goal.target_date), status: goal.status, notes: goal.notes,
+          owner: { who: owner.who, name: owner.name },
+          canEdit: canEditSubject(access, userId, owners, goal.subject_name),
+          createdBy: goal.created_by_name || "", updatedBy: goal.updated_by_name || "", updatedAt: goal.updated_at,
+          lessons: goal.links.filter((link) => link.kind === "lesson").map((link) => lessons.rows.find((row) => row.id === link.refId)).filter(Boolean)
+            .map((row) => ({ id: row.id, title: row.title, status: row.status, scheduledAt: row.scheduled_at })),
+          materials: goal.links.filter((link) => link.kind === "material").map((link) => materials.rows.find((row) => row.id === link.refId)).filter(Boolean)
+            .map((row) => ({ id: row.id, title: row.title })),
+          work: goal.links.filter((link) => link.kind === "work").map((link) => work.rows.find((row) => row.id === link.refId)).filter(Boolean)
+            .map((row) => ({ id: row.id, title: row.title, dueAt: row.due_at })),
+        };
+      });
+      const assigned = access === "teacher" ? assignedSubjects(owners, userId) : [];
+      const mine = plan.created_by === userId;
+      const can = access === "parent"
+        ? { edit: true, remove: true, archive: true, share: true, addGoal: true, suggest: true }
+        : access === "teacher"
+          ? { edit: mine, remove: mine && planGoals.every((goal) => goal.canEdit), archive: false, share: false, addGoal: assigned.length > 0, suggest: assigned.length > 0 }
+          : { edit: false, remove: false, archive: false, share: false, addGoal: false, suggest: false };
+      return {
+        id: plan.id, learnerId: plan.learner_id, title: plan.title, startDate: day(plan.start_date), endDate: day(plan.end_date), status: plan.status,
+        createdBy: people.rows.find((row) => row.id === plan.created_by)?.name || "",
+        sharedWith: people.rows.filter((row) => plan.shared_with.includes(row.id)),
+        teachers: [...new Map([...owners.values()].filter((owner) => owner.who === "teacher").map((owner) => [owner.teacherId, { id: owner.teacherId, name: owner.name }])).values()],
+        can, goals: planGoals,
+        comments: comments.rows.filter((comment) => comment.plan_id === plan.id).map((comment) => ({
+          id: comment.id, body: comment.body, at: comment.created_at,
+          author: { id: comment.author_id, name: comment.author_name || "Former user", role: comment.author_role || "" },
+        })),
+      };
+    });
   }
 
-  app.get("/api/teach/plans", ...parentOnly, async (req, res) => {
-    const learner = await myLearner(req, req.query.learnerId);
-    if (!learner) return bad(res, "Choose your child.", 404);
-    const plans = (await pool.query("SELECT * FROM home_learning_plans WHERE learner_id=$1 ORDER BY status,start_date DESC", [learner.id])).rows;
+  const planReaders = [authenticate, requireRole("parent", "teacher", "tutor")];
+
+  // Teachers: the connected learners whose plans they help with.
+  app.get("/api/teach/plan-learners", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
+    const rows = (await pool.query(
+      `SELECT DISTINCT u.id,u.name,fa.profile->'academicProfile' academic,COALESCE(p.teaching_on,false) teaching_on
+       FROM educator_connection_requests c JOIN users u ON u.id=c.learner_id
+       LEFT JOIN family_account_applications fa ON fa.user_id=u.id AND fa.role='student'
+       LEFT JOIN home_school_profiles p ON p.learner_id=u.id
+       WHERE c.teacher_id=$1 AND c.status='accepted' AND u.is_active AND NOT u.is_demo ORDER BY u.name`,
+      [req.user.id],
+    )).rows;
+    const learners = [];
+    for (const row of rows) {
+      const owners = await subjectOwners(row.id);
+      const mySubjects = assignedSubjects(owners, req.user.id);
+      const plans = (await pool.query(
+        `SELECT COUNT(*)::int n FROM home_learning_plans WHERE learner_id=$1 AND ($2::boolean OR $3=ANY(shared_with) OR created_by=$3)`,
+        [row.id, mySubjects.length > 0, req.user.id],
+      )).rows[0].n;
+      if (mySubjects.length || plans) learners.push({ ...learnerView(row), mySubjects, planCount: plans });
+    }
     noStore(res);
-    res.json({ learner, plans: await plansView(plans), teachers: (await connectedTeachers([learner.id])).map(({ id, name }) => ({ id, name })) });
+    res.json({ learners });
   });
 
-  app.post("/api/teach/plans", ...parentOnly, async (req, res) => {
-    const learner = await myLearner(req, req.body?.learnerId);
-    if (!learner) return bad(res, "Choose your child.", 404);
+  app.get("/api/teach/plans", ...planReaders, async (req, res) => {
+    const context = await learnerAccess(req, req.query.learnerId);
+    if (!context) return bad(res, req.user.role === "parent" ? "Choose your child." : "Choose one of your learners.", 404);
+    context.userId = req.user.id;
+    const everyPlan = context.access === "parent" || context.assigned.length > 0;
+    const plans = (await pool.query(
+      `SELECT * FROM home_learning_plans WHERE learner_id=$1 AND ($2::boolean OR $3=ANY(shared_with) OR created_by=$3) ORDER BY status,start_date DESC`,
+      [context.learner.id, everyPlan, req.user.id],
+    )).rows;
+    noStore(res);
+    res.json({
+      learner: context.learner, access: context.access,
+      plans: await plansView(plans, { access: context.access, userId: req.user.id }),
+      subjects: subjectList(context),
+      teachers: context.access === "parent" ? (await connectedTeachers([context.learner.id])).map(({ id, name }) => ({ id, name })) : [],
+    });
+  });
+
+  app.post("/api/teach/plans", ...planReaders, async (req, res) => {
+    const context = await learnerAccess(req, req.body?.learnerId);
+    if (!context) return bad(res, req.user.role === "parent" ? "Choose your child." : "Choose one of your learners.", 404);
+    if (context.access === "teacher" && !context.assigned.length) return bad(res, "You can make a plan once the parent gives you a subject to teach.", 403);
     const checked = normalizePlan(req.body);
     if (checked.error) return bad(res, checked.error);
     const { title, startDate, endDate } = checked.value;
     const saved = await pool.query(
-      `INSERT INTO home_learning_plans(tenant_id,learner_id,title,start_date,end_date,created_by) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-      [req.user.tenant_id, learner.id, title, startDate, endDate, req.user.id],
+      `INSERT INTO home_learning_plans(tenant_id,learner_id,title,start_date,end_date,created_by) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [req.user.tenant_id, context.learner.id, title, startDate, endDate, req.user.id],
     );
     await audit(req, "home_teaching.plan.create", "home_learning_plan", saved.rows[0].id);
-    changed([req.user.id]);
+    await tellParents(req, context.learner.id, `${req.user.name} made the learning plan "${title}" for ${context.learner.name}.`);
+    changed([req.user.id, ...await planAudience(context.learner.id, saved.rows[0])]);
     res.status(201).json({ id: saved.rows[0].id, message: "Learning plan made. Add goals next." });
   });
 
-  app.patch("/api/teach/plans/:id", ...parentOnly, async (req, res) => {
+  // The parent changes anything; a teacher changes the name and dates of a plan they made.
+  app.patch("/api/teach/plans/:id", ...planReaders, async (req, res) => {
     const plan = await planRow(req.params.id);
-    if (await planAccess(req, plan) !== "parent") return bad(res, "Plan not found.", 404);
+    const access = await planAccess(req, plan);
+    if (!access) return bad(res, "Plan not found.", 404);
     const checked = normalizePlan(req.body, { partial: true });
     if (checked.error) return bad(res, checked.error);
     const value = checked.value;
+    if (access === "teacher") {
+      if (plan.created_by !== req.user.id) return bad(res, "Only the parent, or the teacher who made this plan, can change its name and dates.", 403);
+      if (value.status !== undefined || value.sharedWith !== undefined) return bad(res, "Only the parent can archive or share a plan.", 403);
+    }
     if (value.sharedWith) {
       for (const teacherId of value.sharedWith) {
         if (!await teacherConnected(teacherId, plan.learner_id)) return bad(res, "You can only share the plan with teachers connected to this child.");
@@ -583,30 +748,46 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
     params.push(plan.id);
     await pool.query(`UPDATE home_learning_plans SET ${sets.join(",")},updated_at=NOW() WHERE id=$${params.length}`, params);
     const newlyShared = (value.sharedWith || []).filter((id) => !plan.shared_with.includes(id));
-    const learner = await myLearner(req, plan.learner_id);
+    const learner = await learnerInfo(plan.learner_id);
     for (const teacherId of newlyShared) {
-      await notify(teacherId, "A family shared a learning plan", `${req.user.name} asked you to look at ${learner.name}'s plan "${value.title || plan.title}". Open "Shared by families" in your menu.`);
+      await notify(teacherId, "A family shared a learning plan", `${req.user.name} asked you to look at ${learner.name}'s plan "${value.title || plan.title}". Open "Learner plans" in your menu.`);
     }
+    await tellParents(req, plan.learner_id, `${req.user.name} changed the learning plan "${value.title || plan.title}" for ${learner.name}.`);
     await audit(req, "home_teaching.plan.update", "home_learning_plan", plan.id, { shared: newlyShared.length });
-    changed([req.user.id, ...newlyShared, ...plan.shared_with]);
-    res.json({ message: newlyShared.length ? "Plan shared. The teacher was told." : "Plan saved." });
+    changed([req.user.id, ...newlyShared, ...await planAudience(plan.learner_id, plan)]);
+    res.json({ message: newlyShared.length ? "Plan shared. The teacher was told." : value.status === "archived" ? "Plan archived." : value.status === "active" ? "Plan is active again." : "Plan saved." });
   });
 
-  app.delete("/api/teach/plans/:id", ...parentOnly, async (req, res) => {
+  // The parent deletes any plan; a teacher deletes a plan they made that holds only their own subjects.
+  app.delete("/api/teach/plans/:id", ...planReaders, async (req, res) => {
     const plan = await planRow(req.params.id);
-    if (await planAccess(req, plan) !== "parent") return bad(res, "Plan not found.", 404);
+    const access = await planAccess(req, plan);
+    if (!access) return bad(res, "Plan not found.", 404);
+    if (access === "teacher") {
+      const owners = await subjectOwners(plan.learner_id);
+      const subjects = (await pool.query("SELECT DISTINCT subject_name FROM home_plan_goals WHERE plan_id=$1", [plan.id])).rows;
+      if (plan.created_by !== req.user.id || subjects.some((row) => !canEditSubject("teacher", req.user.id, owners, row.subject_name))) {
+        return bad(res, "Only the parent can delete this plan. You can remove the goals for your own subjects.", 403);
+      }
+    }
+    const audience = await planAudience(plan.learner_id, plan);
     await pool.query("DELETE FROM home_learning_plans WHERE id=$1", [plan.id]);
+    const learner = await learnerInfo(plan.learner_id);
+    await tellParents(req, plan.learner_id, `${req.user.name} deleted the learning plan "${plan.title}" for ${learner?.name || "your child"}.`);
     await audit(req, "home_teaching.plan.delete", "home_learning_plan", plan.id);
-    changed([req.user.id, ...plan.shared_with]);
+    changed([req.user.id, ...audience]);
     res.json({ message: "Plan deleted." });
   });
 
   // Chapters spread across the term's weeks, using the child's latest starting check per subject.
-  app.get("/api/teach/plans/:id/suggest", ...parentOnly, async (req, res) => {
+  // Only the subjects the caller teaches are suggested.
+  app.get("/api/teach/plans/:id/suggest", ...planReaders, async (req, res) => {
     const plan = await planRow(req.params.id);
-    if (await planAccess(req, plan) !== "parent") return bad(res, "Plan not found.", 404);
-    const learner = await myLearner(req, plan.learner_id);
-    const [subjects, checks, existing] = await Promise.all([
+    const access = await planAccess(req, plan);
+    if (!access) return bad(res, "Plan not found.", 404);
+    const learner = await learnerInfo(plan.learner_id);
+    const owners = await subjectOwners(plan.learner_id);
+    const [allSubjects, checks, existing] = await Promise.all([
       subjectChapters(learner.subjectIds, learner.medium),
       pool.query(
         `SELECT DISTINCT ON (lower(subject_name)) subject_name,subject_id,level FROM home_starting_checks
@@ -615,6 +796,7 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
       ),
       pool.query("SELECT chapter_id FROM home_plan_goals WHERE plan_id=$1 AND chapter_id IS NOT NULL", [plan.id]),
     ]);
+    const subjects = allSubjects.filter((subject) => canEditSubject(access, req.user.id, owners, subject.subjectName));
     const inPlan = new Set(existing.rows.map((row) => row.chapter_id));
     const withLevels = subjects.map((subject) => ({
       ...subject,
@@ -626,13 +808,16 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
     res.json({
       ...suggestion,
       emptyReason: !learner.subjectIds.length
-        ? `${learner.name} has no subjects yet. Choose the class and subjects in Child access first.`
-        : !subjects.some((subject) => subject.chapters.length)
-          ? "The curriculum library has no chapters for these subjects yet. Add goals yourself for now."
-          : !suggestion.goals.length ? "Every chapter is already in this plan." : "",
+        ? `${learner.name} has no subjects yet. ${access === "parent" ? "Choose the class and subjects in Child access first." : "The parent needs to choose them first."}`
+        : !subjects.length
+          ? access === "parent" ? "Every subject is taught by a teacher. They plan those subjects themselves." : "None of the library subjects is yours to plan."
+          : !subjects.some((subject) => subject.chapters.length)
+            ? "The curriculum library has no chapters for these subjects yet. Add goals yourself for now."
+            : !suggestion.goals.length ? "Every chapter is already in this plan." : "",
     });
   });
 
+  // A goal of the parent's own child, for linking it from the log, work and portfolio (any subject).
   async function goalPlan(req, goalId) {
     if (!isUuid(goalId)) return null;
     const goal = (await pool.query("SELECT * FROM home_plan_goals WHERE id=$1", [goalId])).rows[0];
@@ -641,15 +826,32 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
     return await planAccess(req, plan) === "parent" ? { goal, plan } : null;
   }
 
+  // A goal the caller may change: the parent for subjects taught at home, a teacher for their own subjects.
+  async function editableGoal(req, goalId) {
+    if (!isUuid(goalId)) return { error: "Goal not found.", status: 404 };
+    const goal = (await pool.query("SELECT * FROM home_plan_goals WHERE id=$1", [goalId])).rows[0];
+    const plan = goal ? await planRow(goal.plan_id) : null;
+    const access = await planAccess(req, plan);
+    if (!access) return { error: "Goal not found.", status: 404 };
+    const owners = await subjectOwners(plan.learner_id);
+    if (!canEditSubject(access, req.user.id, owners, goal.subject_name)) {
+      const owner = ownerOf(owners, goal.subject_name);
+      return { error: `${goal.subject_name} is taught by ${owner.name}. Only they can change its goals; you can comment on the plan.`, status: 403 };
+    }
+    return { goal, plan, access, owners };
+  }
+
   async function chapterObjectives(chapterId) {
     if (!chapterId) return [];
     return (await pool.query("SELECT id FROM curriculum_objectives WHERE chapter_id=$1 AND status='approved' ORDER BY code,created_at", [chapterId])).rows.map((row) => row.id);
   }
 
   // One goal, or several at once ({ goals: [...] }) from the suggested pace.
-  app.post("/api/teach/plans/:id/goals", ...parentOnly, async (req, res) => {
+  app.post("/api/teach/plans/:id/goals", ...planReaders, async (req, res) => {
     const plan = await planRow(req.params.id);
-    if (await planAccess(req, plan) !== "parent") return bad(res, "Plan not found.", 404);
+    const access = await planAccess(req, plan);
+    if (!access) return bad(res, "Plan not found.", 404);
+    const owners = await subjectOwners(plan.learner_id);
     const inputs = Array.isArray(req.body?.goals) ? req.body.goals : [req.body];
     if (!inputs.length || inputs.length > 200) return bad(res, "Add between 1 and 200 goals.");
     const goals = [];
@@ -657,6 +859,12 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
       const checked = normalizeGoal(input);
       if (checked.error) return bad(res, checked.error);
       const goal = checked.value;
+      if (!canEditSubject(access, req.user.id, owners, goal.subjectName)) {
+        const owner = ownerOf(owners, goal.subjectName);
+        return bad(res, access === "parent"
+          ? `${goal.subjectName} is taught by ${owner.name}. They add its goals.`
+          : `You can only add goals for the subjects you teach${assignedSubjects(owners, req.user.id).length ? ` (${assignedSubjects(owners, req.user.id).join(", ")})` : ""}.`, 403);
+      }
       if (goal.targetDate && (goal.targetDate < day(plan.start_date) || goal.targetDate > day(plan.end_date))) return bad(res, "Target dates must be inside the plan's term.");
       if (goal.chapterId && !goal.objectiveIds) goal.objectiveIds = await chapterObjectives(goal.chapterId);
       goals.push(goal);
@@ -666,10 +874,10 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
       await client.query("BEGIN");
       for (const goal of goals) {
         await client.query(
-          `INSERT INTO home_plan_goals(plan_id,subject_name,subject_id,chapter_id,objective_ids,title,target_date,status,notes)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          `INSERT INTO home_plan_goals(plan_id,subject_name,subject_id,chapter_id,objective_ids,title,target_date,status,notes,created_by,updated_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)`,
           [plan.id, goal.subjectName, goal.subjectId || null, goal.chapterId || null, goal.objectiveIds || [], goal.title,
-            goal.targetDate || null, goal.status || "not_started", goal.notes || ""],
+            goal.targetDate || null, goal.status || "not_started", goal.notes || "", req.user.id],
         );
       }
       await client.query("UPDATE home_learning_plans SET updated_at=NOW() WHERE id=$1", [plan.id]);
@@ -681,16 +889,22 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
     } finally {
       client.release();
     }
-    changed([req.user.id, ...plan.shared_with]);
+    const learner = await learnerInfo(plan.learner_id);
+    const subjects = [...new Set(goals.map((goal) => goal.subjectName))].join(", ");
+    await tellParents(req, plan.learner_id, `${req.user.name} added ${goals.length === 1 ? `the goal "${goals[0].title}"` : `${goals.length} goals`} for ${subjects} to ${learner.name}'s plan "${plan.title}".`);
+    changed([req.user.id, ...await planAudience(plan.learner_id, plan)]);
     res.status(201).json({ message: goals.length === 1 ? "Goal added." : `${goals.length} goals added.` });
   });
 
-  app.patch("/api/teach/goals/:id", ...parentOnly, async (req, res) => {
-    const found = await goalPlan(req, req.params.id);
-    if (!found) return bad(res, "Goal not found.", 404);
+  app.patch("/api/teach/goals/:id", ...planReaders, async (req, res) => {
+    const found = await editableGoal(req, req.params.id);
+    if (found.error) return bad(res, found.error, found.status);
     const checked = normalizeGoal(req.body, { partial: true });
     if (checked.error) return bad(res, checked.error);
     const value = checked.value;
+    if (value.subjectName !== undefined && !canEditSubject(found.access, req.user.id, found.owners, value.subjectName)) {
+      return bad(res, `${value.subjectName} isn't one of the subjects you can plan.`, 403);
+    }
     if (value.targetDate && (value.targetDate < day(found.plan.start_date) || value.targetDate > day(found.plan.end_date))) return bad(res, "The target date must be inside the plan's term.");
     const columns = { subjectName: "subject_name", subjectId: "subject_id", chapterId: "chapter_id", objectiveIds: "objective_ids", title: "title", targetDate: "target_date", status: "status", notes: "notes" };
     const sets = [];
@@ -702,24 +916,30 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
     }
     if (value.status !== undefined) sets.push(value.status === "achieved" ? "achieved_at=COALESCE(achieved_at,NOW())" : "achieved_at=NULL");
     if (!sets.length) return bad(res, "Nothing to change.");
+    params.push(req.user.id);
+    sets.push(`updated_by=$${params.length}`);
     params.push(found.goal.id);
     await pool.query(`UPDATE home_plan_goals SET ${sets.join(",")},updated_at=NOW() WHERE id=$${params.length}`, params);
-    changed([req.user.id, ...found.plan.shared_with]);
+    const learner = await learnerInfo(found.plan.learner_id);
+    await tellParents(req, found.plan.learner_id, `${req.user.name} ${value.status === "achieved" ? "marked as achieved" : "updated"} the ${found.goal.subject_name} goal "${value.title || found.goal.title}" in ${learner.name}'s plan.`);
+    changed([req.user.id, ...await planAudience(found.plan.learner_id, found.plan)]);
     res.json({ message: value.status === "achieved" ? "Goal achieved. Well done!" : "Goal saved." });
   });
 
-  app.delete("/api/teach/goals/:id", ...parentOnly, async (req, res) => {
-    const found = await goalPlan(req, req.params.id);
-    if (!found) return bad(res, "Goal not found.", 404);
+  app.delete("/api/teach/goals/:id", ...planReaders, async (req, res) => {
+    const found = await editableGoal(req, req.params.id);
+    if (found.error) return bad(res, found.error, found.status);
     await pool.query("DELETE FROM home_plan_goals WHERE id=$1", [found.goal.id]);
-    changed([req.user.id, ...found.plan.shared_with]);
+    const learner = await learnerInfo(found.plan.learner_id);
+    await tellParents(req, found.plan.learner_id, `${req.user.name} removed the ${found.goal.subject_name} goal "${found.goal.title}" from ${learner.name}'s plan.`);
+    changed([req.user.id, ...await planAudience(found.plan.learner_id, found.plan)]);
     res.json({ message: "Goal removed." });
   });
 
-  // Link a lesson plan (written by this parent, for this child) or a My materials file the parent can see.
-  app.post("/api/teach/goals/:id/links", ...parentOnly, async (req, res) => {
-    const found = await goalPlan(req, req.params.id);
-    if (!found) return bad(res, "Goal not found.", 404);
+  // Link a lesson plan (written by the caller, for this child) or a My materials file the caller can see.
+  app.post("/api/teach/goals/:id/links", ...planReaders, async (req, res) => {
+    const found = await editableGoal(req, req.params.id);
+    if (found.error) return bad(res, found.error, found.status);
     const kind = req.body?.kind;
     const refId = req.body?.refId;
     if (!["lesson", "material"].includes(kind) || !isUuid(refId)) return bad(res, "Choose a lesson plan or file.");
@@ -738,20 +958,20 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
       if (!ok.rowCount) return bad(res, "Choose one of your files from My materials.");
     }
     await pool.query("INSERT INTO home_goal_links(goal_id,kind,ref_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", [found.goal.id, kind, refId]);
-    changed([req.user.id, ...found.plan.shared_with]);
+    changed([req.user.id, ...await planAudience(found.plan.learner_id, found.plan)]);
     res.status(201).json({ message: kind === "lesson" ? "Lesson linked to the goal." : "File linked to the goal." });
   });
 
-  app.delete("/api/teach/goals/:id/links/:kind/:refId", ...parentOnly, async (req, res) => {
-    const found = await goalPlan(req, req.params.id);
-    if (!found) return bad(res, "Goal not found.", 404);
+  app.delete("/api/teach/goals/:id/links/:kind/:refId", ...planReaders, async (req, res) => {
+    const found = await editableGoal(req, req.params.id);
+    if (found.error) return bad(res, found.error, found.status);
     await pool.query("DELETE FROM home_goal_links WHERE goal_id=$1 AND kind=$2 AND ref_id::text=$3", [found.goal.id, req.params.kind, req.params.refId]);
-    changed([req.user.id]);
+    changed([req.user.id, ...await planAudience(found.plan.learner_id, found.plan)]);
     res.json({ message: "Link removed." });
   });
 
-  // Comments: the parent, or a teacher the plan is shared with.
-  app.post("/api/teach/plans/:id/comments", authenticate, requireRole("parent", "teacher", "tutor"), async (req, res) => {
+  // Comments: the parent, or a teacher with access to the plan.
+  app.post("/api/teach/plans/:id/comments", ...planReaders, async (req, res) => {
     const plan = await planRow(req.params.id);
     const access = await planAccess(req, plan);
     if (!access) return bad(res, "Plan not found.", 404);
@@ -759,15 +979,14 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
     if (!body || body.length > 1500) return bad(res, "Write a comment of up to 1,500 characters.");
     await pool.query("INSERT INTO home_plan_comments(plan_id,author_id,body) VALUES ($1,$2,$3)", [plan.id, req.user.id, body]);
     const learnerName = (await pool.query("SELECT name FROM users WHERE id=$1", [plan.learner_id])).rows[0]?.name || "your child";
+    const audience = await planAudience(plan.learner_id, plan);
     if (access === "teacher") {
-      for (const guardian of (await pool.query("SELECT guardian_id FROM family_links WHERE learner_id=$1 AND revoked_at IS NULL", [plan.learner_id])).rows) {
-        await notify(guardian.guardian_id, "Teacher comment on your plan", `${req.user.name} commented on ${learnerName}'s plan "${plan.title}".`);
-        changed([guardian.guardian_id]);
-      }
+      for (const guardianId of await guardiansOf(plan.learner_id)) await notify(guardianId, "Teacher comment on your plan", `${req.user.name} commented on ${learnerName}'s plan "${plan.title}".`);
     } else {
-      for (const teacherId of plan.shared_with) await notify(teacherId, "Family replied on a plan", `${req.user.name} commented on ${learnerName}'s plan "${plan.title}".`);
+      const teachers = new Set([...plan.shared_with, ...[...(await subjectOwners(plan.learner_id)).values()].map((owner) => owner.teacherId)].filter(Boolean));
+      for (const teacherId of teachers) await notify(teacherId, "Family replied on a plan", `${req.user.name} commented on ${learnerName}'s plan "${plan.title}".`);
     }
-    changed([req.user.id, ...plan.shared_with]);
+    changed([req.user.id, ...audience]);
     res.status(201).json({ message: "Comment added." });
   });
 
@@ -1323,7 +1542,7 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
     const learners = (await pool.query("SELECT id,name FROM users WHERE id=ANY($1::int[])", [[...new Set(plans.map((plan) => plan.learner_id))]])).rows;
     noStore(res);
     res.json({
-      plans: (await plansView(plans)).map((plan) => ({ ...plan, learner: learners.find((row) => row.id === plan.learnerId) || null })),
+      plans: (await plansView(plans, { access: "teacher", userId: req.user.id })).map((plan) => ({ ...plan, learner: learners.find((row) => row.id === plan.learnerId) || null })),
       reports: reports.map((row) => ({ id: row.id, period: row.period, report: row.snapshot, at: row.created_at, sharedBy: row.shared_by || "" })),
     });
   });

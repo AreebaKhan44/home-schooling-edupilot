@@ -1,38 +1,46 @@
 // Teach → Learning plan (teach-plan) and Weekly timetable (teach-timetable),
 // plus the lesson modals Today uses too (Add lesson, Done / Skip, Log activity).
+// Teachers use the same plan screen as "Learner plans" (teach-learner-plans): each subject is
+// planned by whoever teaches it (Home-school setup), and both sides can comment.
 // Lessons are lesson plans (/api/lesson-plans); time spent goes into the teaching log.
 import { icon, escapeHtml } from "../utils.js";
 import { currentApiUser } from "../session.js";
 import { epBadge, epEmptyState, epProgress } from "../components/ui-kit.js";
 import {
-  api, toast, currentRoute, teachShell, hero, errorCard, loading, modalFrame, setModal, closeModal, setStatus,
+  api, toast, currentRoute, role, teachShell, hero, messageCard, errorCard, loading, modalFrame, setModal, closeModal, setStatus,
   loadLearners, chosenLearner, learnerPicker, taughtLearners, noTaughtChildren, goalBadge, goalStatusInfo,
   dayKey, todayKey, parseDay, addDays, mondayOf, formatDay, formatTime, formatWhen, minutesText, localInputValue,
   formObject, busy, subjectField,
 } from "../components/teach-common.js";
 
-export const planRoutes = new Set(["teach-plan", "teach-timetable"]);
+export const planRoutes = new Set(["teach-plan", "teach-timetable", "teach-learner-plans"]);
 
-const state = { learners: [], learner: null, plans: null, teachers: [], week: null, log: [], goals: [], weekStart: null, error: null };
+const state = { learners: [], learner: null, plans: null, teachers: [], subjects: [], access: "parent", week: null, log: [], goals: [], weekStart: null, error: null };
 let loadToken = 0;
 let suggestion = [];
 let modalGoals = [];
 const refresh = () => window.dispatchEvent(new Event("teach-refresh"));
 
 export async function renderPlanPage(route, { quiet = false } = {}) {
-  const title = route === "teach-plan" ? "Learning plan" : "Weekly timetable";
-  const subtitle = route === "teach-plan" ? "TEACH · GOALS FOR THE TERM, SUBJECT BY SUBJECT" : "TEACH · WHAT TO TEACH EACH DAY";
+  const forTeacher = route === "teach-learner-plans";
+  const title = forTeacher ? "Learner plans" : route === "teach-plan" ? "Learning plan" : "Weekly timetable";
+  const subtitle = forTeacher ? "TEACHER · PLAN THE SUBJECTS FAMILIES GAVE YOU" : route === "teach-plan" ? "TEACH · GOALS FOR THE TERM, SUBJECT BY SUBJECT" : "TEACH · WHAT TO TEACH EACH DAY";
+  if (forTeacher ? !["teacher", "tutor"].includes(role()) : role() !== "parent") {
+    return teachShell(title, subtitle, messageCard("Not available", forTeacher ? "Learner plans are for teachers and tutors." : "Sign in with a parent account to teach your children at home."));
+  }
   const token = ++loadToken;
   if (!quiet) teachShell(title, subtitle, loading());
   try {
-    state.learners = taughtLearners(await loadLearners());
+    state.learners = forTeacher ? (await api("/api/teach/plan-learners")).learners : taughtLearners(await loadLearners());
     state.learner = chosenLearner(state.learners);
     state.error = null;
     if (state.learner) {
-      if (route === "teach-plan") {
+      if (route !== "teach-timetable") {
         const data = await api(`/api/teach/plans?learnerId=${state.learner.id}`);
         state.plans = data.plans;
         state.teachers = data.teachers;
+        state.subjects = data.subjects || [];
+        state.access = data.access || "parent";
       } else {
         await loadWeek();
       }
@@ -42,8 +50,12 @@ export async function renderPlanPage(route, { quiet = false } = {}) {
   }
   if (token !== loadToken || currentRoute() !== route) return;
   if (state.error) return teachShell(title, subtitle, errorCard(state.error));
-  if (!state.learner) return teachShell(title, subtitle, noTaughtChildren(await loadLearners()));
-  teachShell(title, subtitle, route === "teach-plan" ? planView() : timetableView());
+  if (!state.learner) {
+    return teachShell(title, subtitle, forTeacher
+      ? messageCard("No learner plans yet", "When a parent picks you to teach one of their child's subjects (in their Home-school setup), or shares a plan with you, the child appears here. You then plan your subjects and the parent plans the rest.")
+      : noTaughtChildren(await loadLearners()));
+  }
+  teachShell(title, subtitle, route === "teach-timetable" ? timetableView() : planView());
 }
 
 /* ================= Learning plan ================= */
@@ -54,22 +66,41 @@ function chosenPlan() {
   return plans.find((plan) => plan.id === saved) || plans.find((plan) => plan.status === "active") || plans[0] || null;
 }
 
+const isTeacherView = () => state.access === "teacher";
+const editableSubjects = () => state.subjects.filter((subject) => subject.canEdit).map((subject) => subject.name);
+const me = () => currentApiUser()?.id;
+
+function ownerLabel(owner) {
+  if (!owner) return "";
+  if (owner.who === "teacher") return owner.teacherId && owner.teacherId === me() ? "You teach this" : `Taught by ${owner.name}`;
+  if (owner.who === "family") return `Taught by ${owner.name}`;
+  return isTeacherView() ? "Taught by the parent" : "You teach this";
+}
+
+function ownerTone(owner) {
+  return owner?.who === "teacher" ? "purple" : owner?.who === "family" ? "orange" : "teal";
+}
+
 function goalRow(goal) {
   const links = [
     ...goal.lessons.map((lesson) => `<button class="th-chip-link" type="button" data-th-open-lesson="${lesson.id}" title="Open lesson">${icon("presentation")}${escapeHtml(lesson.title)}</button>`),
     ...goal.work.map((item) => `<span class="th-chip-link">${icon("send")}${escapeHtml(item.title)}</span>`),
     ...goal.materials.map((material) => `<button class="th-chip-link" type="button" data-th-open-material="${material.id}" title="Open file">${icon("folder-open")}${escapeHtml(material.title)}</button>`),
   ];
-  return `<li class="th-goal">
-    <div class="th-goal-main">
+  const who = goal.updatedBy || goal.createdBy;
+  const main = `<div class="th-goal-main">
       <strong>${escapeHtml(goal.title)}</strong>
-      <small class="cl-muted">${goal.targetDate ? `By ${escapeHtml(formatDay(goal.targetDate))}` : "No target date"}${goal.chapter ? ` · Chapter ${goal.chapter.number}` : ""}${goal.notes ? ` · ${escapeHtml(goal.notes)}` : ""}</small>
+      <small class="cl-muted">${goal.targetDate ? `By ${escapeHtml(formatDay(goal.targetDate))}` : "No target date"}${goal.chapter ? ` · Chapter ${goal.chapter.number}` : ""}${goal.notes ? ` · ${escapeHtml(goal.notes)}` : ""}${who ? ` · ${goal.updatedBy ? "Last changed" : "Added"} by ${escapeHtml(who)}` : ""}</small>
       ${links.length ? `<div class="th-chip-row">${links.join("")}</div>` : ""}
-    </div>
+    </div>`;
+  // Subjects someone else teaches are read-only here; comments are how to suggest changes.
+  if (!goal.canEdit) return `<li class="th-goal is-readonly">${main}${goalBadge(goal.status)}</li>`;
+  return `<li class="th-goal">
+    ${main}
     <label class="th-status-select"><span class="sr-only">Status</span><select data-th-goal-status="${goal.id}">${Object.entries(goalStatusInfo).map(([value, [label]]) => `<option value="${value}" ${value === goal.status ? "selected" : ""}>${label}</option>`).join("")}</select></label>
     <details class="th-menu"><summary class="ep-icon-button" aria-label="More for this goal">${icon("more")}</summary><div class="th-menu-list">
-      <button type="button" data-th-goal-lesson="${goal.id}">${icon("calendar")}Add to timetable</button>
-      <button type="button" data-th-goal-work="${goal.id}">${icon("send")}Set work</button>
+      ${isTeacherView() ? "" : `<button type="button" data-th-goal-lesson="${goal.id}">${icon("calendar")}Add to timetable</button>
+      <button type="button" data-th-goal-work="${goal.id}">${icon("send")}Set work</button>`}
       <button type="button" data-th-goal-link="${goal.id}" data-kind="lesson">${icon("presentation")}Link a lesson plan</button>
       <button type="button" data-th-goal-link="${goal.id}" data-kind="material">${icon("folder-open")}Link a file</button>
       <button type="button" data-th-goal-edit="${goal.id}">${icon("pencil")}Edit goal</button>
@@ -78,51 +109,77 @@ function goalRow(goal) {
   </li>`;
 }
 
+function ownersStrip() {
+  if (!state.subjects.length) return "";
+  return `<div class="th-owners" aria-label="Who plans each subject">${state.subjects.map((subject) => `<span class="th-owner ep-tone-${ownerTone(subject.owner)}">${escapeHtml(subject.name)}<small>${escapeHtml(ownerLabel(subject.owner))}</small></span>`).join("")}</div>`;
+}
+
 function planView() {
   const learner = state.learner;
   const plans = state.plans || [];
   const plan = chosenPlan();
-  const top = `${hero("target", "Learning plan", `Goals for ${learner.name}'s term, subject by subject. Link lessons, files and work to each goal and mark goals achieved.`,
-    `<button class="ep-button ep-button-primary" type="button" data-th-plan-new>${icon("plus")}New plan</button>`)}
+  const teacherView = isTeacherView();
+  const mySubjects = learner.mySubjects || [];
+  const canMake = !teacherView || mySubjects.length > 0;
+  const intro = teacherView
+    ? `Plans for ${learner.name}. ${mySubjects.length ? `You plan ${mySubjects.join(", ")}; ` : ""}the parent plans the subjects taught at home. Comment to work together.`
+    : `Goals for ${learner.name}'s term, subject by subject. You plan the subjects you teach; a teacher you chose in Home-school setup plans theirs.`;
+  const top = `${hero("target", teacherView ? "Learner plans" : "Learning plan", intro,
+    canMake ? `<button class="ep-button ep-button-primary" type="button" data-th-plan-new>${icon("plus")}New plan</button>` : "")}
     <div class="ep-card lh-bar">
       ${plans.length > 1 ? `<label class="lh-learner"><span>${icon("target")}Plan</span><select data-th-plan-pick>${plans.map((item) => `<option value="${item.id}" ${item.id === plan?.id ? "selected" : ""}>${escapeHtml(item.title)}${item.status === "archived" ? " (archived)" : ""}</option>`).join("")}</select></label>` : `<span class="cl-muted">${plans.length ? "" : "No plan yet"}</span>`}
-      ${learnerPicker(state.learners, learner)}
+      ${learnerPicker(state.learners, learner, teacherView ? { label: "Learner" } : {})}
     </div>`;
   if (!plan) {
-    return `${top}${epEmptyState({ title: "No learning plan yet", text: `Make a plan for ${learner.name}'s term: choose the dates, then add goals yourself or let EduPilot spread the chapters across the weeks.`, action: `<button class="ep-button ep-button-primary" type="button" data-th-plan-new>${icon("plus")}Make a plan</button>` })}`;
+    return `${top}${epEmptyState({
+      title: "No learning plan yet",
+      text: teacherView
+        ? `${learner.name} has no plan yet. Make one for the term, then add goals for ${mySubjects.join(", ") || "your subjects"}. The parent sees it and adds their own subjects.`
+        : `Make a plan for ${learner.name}'s term: choose the dates, then add goals yourself or let EduPilot spread the chapters across the weeks.`,
+      action: canMake ? `<button class="ep-button ep-button-primary" type="button" data-th-plan-new>${icon("plus")}Make a plan</button>` : "",
+    })}`;
   }
+  const can = plan.can || {};
   const achieved = plan.goals.filter((goal) => goal.status === "achieved").length;
   const subjects = [...new Set(plan.goals.map((goal) => goal.subjectName))];
+  const menu = [
+    can.edit ? `<button type="button" data-th-plan-edit>${icon("pencil")}Edit name and dates</button>` : "",
+    can.archive ? `<button type="button" data-th-plan-archive>${icon("folder-open")}${plan.status === "archived" ? "Make active again" : "Archive"}</button>` : "",
+    can.remove ? `<button type="button" data-th-plan-delete>${icon("trash")}Delete plan</button>` : "",
+  ].filter(Boolean).join("");
+  const talk = teacherView || plan.sharedWith.length || plan.teachers?.length || plan.comments.length;
   return `${top}
     <section class="ep-card th-plan-head">
-      <div class="cl-row"><div class="cl-grow"><p class="cl-eyebrow">${escapeHtml(formatDay(plan.startDate))} – ${escapeHtml(formatDay(plan.endDate))}</p><h3>${escapeHtml(plan.title)}</h3>
+      <div class="cl-row"><div class="cl-grow"><p class="cl-eyebrow">${escapeHtml(formatDay(plan.startDate))} – ${escapeHtml(formatDay(plan.endDate))}${plan.createdBy ? ` · Made by ${escapeHtml(plan.createdBy)}` : ""}</p><h3>${escapeHtml(plan.title)}</h3>
         ${plan.sharedWith.length ? `<small class="cl-muted">${icon("users")}Shared with ${escapeHtml(plan.sharedWith.map((teacher) => teacher.name).join(", "))}</small>` : ""}</div>
         ${plan.status === "archived" ? epBadge("Archived", "slate") : ""}
         <div class="cl-actions">
-          <button class="ep-button ep-button-primary" type="button" data-th-goal-new>${icon("plus")}Add goal</button>
-          <button class="ep-button ep-button-secondary" type="button" data-th-suggest>${icon("sparkles")}Suggest weekly pace</button>
-          <button class="ep-button ep-button-secondary" type="button" data-th-plan-share>${icon("users")}Share with a teacher</button>
-          <details class="th-menu"><summary class="ep-icon-button" aria-label="More for this plan">${icon("more")}</summary><div class="th-menu-list">
-            <button type="button" data-th-plan-edit>${icon("pencil")}Edit name and dates</button>
-            <button type="button" data-th-plan-archive>${icon("folder-open")}${plan.status === "archived" ? "Make active again" : "Archive"}</button>
-            <button type="button" data-th-plan-delete>${icon("trash")}Delete plan</button>
-          </div></details>
+          ${can.addGoal ? `<button class="ep-button ep-button-primary" type="button" data-th-goal-new>${icon("plus")}Add goal</button>` : ""}
+          ${can.suggest ? `<button class="ep-button ep-button-secondary" type="button" data-th-suggest>${icon("sparkles")}Suggest weekly pace</button>` : ""}
+          ${can.share ? `<button class="ep-button ep-button-secondary" type="button" data-th-plan-share>${icon("users")}Share with a teacher</button>` : ""}
+          ${menu ? `<details class="th-menu"><summary class="ep-icon-button" aria-label="More for this plan">${icon("more")}</summary><div class="th-menu-list">${menu}</div></details>` : ""}
         </div></div>
       ${plan.goals.length ? epProgress(achieved, plan.goals.length, `${achieved} of ${plan.goals.length} goals achieved`) : ""}
+      ${ownersStrip()}
     </section>
     ${subjects.length ? subjects.map((subject) => {
       const goals = plan.goals.filter((goal) => goal.subjectName === subject);
       const done = goals.filter((goal) => goal.status === "achieved").length;
-      return `<section class="ep-card th-subject"><header class="cl-row"><h3 class="cl-grow">${escapeHtml(subject)}</h3>${epBadge(`${done} of ${goals.length}`, done === goals.length ? "green" : "blue")}</header>
+      const owner = state.subjects.find((item) => item.name.toLowerCase() === subject.toLowerCase())?.owner || goals[0].owner;
+      return `<section class="ep-card th-subject"><header class="cl-row"><h3 class="cl-grow">${escapeHtml(subject)}</h3>${epBadge(ownerLabel(owner), ownerTone(owner))}${epBadge(`${done} of ${goals.length}`, done === goals.length ? "green" : "blue")}</header>
         <ul class="th-goals">${goals.map(goalRow).join("")}</ul></section>`;
-    }).join("") : epEmptyState({ title: "No goals yet", text: "Add goals for each subject, or use \"Suggest weekly pace\" to spread the chapters across the term.", action: `<button class="ep-button ep-button-primary" type="button" data-th-goal-new>${icon("plus")}Add goal</button>` })}
-    ${plan.sharedWith.length || plan.comments.length ? `<section class="ep-card">${commentsMarkup(plan)}</section>` : ""}`;
+    }).join("") : epEmptyState({
+      title: "No goals yet",
+      text: can.addGoal ? "Add goals for the subjects you teach, or use \"Suggest weekly pace\" to spread the chapters across the term." : "Goals appear here once they're added.",
+      action: can.addGoal ? `<button class="ep-button ep-button-primary" type="button" data-th-goal-new>${icon("plus")}Add goal</button>` : "",
+    })}
+    ${talk ? `<section class="ep-card">${commentsMarkup(plan)}</section>` : ""}`;
 }
 
 function commentsMarkup(plan) {
-  return `<div class="th-comments"><h4 class="th-subhead">${icon("message")}Comments from teachers</h4>
+  return `<div class="th-comments"><h4 class="th-subhead">${icon("message")}${isTeacherView() ? "Comments with the family" : "Comments with teachers"}</h4>
     ${plan.comments.length ? `<ul class="th-replies">${plan.comments.map((comment) => `<li class="${comment.author.role === "parent" ? "is-family" : ""}"><strong>${escapeHtml(comment.author.name)}</strong><small>${escapeHtml(formatWhen(comment.at))}</small><p class="th-pre">${escapeHtml(comment.body)}</p></li>`).join("")}</ul>` : '<p class="cl-muted">No comments yet.</p>'}
-    <form class="th-reply" data-th-form="plan-comment" data-id="${plan.id}"><textarea name="body" rows="2" maxlength="1500" required placeholder="Write to the teacher" aria-label="Comment"></textarea><button class="ep-button ep-button-primary" type="submit">${icon("send")}Send</button></form></div>`;
+    <form class="th-reply" data-th-form="plan-comment" data-id="${plan.id}"><textarea name="body" rows="2" maxlength="1500" required placeholder="${isTeacherView() ? "Write to the family" : "Write to the teacher"}" aria-label="Comment"></textarea><button class="ep-button ep-button-primary" type="submit">${icon("send")}Send</button></form></div>`;
 }
 
 function planForm(plan = null) {
@@ -139,7 +196,8 @@ function planForm(plan = null) {
 function goalForm(goal = null) {
   const plan = chosenPlan();
   return modalFrame(goal ? "Edit goal" : "Add a goal", `TEACH · ${plan.title.toUpperCase()}`, `<form class="cl-form" data-th-form="goal" data-id="${goal?.id || ""}">
-    ${subjectField(state.learner, goal?.subjectName || "")}
+    ${subjectField({ ...state.learner, subjects: editableSubjects() }, goal?.subjectName || "")}
+    ${isTeacherView() ? `<p class="cl-muted">You can add goals for ${escapeHtml(editableSubjects().join(", ") || "the subjects you teach")}.</p>` : ""}
     <label class="ep-field"><span>Goal</span><input name="title" maxlength="200" required value="${escapeHtml(goal?.title || "")}" placeholder="For example: Add and subtract fractions"></label>
     <div class="cl-form-fields"><label class="ep-field"><span>Target date (optional)</span><input type="date" name="targetDate" min="${plan.startDate}" max="${plan.endDate}" value="${goal?.targetDate || ""}"></label>
       <label class="ep-field"><span>Status</span><select name="status">${Object.entries(goalStatusInfo).map(([value, [label]]) => `<option value="${value}" ${value === (goal?.status || "not_started") ? "selected" : ""}>${label}</option>`).join("")}</select></label></div>

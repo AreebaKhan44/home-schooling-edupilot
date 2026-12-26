@@ -2773,7 +2773,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Classes", "video", "tutor-scheduling"], ["Marking queue", "clipboard", "marking-queue"],
       ["Rubric review", "check", "rubric-workspace"], ["Teaching studio", "book", "educator-studio"],
       ["Assessment design", "clipboard", "assessment-studio"], ["Notifications", "bell", "notifications"],
-      ["Shared by families", "house", "teach-shared"],
+      ["Learner plans", "target", "teach-learner-plans"], ["Shared by families", "house", "teach-shared"],
       ["Complete profile", "file-pen-line", "teacher-profile-setup"], ["Public profile", "globe", "teacher-public-profile"],
       ["My profile", "user-round", "my-profile"], ["Support", "help", "support"],
     ],
@@ -5791,6 +5791,21 @@ document.addEventListener("click", async (event) => {
     }
     return;
   }
+  const deleteAllStudyPlans = event.target.closest('[data-action="delete-all-study-plans"]');
+  if (deleteAllStudyPlans) {
+    if (!window.confirm("Delete every archived study-plan item for this child? This can't be undone.")) return;
+    deleteAllStudyPlans.disabled = true;
+    try {
+      const result = await edupilotApi.request(`/api/learning/study-plans?learnerId=${encodeURIComponent(deleteAllStudyPlans.dataset.learnerId)}`, { method: "DELETE" });
+      sessionStorage.setItem("edupilotStudyPlanLearnerId", deleteAllStudyPlans.dataset.learnerId);
+      await renderFamilyStudyPlanService();
+      showDemoToast(result.message);
+    } catch (error) {
+      deleteAllStudyPlans.disabled = false;
+      showDemoToast(error.message);
+    }
+    return;
+  }
   const passwordToggle = event.target.closest('[data-action="toggle-password"]');
   if (passwordToggle) {
     const input = passwordToggle.closest(".password-input-wrap")?.querySelector("[data-password-input]");
@@ -8589,39 +8604,6 @@ document.addEventListener("submit", async (event) => {
         body: JSON.stringify(reviewBody),
       });
       await renderAdminApplicationsPage();
-    } catch (error) {
-      if (feedback) feedback.textContent = error.message;
-      if (button) button.disabled = false;
-    }
-    return;
-  }
-  if (["family-study-plan-create", "family-study-plan-update"].includes(form.dataset.form)) {
-    const values = new FormData(form);
-    const feedback = form.querySelector(".mock-feedback");
-    const button = form.querySelector('button[type="submit"]');
-    const payload = {
-      learnerId: Number(form.dataset.learnerId),
-      title: String(values.get("title") || "").trim(),
-      subject: String(values.get("subject") || "").trim(),
-      topic: String(values.get("topic") || "").trim(),
-      studyDate: String(values.get("studyDate") || ""),
-      durationMinutes: Number(values.get("durationMinutes")),
-      notes: String(values.get("notes") || "").trim(),
-      status: String(values.get("status") || "planned"),
-    };
-    if (button) button.disabled = true;
-    if (feedback) feedback.textContent = "Saving study plan…";
-    try {
-      const updating = form.dataset.form === "family-study-plan-update";
-      await edupilotApi.request(
-        updating
-          ? `/api/learning/study-plans/${encodeURIComponent(form.dataset.planId)}`
-          : "/api/learning/study-plans",
-        { method: updating ? "PATCH" : "POST", body: JSON.stringify(payload) },
-      );
-      sessionStorage.setItem("edupilotStudyPlanLearnerId", String(form.dataset.learnerId));
-      showDemoToast(updating ? "Study-plan item updated." : "Study-plan item added.");
-      await renderFamilyStudyPlanService();
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
       if (button) button.disabled = false;

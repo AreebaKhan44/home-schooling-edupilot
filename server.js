@@ -61,10 +61,7 @@ const {
   studentRewardChallengeDefinitions,
   studentRewardRuleDefaults,
 } = require("./student-rewards-validation");
-const {
-  normalizeFamilyCurriculumSelection,
-  normalizeStudyPlanItem,
-} = require("./family-curriculum-validation");
+const { normalizeFamilyCurriculumSelection } = require("./family-curriculum-validation");
 const { sendSms } = require("./sms");
 const { resolveLoginRole } = require("./account-login-validation");
 const {
@@ -16728,73 +16725,25 @@ app.get("/api/learning/study-plans", authenticate, requireRole("parent", "studen
   res.json({ learners: [], learnerId, selection: selection.rows[0] || null, plans: plans.rows });
 });
 
-app.post("/api/learning/study-plans", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
-  const learnerId = req.user.role === "student" ? Number(req.user.id) : Number(req.body.learnerId);
-  const plan = normalizeStudyPlanItem(req.body);
-  if (!Number.isSafeInteger(learnerId) || learnerId < 1 || !plan) {
-    return res.status(400).json({ error: "Enter a valid learner, title, subject, topic, study date, duration, and status." });
-  }
-  if (!await canAccessFamilyLearner(req, learnerId)) {
-    return res.status(404).json({ error: "Learner is not linked to your account." });
-  }
-  const curriculum = await pool.query(
-    `SELECT id,subjects FROM family_curriculum_selections
-     WHERE tenant_id=$1 AND learner_id=$2 AND status='active'
-     ORDER BY created_at DESC LIMIT 1`,
-    [req.user.tenant_id, learnerId],
-  );
-  if (!curriculum.rowCount) return res.status(409).json({ error: "The parent must select a curriculum before study plans can be created." });
-  const subjects = Array.isArray(curriculum.rows[0].subjects) ? curriculum.rows[0].subjects : [];
-  if (!subjects.includes(plan.subject)) return res.status(400).json({ error: "Choose a subject from the learner's selected curriculum." });
-  const created = await pool.query(
-    `INSERT INTO family_study_plans(
-       id,tenant_id,learner_id,curriculum_selection_id,created_by,updated_by,title,subject,topic,
-       study_date,duration_minutes,notes,status
-     ) VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8,$9,$10,$11,$12)
-     RETURNING id,title,subject,topic,study_date AS "studyDate",duration_minutes AS "durationMinutes",
-       notes,status,created_at AS "createdAt",updated_at AS "updatedAt"`,
-    [crypto.randomUUID(), req.user.tenant_id, learnerId, curriculum.rows[0].id, req.user.id,
-      plan.title, plan.subject, plan.topic, plan.studyDate, plan.durationMinutes, plan.notes, plan.status],
-  );
-  await audit(req, "family.study_plan.create", "family_study_plan", created.rows[0].id, { learnerId, subject: plan.subject });
-  await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, learnerId);
-  res.status(201).json({ plan: created.rows[0] });
+// The shared study plan is archived: items can still be read and deleted, but new plans are made in
+// Teach → Learning plan (parent) and Learner plans (teacher).
+const studyPlanArchived = (res) => res.status(410).json({
+  error: "The study plan is archived. Plan in Teach → Learning plan (parents) or Learner plans (teachers).",
 });
 
-app.patch("/api/learning/study-plans/:planId", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
-  if (!isUuid(req.params.planId)) return res.status(400).json({ error: "A valid study-plan item is required." });
-  const plan = normalizeStudyPlanItem(req.body);
-  if (!plan) return res.status(400).json({ error: "Enter valid study-plan details and status." });
-  const existing = await pool.query(
-    `SELECT learner_id,curriculum_selection_id FROM family_study_plans
-     WHERE id=$1 AND tenant_id=$2`,
-    [req.params.planId, req.user.tenant_id],
-  );
-  if (!existing.rowCount || !await canAccessFamilyLearner(req, existing.rows[0].learner_id)) {
-    return res.status(404).json({ error: "Study-plan item not found for an accessible learner." });
+app.post("/api/learning/study-plans", authenticate, requireRole("parent", "student", "teacher", "tutor"), (req, res) => studyPlanArchived(res));
+app.patch("/api/learning/study-plans/:planId", authenticate, requireRole("parent", "student", "teacher", "tutor"), (req, res) => studyPlanArchived(res));
+
+// A parent deletes every archived study-plan item of one linked child.
+app.delete("/api/learning/study-plans", authenticate, requireRole("parent"), async (req, res) => {
+  const learnerId = Number(req.query.learnerId);
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1 || !await canAccessFamilyLearner(req, learnerId)) {
+    return res.status(404).json({ error: "Choose one of your linked children." });
   }
-  const allowed = await pool.query(
-    `SELECT subjects FROM family_curriculum_selections
-     WHERE id=$1 AND tenant_id=$2`,
-    [existing.rows[0].curriculum_selection_id, req.user.tenant_id],
-  );
-  if (!allowed.rowCount || !Array.isArray(allowed.rows[0].subjects) || !allowed.rows[0].subjects.includes(plan.subject)) {
-    return res.status(400).json({ error: "Choose a subject from the syllabus linked to this study-plan item." });
-  }
-  const updated = await pool.query(
-    `UPDATE family_study_plans
-     SET title=$1,subject=$2,topic=$3,study_date=$4,duration_minutes=$5,notes=$6,status=$7,updated_by=$8,updated_at=NOW()
-     WHERE id=$9 AND tenant_id=$10
-     RETURNING id,title,subject,topic,study_date AS "studyDate",duration_minutes AS "durationMinutes",
-       notes,status,updated_at AS "updatedAt"`,
-    [plan.title, plan.subject, plan.topic, plan.studyDate, plan.durationMinutes, plan.notes, plan.status,
-      req.user.id, req.params.planId, req.user.tenant_id],
-  );
-  await audit(req, "family.study_plan.update", "family_study_plan", req.params.planId, {
-    learnerId: existing.rows[0].learner_id, status: plan.status,
-  });
-  await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, existing.rows[0].learner_id);
-  res.json({ plan: updated.rows[0] });
+  const removed = await pool.query("DELETE FROM family_study_plans WHERE learner_id=$1 AND tenant_id=$2", [learnerId, req.user.tenant_id]);
+  await audit(req, "family.study_plan.delete_all", "user", String(learnerId), { removed: removed.rowCount });
+  await broadcastFamilyStudyPlanUpdate(req.user.tenant_id, learnerId);
+  res.json({ deleted: removed.rowCount, message: removed.rowCount ? `${removed.rowCount} archived item${removed.rowCount === 1 ? "" : "s"} deleted.` : "There was nothing to delete." });
 });
 
 app.delete("/api/learning/study-plans/:planId", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {

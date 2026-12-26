@@ -1305,13 +1305,12 @@ export function renderHomeOperationsPage(route) {
 }
 
 
-function studyPlanRow(plan, subjects, learnerId) {
+// The shared study plan is archived: items are read-only and can be deleted.
+function studyPlanRow(plan, learnerId) {
   const looks = { completed: ["check", "green"], in_progress: ["play", "orange"] };
   const [iconName, tone] = looks[plan.status] ?? ["calendar", "blue"];
   const date = String(plan.studyDate).slice(0, 10);
   const day = new Date(`${date}T00:00:00`);
-  const planSubjects = Array.isArray(plan.selectionSubjects) ? plan.selectionSubjects : subjects;
-  const statuses = [["planned", "Planned"], ["in_progress", "In progress"], ["completed", "Completed"]];
   return `<article class="ep-item-card ep-plan-card">
     ${epRecord({
     title: plan.title,
@@ -1319,17 +1318,7 @@ function studyPlanRow(plan, subjects, learnerId) {
     iconName, tone, badge: plan.status.replaceAll("_", " "),
   })}
     ${plan.notes ? `<p class="ep-caption">${escapeHtml(plan.notes)}</p>` : ""}
-    <details class="ep-disclosure"><summary>Update this item</summary>
-      <form class="ep-form" data-form="family-study-plan-update" data-plan-id="${escapeHtml(plan.id)}" data-learner-id="${escapeHtml(learnerId)}"><div class="ep-fields">
-        <label class="ep-field"><span>Title</span><input name="title" maxlength="160" value="${escapeHtml(plan.title)}" required></label>
-        <label class="ep-field"><span>Subject</span><select name="subject" required>${planSubjects.map((subject) => `<option ${subject === plan.subject ? "selected" : ""}>${escapeHtml(subject)}</option>`).join("")}</select></label>
-        <label class="ep-field"><span>Topic</span><input name="topic" maxlength="240" value="${escapeHtml(plan.topic)}" required></label>
-        <label class="ep-field"><span>Study date</span><input name="studyDate" type="date" value="${escapeHtml(date)}" required></label>
-        <label class="ep-field"><span>Minutes</span><input name="durationMinutes" type="number" min="5" max="600" value="${escapeHtml(plan.durationMinutes)}" required></label>
-        <label class="ep-field"><span>Status</span><select name="status">${statuses.map(([value, label]) => `<option value="${value}" ${plan.status === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-        <label class="ep-field"><span>Notes</span><textarea name="notes" maxlength="2000" rows="2">${escapeHtml(plan.notes || "")}</textarea></label>
-      </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-secondary" type="button" data-action="delete-study-plan" data-plan-id="${escapeHtml(plan.id)}" data-learner-id="${escapeHtml(learnerId)}">Delete</button><button class="ep-button ep-button-primary" type="submit">Save changes</button></div></form>
-    </details>
+    <div class="ep-actions"><button class="ep-button ep-button-secondary" type="button" data-action="delete-study-plan" data-plan-id="${escapeHtml(plan.id)}" data-learner-id="${escapeHtml(learnerId)}">${icon("trash")} Delete</button></div>
   </article>`;
 }
 
@@ -1376,23 +1365,17 @@ export async function renderFamilyStudyPlanService() {
           ${epRecord({ title: "Subjects", detail: subjects.join(", ") || "None selected", iconName: "book-open", tone: "purple" })}
         </div>
         ${selection.syllabusUrl || isParent ? `<div class="ep-actions">${selection.syllabusUrl ? `<a class="ep-button ep-button-secondary" href="${escapeHtml(selection.syllabusUrl)}">${icon("download")} ${escapeHtml(selection.syllabusName || "Download syllabus")}</a>` : ""}${isParent ? '<a class="ep-button ep-button-secondary" href="#family-setup">Change curriculum</a>' : ""}</div>` : ""}`
-      : `<p class="ep-empty-line">${isStudent ? "Your parent or guardian has not chosen your board, grade and subjects yet. Shared plans start after that; you can still plan your own activities below." : "The parent or guardian needs to choose the learner's board, grade and subjects before shared plans can be created."}</p>${isParent ? '<a class="ep-button ep-button-primary" href="#family-setup">Choose a curriculum</a>' : ""}`}</div></section>`;
-    const createForm = selection ? `<section class="ep-panel">${panelHeader("Add to the study plan", "", "planning")}<div class="ep-card ep-panel-body">
-      <form class="ep-form" data-form="family-study-plan-create" data-learner-id="${escapeHtml(learnerId)}"><div class="ep-fields">
-        <label class="ep-field"><span>Plan title</span><input name="title" maxlength="160" required></label>
-        <label class="ep-field"><span>Subject</span><select name="subject" required><option value="">Choose a subject</option>${subjects.map((subject) => `<option>${escapeHtml(subject)}</option>`).join("")}</select></label>
-        <label class="ep-field"><span>Topic or goal</span><input name="topic" maxlength="240" required></label>
-        <label class="ep-field"><span>Study date</span><input name="studyDate" type="date" required></label>
-        <label class="ep-field"><span>Minutes</span><input name="durationMinutes" type="number" min="5" max="600" value="30" required></label>
-        <label class="ep-field"><span>Notes · optional</span><textarea name="notes" maxlength="2000" rows="2"></textarea></label>
-      </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">Add to plan</button></div></form></div></section>` : "";
+      : `<p class="ep-empty-line">${isStudent ? "Your parent or guardian has not chosen your board, grade and subjects yet. You can still plan your own activities below." : "The parent or guardian hasn't chosen the learner's board, grade and subjects yet."}</p>${isParent ? '<a class="ep-button ep-button-primary" href="#family-setup">Choose a curriculum</a>' : ""}`}</div></section>`;
     const completedPlans = plans.filter((plan) => plan.status === "completed").length;
     const planSummary = plans.length ? `<div class="ep-grid ep-stats">${epStat({ value: String(plans.length), label: "Planned items", iconName: "calendar-check", tone: "blue" })}${epStat({ value: `${completedPlans} of ${plans.length}`, label: "Completed", iconName: "circle-check", tone: "green" })}${epStat({ value: String(plans.filter((plan) => plan.status === "in_progress").length), label: "In progress", iconName: "play", tone: "orange" })}${epStat({ value: `${plans.filter((plan) => plan.status !== "completed").reduce((total, plan) => total + Number(plan.durationMinutes || 0), 0)} min`, label: "Study time still planned", iconName: "clock", tone: "purple" })}</div>` : "";
-    const planPanel = selection || plans.length ? `<section class="ep-panel">${panelHeader(`Shared study plan · ${plans.length} item${plans.length === 1 ? "" : "s"}`, "", "study plan")}<div class="ep-card ep-panel-body">${plans.length
-      ? `${epProgress(plans.filter((plan) => plan.status === "completed").length, plans.length, "Items completed")}<div class="ep-stack">${plans.map((plan) => studyPlanRow(plan, subjects, learnerId)).join("")}</div>`
-      : '<p class="ep-empty-line">Nothing is planned yet. Add the first item above.</p>'}</div></section>` : "";
-    show(epPage(`<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>The learner, linked parents and connected educators can all see and update the shared plan.</span></div>
-      ${learnerSelector}${planSummary}${createForm ? `<div class="ep-split ep-panel-grid ep-home-split">${createForm}${selectionPanel.replace('<section class="ep-panel">', '<aside class="ep-panel">').replace(/<\/section>$/, "</aside>")}</div>` : selectionPanel}${planPanel}${ownPlan ? renderLearningStudyPlan(ownPlan) : ""}`));
+    const newPlanLink = isParent ? "#teach-plan" : isStudent ? "" : "#teach-learner-plans";
+    const archiveNotice = `<div class="ep-notice ep-notice-line ep-tone-orange">${icon("folder-open")}<span>This study plan is archived. Nothing new can be added here; you can still read and delete old items.${newPlanLink ? ` New plans are made in <a href="${newPlanLink}">${isParent ? "Teach → Learning plan" : "Learner plans"}</a>, where each subject is planned by whoever teaches it.` : ""}</span></div>`;
+    const planPanel = plans.length ? `<section class="ep-panel">${panelHeader(`Archived study plan · ${plans.length} item${plans.length === 1 ? "" : "s"}`, "", "archived")}<div class="ep-card ep-panel-body">
+        ${isParent ? `<div class="ep-actions"><button class="ep-button ep-button-secondary" type="button" data-action="delete-all-study-plans" data-learner-id="${escapeHtml(learnerId)}">${icon("trash")} Delete all archived items</button></div>` : ""}
+        ${epProgress(completedPlans, plans.length, "Items completed")}<div class="ep-stack">${plans.map((plan) => studyPlanRow(plan, learnerId)).join("")}</div></div></section>`
+      : `<section class="ep-panel">${panelHeader("Archived study plan", "", "archived")}<div class="ep-card ep-panel-body"><p class="ep-empty-line">There are no archived items.</p></div></section>`;
+    show(epPage(`${archiveNotice}
+      ${learnerSelector}${planSummary}${selectionPanel}${planPanel}${ownPlan ? renderLearningStudyPlan(ownPlan) : ""}`));
   } catch (error) {
     show(learningServiceError(error.message));
   }
