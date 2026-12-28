@@ -38,6 +38,10 @@ const { registerPortalSearchRoutes } = require("./portal-search");
 const { searchPatterns, matchesSearch, sameSubject } = require("./search-text");
 const { registerHomeTeachingRoutes, setupHomeTeaching, homePermissionAllows } = require("./home-teaching-routes");
 const { registerExamPathwayRoutes, setupExamPathways, startExamPathwayReminders } = require("./exam-pathway-routes");
+const {
+  setupCommunities, registerCommunityRoutes, loadCommunityChat, communityHeader, listCommunityChats, notifyOfflineMembers,
+} = require("./community-routes");
+const { communitySendState } = require("./community");
 const { registerAcademyCourseRoutes, setupAcademyCourses } = require("./academy-course-routes");
 const { registerDocumentExportRoutes } = require("./document-export");
 const { normalizeAdminApplicationInput } = require("./admin-application-validation");
@@ -3589,6 +3593,8 @@ async function chatBlockState(conversation, viewerId) {
 // or student in it) or guardian (a parent reading their child's chat).
 async function loadChat(user, conversationId) {
   if (!isUuid(conversationId)) return null;
+  const community = await loadCommunityChat(pool, user, conversationId);
+  if (community) return community;
   const result = await pool.query(
     `SELECT c.*,t.name teacher_name,t.role teacher_role,f.name family_name,f.role family_role,
             (t.profile_photo_upload_id IS NOT NULL AND COALESCE(tp.is_published,false)) teacher_has_photo,
@@ -3621,6 +3627,22 @@ function chatAudience(conversation) {
   return [...new Set([conversation.teacher_id, conversation.family_id, ...(conversation.guardianIds || [])])];
 }
 
+// A community can have thousands of members, so only the ones who are online are looked up.
+async function communityBroadcast(conversation, event, { adminsOnly = false } = {}) {
+  const online = [...chatOnlineUsers()];
+  if (!online.length) return;
+  const members = await pool.query(
+    "SELECT user_id FROM conversation_members WHERE conversation_id=$1 AND removed_at IS NULL AND user_id=ANY($2::int[])",
+    [conversation.id, online],
+  );
+  const ids = new Set(members.rows.map((row) => row.user_id));
+  for (const [client, { user }] of clients) {
+    if (!ids.has(user.id) || client.readyState !== WebSocket.OPEN) continue;
+    if (adminsOnly && !["admin", "system"].includes(user.role)) continue;
+    client.send(JSON.stringify({ ...event, userId: user.id, conversationId: conversation.id, community: true }));
+  }
+}
+
 function chatBroadcast(conversation, event, except = null) {
   for (const userId of chatAudience(conversation)) {
     if (userId !== except) broadcast({ ...event, userId, conversationId: conversation.id });
@@ -3628,6 +3650,7 @@ function chatBroadcast(conversation, event, except = null) {
 }
 
 async function chatSendState(chat, user) {
+  if (chat.group) return communitySendState(chat.role === "admin");
   const { conversation, role } = chat;
   if (chat.readOnly) return { canSend: false, reason: "You are viewing your child's chat. Only your child and the teacher can write here." };
   const block = await chatBlockState(conversation, user.id);
@@ -3736,6 +3759,11 @@ async function insertChatMessage(chat, user, { kind = "text", body = "", uploadI
     await notifyFamily(conversation.family_id, "Message request accepted", `${user.name} accepted your message request and replied.`, conversation.id);
     broadcast({ type: "teacher-requests-updated", userId: user.id });
   }
+  if (chat.group) {
+    await communityBroadcast(conversation, { type: "chat-message", messageId: message.id, from: user.id });
+    await notifyOfflineMembers(pool, conversation, user.id, [...chatOnlineUsers()], chatPreview({ id: message.id, kind, body, meta })?.text);
+    return message;
+  }
   chatBroadcast(conversation, { type: "chat-message", messageId: message.id, from: user.id });
   const recipient = chat.role === "teacher" ? conversation.family_id : conversation.teacher_id;
   await notifyOfflineChatRecipient(conversation, recipient, user.name, chatPreview({ id: message.id, kind, body, meta })?.text);
@@ -3757,8 +3785,10 @@ async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
             CASE WHEN r.id IS NULL THEN NULL ELSE jsonb_build_object(
               'id',r.id,'senderId',r.sender_id,'senderName',rs.name,'kind',r.kind,
               'body',CASE WHEN r.deleted_at IS NULL THEN LEFT(r.body,200) ELSE '' END,'deleted',r.deleted_at IS NOT NULL) END "replyTo",
-            COALESCE((SELECT jsonb_agg(jsonb_build_object('emoji',x.emoji,'userId',x.user_id,'name',xu.name) ORDER BY x.created_at)
-              FROM message_reactions x JOIN users xu ON xu.id=x.user_id WHERE x.message_id=m.id),'[]'::jsonb) reactions,
+            CASE WHEN $6 THEN COALESCE((SELECT jsonb_agg(jsonb_build_object('emoji',g.emoji,'count',g.count,'mine',g.mine) ORDER BY g.count DESC,g.emoji)
+              FROM (SELECT emoji,COUNT(*)::int count,BOOL_OR(user_id=$3) mine FROM message_reactions WHERE message_id=m.id GROUP BY emoji) g),'[]'::jsonb)
+            ELSE COALESCE((SELECT jsonb_agg(jsonb_build_object('emoji',x.emoji,'userId',x.user_id,'name',xu.name) ORDER BY x.created_at)
+              FROM message_reactions x JOIN users xu ON xu.id=x.user_id WHERE x.message_id=m.id),'[]'::jsonb) END reactions,
             EXISTS (SELECT 1 FROM message_stars st WHERE st.message_id=m.id AND st.user_id=$3) starred
      FROM conversation_messages m
      JOIN users s ON s.id=m.sender_id
@@ -3769,11 +3799,13 @@ async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
        AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$3)
        AND ($4::timestamptz IS NULL OR m.created_at < $4)
      ORDER BY m.created_at DESC,m.id DESC LIMIT $5`,
-    [chat.conversation.id, member?.cleared_at || null, user.id, before, limit + 1],
+    [chat.conversation.id, member?.cleared_at || null, user.id, before, limit + 1, Boolean(chat.group)],
   );
   const hasMore = result.rows.length > limit;
   const messages = result.rows.slice(0, limit).reverse();
-  if (!chat.readOnly) {
+  if (chat.group) {
+    for (const message of messages) message.canDeleteForEveryone = chat.role === "admin" && !message.deletedAt;
+  } else if (!chat.readOnly) {
     const states = await pool.query(
       `SELECT user_id,last_read_at "lastReadAt",last_delivered_at "lastDeliveredAt" FROM conversation_members WHERE conversation_id=$1 AND user_id=$2`,
       [chat.conversation.id, chat.otherId],
@@ -3790,6 +3822,7 @@ async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
 }
 
 async function chatHeader(chat, user) {
+  if (chat.group) return communityHeader(pool, chat, user, chatPreview);
   const { conversation } = chat;
   const settings = await chatSettingsFor([user.id, chat.otherId]);
   const send = await chatSendState(chat, user);
@@ -3832,12 +3865,12 @@ async function chatHeader(chat, user) {
   };
 }
 
-app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const me = req.user.id;
   // Arriving messages count as delivered once the list loads.
   const delivered = await pool.query(
     `UPDATE conversation_members m SET last_delivered_at=NOW() FROM conversations c
-     WHERE c.id=m.conversation_id AND m.user_id=$1 AND c.last_message_at > COALESCE(m.last_delivered_at,'-infinity')
+     WHERE c.id=m.conversation_id AND c.kind='direct' AND m.user_id=$1 AND c.last_message_at > COALESCE(m.last_delivered_at,'-infinity')
      RETURNING c.id,c.teacher_id,c.family_id`,
     [me],
   );
@@ -3910,6 +3943,7 @@ app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", 
         muted: Boolean(row.mutedUntil && new Date(row.mutedUntil) > new Date()),
       };
     }),
+    communities: await listCommunityChats(pool, req.user, chatPreview),
     childChats: childChats.rows.map((row) => ({
       id: row.id,
       readOnly: true,
@@ -3922,14 +3956,14 @@ app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", 
   });
 });
 
-app.get("/api/chats/starred", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+app.get("/api/chats/starred", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const result = await pool.query(
     `SELECT m.id,m.conversation_id "conversationId",m.kind,m.body,m.created_at "createdAt",s.name "senderName",
-            CASE WHEN c.teacher_id=$1 THEN f.name ELSE t.name END "chatName"
+            CASE WHEN c.kind='group' THEN c.name WHEN c.teacher_id=$1 THEN f.name ELSE t.name END "chatName"
      FROM message_stars st JOIN conversation_messages m ON m.id=st.message_id
      JOIN conversations c ON c.id=m.conversation_id JOIN users s ON s.id=m.sender_id
-     JOIN users t ON t.id=c.teacher_id JOIN users f ON f.id=c.family_id
-     JOIN conversation_members me ON me.conversation_id=c.id AND me.user_id=$1
+     LEFT JOIN users t ON t.id=c.teacher_id LEFT JOIN users f ON f.id=c.family_id
+     JOIN conversation_members me ON me.conversation_id=c.id AND me.user_id=$1 AND me.removed_at IS NULL
      WHERE st.user_id=$1 AND m.deleted_at IS NULL
        AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$1)
      ORDER BY st.created_at DESC LIMIT 200`,
@@ -3938,7 +3972,7 @@ app.get("/api/chats/starred", authenticate, requireRole("parent", "student", "te
   res.json({ messages: result.rows.map((row) => ({ ...row, preview: chatPreview({ id: row.id, kind: row.kind, body: row.body })?.text })) });
 });
 
-app.get("/api/chats/:conversationId", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+app.get("/api/chats/:conversationId", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const chat = await loadChat(req.user, req.params.conversationId);
   if (!chat) return res.status(404).json({ error: "This chat is not available." });
   const before = req.query.before && !Number.isNaN(Date.parse(req.query.before)) ? new Date(req.query.before).toISOString() : null;
@@ -3950,13 +3984,13 @@ app.get("/api/chats/:conversationId", authenticate, requireRole("parent", "stude
        RETURNING 1`,
       [chat.conversation.id, req.user.id],
     );
-    if (marked.rowCount) broadcast({ type: "chat-receipt", userId: chat.otherId, conversationId: chat.conversation.id });
+    if (marked.rowCount && !chat.group) broadcast({ type: "chat-receipt", userId: chat.otherId, conversationId: chat.conversation.id });
   }
   res.set("Cache-Control", "no-store");
   res.json({ chat: header, ...page, reactions: chatReactions });
 });
 
-app.post("/api/chats/:conversationId/messages", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+app.post("/api/chats/:conversationId/messages", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const chat = await loadChat(req.user, req.params.conversationId);
   if (!chat) return res.status(404).json({ error: "This chat is not available." });
   const body = normalizeChatText(req.body?.body);
@@ -3996,7 +4030,7 @@ async function receiveChatFile(req, maxBytes) {
   return { storedName, storedPath, header, sizeBytes };
 }
 
-app.post("/api/chats/:conversationId/media", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+app.post("/api/chats/:conversationId/media", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const chat = await loadChat(req.user, req.params.conversationId);
   if (!chat) return res.status(404).json({ error: "This chat is not available." });
   const kind = String(req.headers["x-chat-kind"] || "");
@@ -4095,11 +4129,11 @@ async function loadChatMessage(user, messageId) {
   return { chat, message: found.rows[0] };
 }
 
-app.post("/api/chat-messages/:messageId/react", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+app.post("/api/chat-messages/:messageId/react", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const found = await loadChatMessage(req.user, req.params.messageId);
   if (!found || found.chat.readOnly || found.message.deleted_at) return res.status(404).json({ error: "Message not found." });
   const send = await chatSendState(found.chat, req.user);
-  if (!send.canSend || found.chat.conversation.status !== "accepted") return res.status(403).json({ error: send.reason || "You can react once the chat is accepted." });
+  if (!(send.canReact ?? send.canSend) || found.chat.conversation.status !== "accepted") return res.status(403).json({ error: send.reason || "You can react once the chat is accepted." });
   const emoji = String(req.body?.emoji || "");
   if (!emoji) {
     await pool.query("DELETE FROM message_reactions WHERE message_id=$1 AND user_id=$2", [found.message.id, req.user.id]);
@@ -4111,11 +4145,13 @@ app.post("/api/chat-messages/:messageId/react", authenticate, requireRole("paren
       [found.message.id, req.user.id, emoji],
     );
   }
-  chatBroadcast(found.chat.conversation, { type: "chat-updated" });
+  // Members see new counts when they open the chat; telling everyone about every reaction would flood a large community.
+  if (found.chat.group) await communityBroadcast(found.chat.conversation, { type: "chat-updated" }, { adminsOnly: true });
+  else chatBroadcast(found.chat.conversation, { type: "chat-updated" });
   res.json({ ok: true });
 });
 
-app.post("/api/chat-messages/:messageId/star", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+app.post("/api/chat-messages/:messageId/star", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const found = await loadChatMessage(req.user, req.params.messageId);
   if (!found || found.chat.readOnly) return res.status(404).json({ error: "Message not found." });
   if (req.body?.starred === false) await pool.query("DELETE FROM message_stars WHERE message_id=$1 AND user_id=$2", [found.message.id, req.user.id]);
@@ -4123,13 +4159,14 @@ app.post("/api/chat-messages/:messageId/star", authenticate, requireRole("parent
   res.json({ starred: req.body?.starred !== false, message: req.body?.starred === false ? "Unstarred." : "Message starred." });
 });
 
-app.post("/api/chat-messages/:messageId/delete", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+app.post("/api/chat-messages/:messageId/delete", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const found = await loadChatMessage(req.user, req.params.messageId);
   if (!found || found.chat.readOnly) return res.status(404).json({ error: "Message not found." });
   const { message, chat } = found;
   if (req.body?.scope === "everyone") {
     const shape = { senderId: message.sender_id, kind: message.kind, createdAt: message.created_at, deletedAt: message.deleted_at };
-    if (!canDeleteForEveryone(shape, req.user.id)) {
+    const allowed = chat.group ? chat.role === "admin" && !message.deleted_at : canDeleteForEveryone(shape, req.user.id);
+    if (!allowed) {
       return res.status(403).json({ error: "You can delete your own messages for everyone within 1 hour of sending them." });
     }
     await pool.query(
@@ -4143,14 +4180,15 @@ app.post("/api/chat-messages/:messageId/delete", authenticate, requireRole("pare
       : 0;
     if (message.upload_id && !reported) await deleteUnusedUpload(message.upload_id);
     await audit(req, "chat.message.delete_for_everyone", "conversation", chat.conversation.id, { messageId: message.id });
-    chatBroadcast(chat.conversation, { type: "chat-updated" });
+    if (chat.group) await communityBroadcast(chat.conversation, { type: "chat-updated" });
+    else chatBroadcast(chat.conversation, { type: "chat-updated" });
     return res.json({ message: "Deleted for everyone." });
   }
   await pool.query("INSERT INTO message_hidden(message_id,user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [message.id, req.user.id]);
   res.json({ message: "Deleted for you." });
 });
 
-app.patch("/api/chats/:conversationId", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+app.patch("/api/chats/:conversationId", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const chat = await loadChat(req.user, req.params.conversationId);
   if (!chat || chat.readOnly) return res.status(404).json({ error: "This chat is not available." });
   const sets = [];
@@ -4172,18 +4210,19 @@ app.patch("/api/chats/:conversationId", authenticate, requireRole("parent", "stu
   res.json({ message: labels[key] || "Saved." });
 });
 
-app.post("/api/chats/:conversationId/typing", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+app.post("/api/chats/:conversationId/typing", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const chat = await loadChat(req.user, req.params.conversationId);
   if (!chat || chat.readOnly) return res.status(404).json({ error: "This chat is not available." });
+  if (chat.group) return res.json({ ok: true });
   const block = await chatBlockState(chat.conversation, req.user.id);
   if (!block.blocked) chatBroadcast(chat.conversation, { type: "chat-typing", from: req.user.id, name: req.user.name.split(" ")[0] }, req.user.id);
   res.json({ ok: true });
 });
 
-app.post("/api/chats/delivered", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+app.post("/api/chats/delivered", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const delivered = await pool.query(
     `UPDATE conversation_members m SET last_delivered_at=NOW() FROM conversations c
-     WHERE c.id=m.conversation_id AND m.user_id=$1 AND c.last_message_at > COALESCE(m.last_delivered_at,'-infinity')
+     WHERE c.id=m.conversation_id AND c.kind='direct' AND m.user_id=$1 AND c.last_message_at > COALESCE(m.last_delivered_at,'-infinity')
      RETURNING c.id,c.teacher_id,c.family_id`,
     [req.user.id],
   );
@@ -4232,7 +4271,7 @@ async function chatPresenceChanged(userId, online) {
 
 app.post("/api/chats/:conversationId/block", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
   const chat = await loadChat(req.user, req.params.conversationId);
-  if (!chat) return res.status(404).json({ error: "This chat is not available." });
+  if (!chat || chat.group) return res.status(404).json({ error: "This chat is not available." });
   const target = chat.role === "teacher" ? chat.conversation.family_id : chat.conversation.teacher_id;
   if (req.body?.blocked === false) {
     await pool.query("DELETE FROM user_blocks WHERE blocker_id=$1 AND blocked_id=$2", [req.user.id, target]);
@@ -4253,7 +4292,7 @@ app.post("/api/chats/:conversationId/block", authenticate, requireRole("parent",
 
 app.post("/api/chats/:conversationId/report", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
   const chat = await loadChat(req.user, req.params.conversationId);
-  if (!chat) return res.status(404).json({ error: "This chat is not available." });
+  if (!chat || chat.group) return res.status(404).json({ error: "This chat is not available." });
   const reason = String(req.body?.reason || "");
   const details = String(req.body?.details || "").trim();
   const messageIds = Array.isArray(req.body?.messageIds) ? req.body.messageIds.filter(isUuid) : [];
@@ -12767,6 +12806,7 @@ registerLearningRoutes(app, {
 registerMaterialRoutes(app, { pool, authenticate, requireRole, audit, broadcast, rateLimit, uploadDirectory });
 registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerExamPathwayRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
+registerCommunityRoutes(app, { pool, authenticate, requireRole, audit, broadcast, communityBroadcast, chatPreview });
 registerAcademyCourseRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerDocumentExportRoutes(app, { authenticate, rateLimit });
 registerPortalSearchRoutes(app, { pool, authenticate, searchTeachers });
@@ -18790,6 +18830,7 @@ async function start() {
   await setupMaterials(pool);
   await setupHomeTeaching(pool);
   await setupExamPathways(pool);
+  await setupCommunities(pool);
   await setupAcademyCourses(pool);
   startExamPathwayReminders(pool, broadcast);
   const host = process.env.HOST || (isProduction ? "0.0.0.0" : "127.0.0.1");

@@ -5,6 +5,7 @@
 import { icon, escapeHtml, hasWords } from "../utils.js";
 import { currentApiUser } from "../session.js";
 import { epAvatar, epLoadingState } from "../components/ui-kit.js";
+import { refreshCommunityCard } from "../components/community-card.js";
 
 export const messagesRoutes = new Set(["messages"]);
 
@@ -68,7 +69,11 @@ function fileSize(bytes) {
   if (!bytes) return "";
   return bytes > 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
+function isAdmin() {
+  return ["admin", "system"].includes(currentApiUser()?.role);
+}
 function avatar(person, size = "") {
+  if (person.group) return `<span class="mc-avatar mc-avatar-group ${size}">${icon("megaphone")}</span>`;
   return person.photoUrl
     ? `<img class="mc-avatar ${size}" src="${escapeHtml(person.photoUrl)}" alt="">`
     : `<span class="mc-avatar ${size}">${epAvatar(person.name)}</span>`;
@@ -85,8 +90,8 @@ function tickMark(tick) {
 
 /* ---------- Chat list ---------- */
 
-function visibleChats() {
-  return (state.list?.chats || [])
+function visibleChats(chats = state.list?.chats) {
+  return (chats || [])
     .filter((chat) => (state.filter === "archived" ? chat.archived : !chat.archived))
     .filter((chat) => state.filter !== "unread" || chat.unread > 0)
     .filter((chat) => hasWords(`${chat.other.name} ${chat.lastMessage?.text || ""}`, state.q));
@@ -99,7 +104,7 @@ function chatRow(chat) {
     <span class="mc-row-avatar">${avatar(chat.other)}${chat.other.online ? '<i class="mc-online" aria-label="online"></i>' : ""}</span>
     <span class="mc-row-body">
       <span class="mc-row-top"><strong>${escapeHtml(chat.other.name)}</strong><time>${escapeHtml(listTime(chat.lastMessageAt))}</time></span>
-      <span class="mc-row-bottom"><span class="mc-row-text">${last?.mine ? "You: " : ""}${escapeHtml(last?.text || "No messages yet")}</span>
+      <span class="mc-row-bottom"><span class="mc-row-text">${last?.mine ? "You: " : chat.group && last ? `${escapeHtml(last.senderName || "Admin")}: ` : ""}${escapeHtml(last?.text || "No messages yet")}</span>
         ${status}${chat.muted ? `<span class="mc-row-icon" title="Muted">${icon("bell")}</span>` : ""}${chat.pinned ? '<span class="mc-row-icon" title="Pinned">📌</span>' : ""}${chat.unread ? `<span class="mc-unread" aria-label="${chat.unread} unread">${chat.unread}</span>` : ""}</span>
     </span>
   </button></li>`;
@@ -116,11 +121,15 @@ function renderList() {
       : '<p class="mc-empty-list">No starred messages. Use ★ Star on any message to keep it here.</p>';
   }
   const chats = visibleChats();
+  const communities = visibleChats(state.list.communities);
   const children = state.filter === "all"
     ? (state.list.childChats || []).filter((chat) => hasWords(`${chat.child} ${chat.other.name} ${chat.lastMessage?.text || ""}`, state.q)) : [];
   const empty = state.filter === "archived" ? "No archived chats." : state.filter === "unread" ? "No unread chats." : state.q ? "No chats match your search."
-    : "No chats yet. Message a teacher from their profile in Find teachers.";
-  return `${chats.length ? `<ul class="mc-rows">${chats.map(chatRow).join("")}</ul>` : children.length && state.q ? "" : `<p class="mc-empty-list">${escapeHtml(empty)}</p>`}
+    : ["parent", "student"].includes(currentApiUser()?.role) ? "No chats yet. Message a teacher from their profile in Find teachers." : "No chats yet.";
+  const groups = communities.length ? `<h3 class="mc-list-heading">${icon("megaphone")}Communities</h3><ul class="mc-rows">${communities.map(chatRow).join("")}</ul>` : "";
+  if (groups && (isAdmin() || (!chats.length && (state.filter !== "all" || state.q)))) return groups;
+  return `${groups}${groups ? `<h3 class="mc-list-heading">${icon("message")}Chats</h3>` : ""}
+    ${chats.length ? `<ul class="mc-rows">${chats.map(chatRow).join("")}</ul>` : children.length && state.q ? "" : `<p class="mc-empty-list">${escapeHtml(empty)}</p>`}
     ${children.length ? `<h3 class="mc-list-heading">${icon("shield")}Your children's chats <span>read only</span></h3>
       <ul class="mc-rows">${children.map((chat) => `<li><button type="button" class="mc-row ${chat.id === activeId() ? "is-active" : ""}" data-mc-open="${escapeHtml(chat.id)}">
         <span class="mc-row-avatar">${avatar(chat.other)}</span>
@@ -130,7 +139,7 @@ function renderList() {
 
 function renderSidebar() {
   const filters = [["all", "All"], ["unread", "Unread"], ["archived", "Archived"], ["starred", "Starred"]];
-  const unread = (state.list?.chats || []).filter((chat) => chat.unread && !chat.archived).length;
+  const unread = [...(state.list?.chats || []), ...(state.list?.communities || [])].filter((chat) => chat.unread && !chat.archived).length;
   return `<div class="mc-side-head"><h2>Chats</h2>
       <button type="button" class="mc-icon-button" data-mc-action="settings" aria-label="Privacy settings" title="Privacy settings">${icon("settings")}</button></div>
     <label class="mc-search"><span class="sr-only">Search chats</span>${icon("search")}<input type="search" data-mc-search value="${escapeHtml(state.q)}" placeholder="Search chats" maxlength="80"></label>
@@ -143,6 +152,7 @@ function renderSidebar() {
 function presenceLine() {
   if (state.typingUntil > Date.now()) return '<span class="mc-typing">typing…</span>';
   const chat = state.chat;
+  if (chat.group) return `${escapeHtml(chat.audienceLabel)} · ${chat.memberCount} ${chat.memberCount === 1 ? "member" : "members"}`;
   if (chat.readOnly) return "Read only · you can see this because you are the parent";
   const learners = chat.other.learners?.length ? `Parent of ${chat.other.learners.join(", ")}` : "";
   return escapeHtml(lastSeen(chat.other) || learners || (chat.other.role === "student" ? "Student" : chat.other.role === "parent" ? "Parent" : "Teacher"));
@@ -180,7 +190,7 @@ function renderMessage(message) {
   const showName = state.chat.readOnly || (!mine && message.senderId !== state.chat.other.id);
   const reactions = {};
   for (const reaction of message.reactions || []) (reactions[reaction.emoji] ||= []).push(reaction);
-  const chips = Object.entries(reactions).map(([emoji, list]) => `<button type="button" class="mc-reaction ${list.some((r) => r.userId === me()) ? "is-mine" : ""}" data-mc-react="${escapeHtml(message.id)}" data-emoji="${list.some((r) => r.userId === me()) ? "" : escapeHtml(emoji)}" title="${escapeHtml(list.map((r) => r.name).join(", "))}">${emoji}${list.length > 1 ? `<span>${list.length}</span>` : ""}</button>`).join("");
+  const chips = state.chat.group ? (message.reactions || []).map((item) => `<button type="button" class="mc-reaction ${item.mine ? "is-mine" : ""}" data-mc-react="${escapeHtml(message.id)}" data-emoji="${item.mine ? "" : escapeHtml(item.emoji)}" aria-label="${escapeHtml(item.emoji)} ${item.count}">${escapeHtml(item.emoji)}${item.count > 1 ? `<span>${item.count}</span>` : ""}</button>`).join("") : Object.entries(reactions).map(([emoji, list]) => `<button type="button" class="mc-reaction ${list.some((r) => r.userId === me()) ? "is-mine" : ""}" data-mc-react="${escapeHtml(message.id)}" data-emoji="${list.some((r) => r.userId === me()) ? "" : escapeHtml(emoji)}" title="${escapeHtml(list.map((r) => r.name).join(", "))}">${emoji}${list.length > 1 ? `<span>${list.length}</span>` : ""}</button>`).join("");
   const body = message.deletedAt
     ? `<p class="mc-deleted">🚫 ${mine ? "You deleted this message" : "This message was deleted"}</p>`
     : `${renderReply(message.replyTo)}${renderMedia(message)}${message.body ? `<p class="mc-text">${linkify(message.body)}</p>` : ""}`;
@@ -199,18 +209,19 @@ function renderMessage(message) {
 
 function renderMessageMenu(message) {
   const chat = state.chat;
-  const accepted = chat.status === "accepted" && chat.canSend;
+  const accepted = chat.status === "accepted" && (chat.canReact ?? chat.canSend);
   const items = [];
   if (!chat.readOnly) {
     if (accepted) items.push(`<div class="mc-react-row" role="group" aria-label="React">${state.reactions.map((emoji) => `<button type="button" data-mc-react="${escapeHtml(message.id)}" data-emoji="${escapeHtml(emoji)}" aria-label="React ${emoji}">${emoji}</button>`).join("")}</div>`);
     if (chat.canSend) items.push(`<button type="button" data-mc-msg-action="reply">${icon("arrow")}Reply</button>`);
     if (message.body) items.push(`<button type="button" data-mc-msg-action="copy">${icon("file")}Copy</button>`);
+    if (chat.isAdmin) items.push(`<button type="button" data-mc-msg-action="pin-message">📌 ${chat.pinnedMessage?.id === message.id ? "Unpin" : "Pin for everyone"}</button>`);
     items.push(`<button type="button" data-mc-msg-action="star">${message.starred ? "☆ Unstar" : "★ Star"}</button>`);
     if (message.hasMedia) items.push(`<a href="/api/chat-media/${encodeURIComponent(message.id)}?download=1">${icon("download")}Download</a>`);
     items.push(`<button type="button" data-mc-msg-action="delete-me">${icon("close")}Delete for me</button>`);
     if (message.canDeleteForEveryone) items.push(`<button type="button" data-mc-msg-action="delete-everyone" class="is-danger">${icon("close")}Delete for everyone</button>`);
   }
-  if (message.senderId !== me()) items.push(`<button type="button" data-mc-msg-action="report" class="is-danger">${icon("flag")}Report</button>`);
+  if (message.senderId !== me() && !chat.group) items.push(`<button type="button" data-mc-msg-action="report" class="is-danger">${icon("flag")}Report</button>`);
   return `<div class="mc-menu mc-msg-menu" role="menu" data-message-id="${escapeHtml(message.id)}">${items.join("")}</div>`;
 }
 
@@ -231,6 +242,7 @@ function renderThread() {
 
 function renderBanner() {
   const chat = state.chat;
+  if (chat.pinnedMessage) return `<button type="button" class="mc-banner mc-pinned" data-mc-jump="${escapeHtml(chat.pinnedMessage.id)}"><span aria-hidden="true">📌</span><span>${escapeHtml(chat.pinnedMessage.text)}</span></button>`;
   if (chat.readOnly) return `<div class="mc-banner">${icon("shield")}<span>You are viewing your child's chat with the teacher. You can report or block the teacher from the menu.</span></div>`;
   if (chat.status === "request") return `<div class="mc-banner mc-banner-warn">${icon("info")}<span>Message request · the teacher hasn't accepted yet. Text only${chat.messagesLeft !== undefined && chat.messagesLeft !== null ? ` · ${chat.messagesLeft} ${chat.messagesLeft === 1 ? "message" : "messages"} left until they reply` : ""}.</span></div>`;
   return "";
@@ -273,6 +285,7 @@ function renderComposer() {
 function renderChatMenu() {
   const chat = state.chat;
   const items = [];
+  if (chat.group) items.push(`<button type="button" data-mc-action="community-info">${icon("info")}Community info</button>`);
   if (chat.other.teacherId) items.push(`<button type="button" data-mc-action="view-profile">${icon("user-round")}View teacher profile</button>`);
   if (!chat.readOnly) {
     items.push(`<button type="button" data-mc-action="pin">📌 ${chat.pinned ? "Unpin chat" : "Pin chat"}</button>`);
@@ -282,6 +295,7 @@ function renderChatMenu() {
     items.push(`<button type="button" data-mc-action="archive">${icon("folder-open")}${chat.archived ? "Unarchive" : "Archive chat"}</button>`);
     items.push(`<button type="button" data-mc-action="clear">${icon("refresh")}Clear chat</button>`);
   }
+  if (chat.group) return `<div class="mc-menu mc-chat-menu" role="menu">${items.join("")}</div>`;
   items.push(`<button type="button" data-mc-action="report" class="is-danger">${icon("flag")}Report</button>`);
   items.push(chat.blockedByMe
     ? `<button type="button" data-mc-action="unblock">${icon("ban")}Unblock</button>`
@@ -290,6 +304,9 @@ function renderChatMenu() {
 }
 
 function renderMain() {
+  if (!state.chat && isAdmin()) {
+    return `<div class="mc-placeholder">${icon("megaphone")}<h2>Communities</h2><p>Choose a community to post a message. Everyone in it sees the message on their dashboard and in Messages.</p><p class="mc-placeholder-note">${icon("lock")}Only admins can post. Members can read and react.</p></div>`;
+  }
   if (!state.chat) {
     return `<div class="mc-placeholder">${icon("message")}<h2>Your messages</h2><p>Choose a chat to start. Messages between families and teachers stay inside EduPilot.</p><p class="mc-placeholder-note">${icon("shield")}Phone numbers and emails are never shared.</p></div>`;
   }
@@ -297,7 +314,7 @@ function renderMain() {
   return `<header class="mc-head">
       <button type="button" class="mc-icon-button mc-back" data-mc-action="back" aria-label="Back to chats">${icon("arrow")}</button>
       ${avatar(chat.other, "is-small")}
-      <div class="mc-head-copy"><strong>${escapeHtml(chat.other.name)}</strong><span id="mc-presence">${presenceLine()}</span></div>
+      ${chat.group ? `<button type="button" class="mc-head-copy mc-head-info" data-mc-action="community-info" title="Community info">` : '<div class="mc-head-copy">'}<strong>${escapeHtml(chat.other.name)}</strong><span id="mc-presence">${presenceLine()}</span>${chat.group ? "</button>" : "</div>"}
       <div class="mc-head-actions">
         ${chat.canCall ? `<button type="button" class="mc-icon-button" data-mc-call="audio" aria-label="Voice call" title="Voice call">${icon("headset")}</button>
           <button type="button" class="mc-icon-button" data-mc-call="video" aria-label="Video call" title="Video call">${icon("video")}</button>` : ""}
@@ -308,6 +325,55 @@ function renderMain() {
     ${renderBanner()}
     <ol class="mc-thread" id="mc-thread" aria-live="polite">${renderThread()}</ol>
     <footer class="mc-composer" id="mc-composer">${renderComposer()}</footer>`;
+}
+
+function renderMembers() {
+  const { members, hasMore } = state.modal;
+  if (!members) return '<p class="tc-muted">Loading members…</p>';
+  if (!members.length) return '<p class="tc-muted">No members found.</p>';
+  const roles = { student: "Student", parent: "Parent", teacher: "Teacher", tutor: "Tutor" };
+  return `<ul class="mc-member-list">${members.map((member) => `<li class="${member.removed ? "is-removed" : ""}">
+      <span class="mc-avatar is-small">${epAvatar(member.name)}</span>
+      <span class="mc-member-copy"><strong>${escapeHtml(member.name)}</strong><small>${member.isAdmin ? "Admin" : [member.role, member.secondaryRole].filter(Boolean).map((role) => roles[role] || role).join(" and ")} · ${escapeHtml(member.email)}</small></span>
+      ${member.isAdmin ? "" : `<button type="button" class="ep-button ep-button-secondary" data-mc-member="${member.id}" data-removed="${!member.removed}">${member.removed ? "Add back" : "Remove"}</button>`}
+    </li>`).join("")}</ul>
+    ${hasMore ? '<button type="button" class="ep-button ep-button-secondary" data-mc-action="more-members">Show more</button>' : ""}`;
+}
+
+function updateMembers() {
+  const list = document.querySelector("#mc-members");
+  if (list && state.modal?.type === "community") list.innerHTML = renderMembers();
+}
+
+let membersRequest = 0;
+async function loadMembers({ more = false } = {}) {
+  const modal = state.modal;
+  const request = ++membersRequest;
+  const offset = more ? modal.members.length : 0;
+  const data = await api(`/api/communities/${encodeURIComponent(modal.id)}/members?q=${encodeURIComponent(modal.q)}&offset=${offset}`);
+  if (state.modal !== modal || request !== membersRequest) return;
+  modal.members = more ? [...modal.members, ...data.members] : data.members;
+  modal.hasMore = data.hasMore;
+  updateMembers();
+}
+
+function communityInfo() {
+  const chat = state.chat;
+  const count = `${chat.memberCount} ${chat.memberCount === 1 ? "member" : "members"}`;
+  if (!chat.isAdmin) {
+    return `<div class="mc-modal-form"><h2>${icon("megaphone")}${escapeHtml(chat.other.name)}</h2>
+      ${chat.description ? `<p class="mc-community-about">${escapeHtml(chat.description)}</p>` : ""}
+      <p class="tc-muted">${escapeHtml(count)}. Only admins can send messages and see who is in this community.</p>
+      <div class="mc-modal-actions"><button type="button" class="ep-button ep-button-primary" data-mc-action="close-modal">Close</button></div></div>`;
+  }
+  return `<form data-mc-form="community" class="mc-modal-form"><h2>${icon("megaphone")}Community info</h2>
+      <label class="ep-field"><span>Name</span><input name="name" maxlength="60" required value="${escapeHtml(chat.other.name)}"></label>
+      <label class="ep-field"><span>Description</span><textarea name="description" rows="2" maxlength="500">${escapeHtml(chat.description)}</textarea></label>
+      <p class="mock-feedback" role="status"></p>
+      <div class="mc-modal-actions"><button type="button" class="ep-button ep-button-secondary" data-mc-action="close-modal">Close</button><button type="submit" class="ep-button ep-button-primary">Save</button></div>
+      <h3 class="mc-members-title">Members</h3>
+      <label class="mc-search"><span class="sr-only">Search members</span>${icon("search")}<input type="search" data-mc-member-search placeholder="Search by name or email" maxlength="80" value="${escapeHtml(state.modal.q)}"></label>
+      <div id="mc-members">${renderMembers()}</div></form>`;
 }
 
 function renderModal() {
@@ -329,6 +395,8 @@ function renderModal() {
       <label class="ft-toggle"><input type="checkbox" name="block" value="1" ${state.chat.blockedByMe ? "disabled" : ""}><span>Also block</span></label>
       <p class="mock-feedback" role="status"></p>
       <div class="mc-modal-actions"><button type="button" class="ep-button ep-button-secondary" data-mc-action="close-modal">Cancel</button><button type="submit" class="ep-button ep-button-danger">Send report</button></div></form>`;
+  } else if (modal.type === "community") {
+    content = communityInfo();
   } else if (modal.type === "image") {
     content = `<div class="mc-lightbox"><img src="/api/chat-media/${encodeURIComponent(modal.id)}" alt="Photo"><div class="mc-modal-actions"><a class="ep-button ep-button-secondary" href="/api/chat-media/${encodeURIComponent(modal.id)}?download=1">${icon("download")}Download</a><button type="button" class="ep-button ep-button-primary" data-mc-action="close-modal">Close</button></div></div>`;
   }
@@ -343,7 +411,9 @@ function shell() {
     <section class="mc-main" id="mc-main">${renderMain()}</section>
     <div id="mc-modal-root">${renderModal()}</div>
   </div>`;
-  document.querySelector("#app").innerHTML = window.appShared.renderShell(page, "Messages", "CHATS WITH TEACHERS AND FAMILIES");
+  document.querySelector("#app").innerHTML = isAdmin()
+    ? window.appShared.renderShell(page, "Community", "POST TO EVERYONE OR TO ONE GROUP")
+    : window.appShared.renderShell(page, "Messages", "CHATS WITH TEACHERS AND FAMILIES");
   scrollThreadToEnd();
 }
 
@@ -419,7 +489,7 @@ async function loadChat(id, { before = null } = {}) {
 
 export async function renderMessagesPage() {
   const user = currentApiUser();
-  if (!user || !["parent", "student", "teacher", "tutor"].includes(user.role)) {
+  if (!user || !["parent", "student", "teacher", "tutor", "admin", "system"].includes(user.role)) {
     document.querySelector("#app").innerHTML = window.appShared.renderShell('<section class="ep-card ep-message"><h2>Messages</h2><p>Messages are for parents, students, teachers and tutors.</p></section>', "Messages", "CHATS");
     return;
   }
@@ -800,6 +870,10 @@ export function handleMessagesRealtime(message) {
   const userId = Number(currentApiUser()?.id);
   if (!userId || Number(message.userId) !== userId) return;
   const isActive = state.chat && message.conversationId === state.chat.id && onMessages();
+  if (message.community && !onMessages()) {
+    if (document.querySelector("[data-community-card]")) void refreshCommunityCard();
+    return;
+  }
   switch (message.type) {
     case "chat-message":
       if (onMessages()) {
@@ -916,6 +990,12 @@ document.addEventListener("click", async (event) => {
   }
   const jump = event.target.closest("[data-mc-jump]");
   if (jump) {
+    const chatId = state.chat.id;
+    // A pinned message can be older than the part of the chat that is loaded.
+    while (!findMessage(jump.dataset.mcJump) && state.hasMore && state.chat?.id === chatId) {
+      await loadChat(chatId, { before: state.messages[0].createdAt });
+      updateMain({ keepComposer: true, keepScroll: "older" });
+    }
     const target = document.getElementById(`m-${jump.dataset.mcJump}`);
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -969,6 +1049,11 @@ document.addEventListener("click", async (event) => {
         const result = await api(`/api/chat-messages/${encodeURIComponent(id)}/star`, { method: "POST", body: JSON.stringify({ starred: !message.starred }) });
         toast(result.message);
         await refreshChat();
+      } else if (action === "pin-message") {
+        const messageId = state.chat.pinnedMessage?.id === id ? null : id;
+        const result = await api(`/api/communities/${encodeURIComponent(state.chat.id)}/pin`, { method: "POST", body: JSON.stringify({ messageId }) });
+        toast(result.message);
+        await refreshChat();
       } else if (action === "delete-me" || action === "delete-everyone") {
         const everyone = action === "delete-everyone";
         if (!window.confirm(everyone ? "Delete this message for everyone?" : "Delete this message for you? Others can still see it.")) {
@@ -999,6 +1084,24 @@ document.addEventListener("click", async (event) => {
       refreshListSoon();
     } catch (error) {
       toast(error.message);
+    }
+    return;
+  }
+  const member = event.target.closest("[data-mc-member]");
+  if (member) {
+    const removed = member.dataset.removed === "true";
+    const person = state.modal.members.find((item) => item.id === Number(member.dataset.mcMember));
+    if (removed && !window.confirm(`Remove ${person.name} from this community? They won't see its messages.`)) return;
+    member.disabled = true;
+    try {
+      const result = await api(`/api/communities/${encodeURIComponent(state.modal.id)}/members/${person.id}`, { method: "PATCH", body: JSON.stringify({ removed }) });
+      person.removed = removed;
+      toast(result.message);
+      updateMembers();
+      await refreshChat();
+    } catch (error) {
+      toast(error.message);
+      member.disabled = false;
     }
     return;
   }
@@ -1052,6 +1155,14 @@ document.addEventListener("click", async (event) => {
         await loadChat(chatId, { before: first.createdAt });
         updateMain({ keepComposer: true, keepScroll: "older" });
       }
+    } else if (action === "community-info") {
+      state.chatMenu = false;
+      state.modal = { type: "community", id: chatId, q: "", members: null, hasMore: false };
+      updateMain({ keepComposer: true, keepScroll: true });
+      updateModal();
+      if (state.chat.isAdmin) await loadMembers();
+    } else if (action === "more-members") {
+      await loadMembers({ more: true });
     } else if (action === "view-profile") {
       sessionStorage.setItem("edupilotViewTeacher", String(state.chat.other.teacherId));
       window.location.hash = "teacher-view";
@@ -1106,11 +1217,18 @@ document.addEventListener("change", (event) => {
   }
 });
 
+let memberSearchTimer = null;
 document.addEventListener("input", (event) => {
   if (event.target.matches("[data-mc-search]")) {
     state.q = event.target.value;
     const list = document.querySelector("#mc-list");
     if (list) list.innerHTML = renderList();
+    return;
+  }
+  if (event.target.matches("[data-mc-member-search]")) {
+    state.modal.q = event.target.value.trim();
+    clearTimeout(memberSearchTimer);
+    memberSearchTimer = setTimeout(() => void loadMembers().catch((error) => toast(error.message)), 250);
     return;
   }
   if (event.target.matches("#mc-input")) {
@@ -1157,6 +1275,13 @@ document.addEventListener("submit", async (event) => {
       state.modal = null;
       updateModal();
       if (state.chat) await refreshChat();
+    } else if (kind === "community") {
+      const result = await api(`/api/communities/${encodeURIComponent(state.modal.id)}`, { method: "PATCH", body: JSON.stringify({ name: form.name.value, description: form.description.value }) });
+      toast(result.message);
+      state.modal = null;
+      updateModal();
+      await refreshChat();
+      refreshListSoon();
     } else if (kind === "report") {
       const result = await api(`/api/chats/${encodeURIComponent(state.chat.id)}/report`, {
         method: "POST",

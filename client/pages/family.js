@@ -1,5 +1,6 @@
 import { icon, escapeHtml, classText } from "../utils.js";
 import { currentApiUser, currentApiUserId } from "../session.js";
+import { communityCardSlot } from "../components/community-card.js";
 import { learningServiceError, renderLearningStudyPlan } from "./student.js";
 import { studyPlanLessons } from "./lesson-plans.js";
 import { formatPublicPlanPrice, formatInvoiceStatus, invoiceStatusClass, publicPageData, editablePublicPageRoutes } from "./public.js";
@@ -362,6 +363,7 @@ export async function renderParentDashboardPage(route) {
         ${epStat({ value: `${activeGoals}`, label: "Active family goals", iconName: "target", tone: "purple" })}
         ${epStat({ value: `${allSessions.length}`, label: "Upcoming sessions and activities", iconName: "video", tone: "teal" })}
       </div>
+      ${communityCardSlot()}
       ${featureCards}
       <section class="ep-panel">${window.appShared.panelHeader("Linked learner accounts", '<a class="ep-pill-link" href="#family-setup">Manage learners ' + icon("arrow") + "</a>")}<div class="ep-card ep-panel-body"><div class="ep-grid ep-grid-2">${learnerRows || '<p class="ep-empty-line">No learners are linked to this parent account yet.</p>'}</div></div></section>
       <div class="ep-split ep-panel-grid">

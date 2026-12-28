@@ -1,5 +1,6 @@
 import { icon, escapeHtml } from "../utils.js";
 import { currentApiUser, currentApiUserId } from "../session.js";
+import { communityCardSlot } from "../components/community-card.js";
 import { registerDownload, downloadButton, block, chart } from "../components/document-download.js";
 import {
   epActionCard, epArt, epBadge, epEmptyState, epIconBadge, epLoadingState, epNotice, epPage, epProgress, epRecord, epStat,
@@ -753,6 +754,7 @@ function studentDashboard(courses, totals) {
   const rewards = window.appShared.isServerStudentRewardsEnabled() && window.appShared.getStudentRewardSnapshot();
   const nextLink = (href, label) => `<a class="ep-pill-link" href="${href}">${label} ${icon("arrow")}</a>`;
   return `${learningStats(totals)}
+    ${communityCardSlot()}
     <section class="ep-panel">${window.appShared.panelHeader("My courses", nextLink("#courses", "Course catalog"))}
       ${courses.length ? `<div class="ep-grid ep-grid-2 ep-course-grid">${courses.map((course) => learningCourseCard(course, true)).join("")}</div>`
     : epEmptyState({ title: "Start with a course", text: "Enroll in a free course to open its lessons and practice.", action: `<a class="ep-button ep-button-primary" href="#courses">Browse courses ${icon("arrow")}</a>` })}

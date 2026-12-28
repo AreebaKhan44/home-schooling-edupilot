@@ -14,6 +14,7 @@ export const iconPaths = {
   help: '<circle cx="12" cy="12" r="9"/><path d="M9.6 9a2.5 2.5 0 1 1 4.2 1.8c-1.2 1.1-1.8 1.4-1.8 3M12 17.5v.1"/>',
   search: '<circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/>',
   bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9ZM10 21h4"/>',
+  megaphone: '<path d="M3 10v4a2 2 0 0 0 2 2h1l9 4V4l-9 4H5a2 2 0 0 0-2 2Z"/><path d="M15 9.5a4 4 0 0 1 0 5M18.5 7a7.5 7.5 0 0 1 0 10M7 16l1 5"/>',
   chevron: '<path d="m8 10 4 4 4-4"/>',
   logout: '<path d="M10 17l5-5-5-5M15 12H3"/><path d="M12 3h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6"/>',
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',

@@ -2815,6 +2815,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Students", "graduation-cap", "people-students"], ["Curriculum settings", "settings", "curriculum-settings"],
       ["Lesson plans", "presentation", "lesson-plans"], ["Curriculum coverage", "chart", "curriculum-coverage"],
       ["My materials", "folder-open", "materials"], ["Family help requests", "help", "teach-help-admin"],
+      ["Community", "megaphone", "messages"],
     ],
     "Finance operations": [
       ["Invoices", "file", "invoices"], ["Refunds", "refresh", "refund-admin"],
@@ -2838,6 +2839,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Plans", "credit", "plan-admin"],
       ["Home School calendar and attendance", "calendar", "homeschool-admin"],
       ["Family help requests", "help", "teach-help-admin"],
+      ["Community", "megaphone", "messages"],
     ],
   };
   // A parent can turn the AI tutor off for their child (Teach → Home-school setup).

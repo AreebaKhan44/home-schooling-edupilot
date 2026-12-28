@@ -9,6 +9,7 @@
 // existing handlers in app.js and educator.js still process them.
 import { icon, escapeHtml } from "../utils.js";
 import { currentApiUser } from "../session.js";
+import { communityCardSlot } from "../components/community-card.js";
 import { epActionCard, epAvatar, epBadge, epEmptyState, epIconBadge, epPage, epStat } from "../components/ui-kit.js";
 
 export const teacherScreenRoutes = new Set([
@@ -159,6 +160,7 @@ async function dashboard(role) {
       ${epStat({ value: `${submitted.length}`, label: "Written work to review", iconName: "clipboard-check", tone: "orange" })}
       ${epStat({ value: `${attempts}`, label: "Assessment attempts to review", iconName: "clock", tone: "purple" })}
     </div>
+    ${communityCardSlot()}
     <section class="ep-panel">${window.appShared.panelHeader("Teaching actions", "", "actions")}
       <div class="ep-grid ep-grid-2 tp-actions">
         ${epActionCard({ title: "My learners", text: "Connected families and learners in your courses.", iconName: "users", tone: "teal", href: "#tutor-roster", linkLabel: "Open learners" })}

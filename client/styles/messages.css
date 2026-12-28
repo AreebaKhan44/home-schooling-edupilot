@@ -180,11 +180,15 @@
 .mc-cannot span { flex: 1; }
 
 /* ---- Modals ---- */
-.mc-modal { position: absolute; inset: 0; z-index: 40; display: grid; place-items: center; padding: 16px; background: rgba(11, 27, 46, .45); }
+/* The popup container must not take a grid row of its own, or the chat loses height. */
+#mc-modal-root { display: contents; }
+#mc-app .mc-modal { position: absolute; inset: 0; z-index: 40; display: grid; place-items: safe center; overflow-y: auto; padding: 16px; background: rgba(11, 27, 46, .45); }
 .mc-modal-form, .mc-lightbox { display: grid; width: min(440px, 100%); gap: 14px; padding: 22px; border-radius: 16px; background: #fff; box-shadow: 0 20px 50px rgba(0, 0, 0, .25); }
-.mc-modal-form h2 { display: flex; align-items: center; gap: 8px; margin: 0; color: #153354; font-size: 20px; }
+#mc-app .mc-modal-form h2 { display: flex; align-items: center; gap: 8px; margin: 0; color: #153354; font-size: 20px; }
 .mc-modal-form h2 .icon { width: 20px; height: 20px; }
 .mc-modal-form p { margin: 0; }
+#mc-app .mc-modal-form .ep-field { display: grid; gap: 6px; }
+#mc-app .mc-modal-form .ep-field :is(input, select, textarea) { width: 100%; padding: 10px 12px; border: 1px solid #cfdbea; border-radius: 10px; font: inherit; }
 .mc-modal-form .mock-feedback { color: #b42318; font-size: 13px; }
 .mc-modal-form .mock-feedback:empty { display: none; }
 .mc-modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
@@ -221,6 +225,38 @@
 .mc-call-btn.is-decline .icon { background: #e03b3b; }
 .mc-call-btn.is-accept .icon { background: #22a06b; }
 .mc-call-btn:focus-visible .icon { outline: 3px solid #9cc7f5; outline-offset: 2px; }
+
+/* ---- Communities ---- */
+.mc-avatar-group { background: #22a06b; color: #fff; }
+.mc-avatar-group .icon { width: 24px; height: 24px; }
+.mc-avatar-group.is-small .icon { width: 20px; height: 20px; }
+.mc-head-info { padding: 0; border: 0; background: none; font: inherit; text-align: left; cursor: pointer; }
+.mc-pinned { width: 100%; border: 0; border-bottom: 1px solid #e3eaf4; background: #fff; font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.mc-pinned span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-community-about { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+#mc-app .mc-members-title { margin: 8px 0 0; font-size: 16px; }
+.mc-modal-form .mc-search { margin: 0; }
+#mc-members { display: grid; gap: 10px; max-height: 260px; overflow-y: auto; }
+.mc-member-list { display: grid; margin: 0; padding: 0; list-style: none; }
+.mc-member-list li { display: flex; align-items: center; gap: 10px; padding: 8px 2px; border-bottom: 1px solid #eef2f7; }
+.mc-member-list .is-removed .mc-avatar, .mc-member-list .is-removed .mc-member-copy { opacity: .55; }
+.mc-member-copy { display: grid; flex: 1; min-width: 0; }
+.mc-member-copy strong, .mc-member-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-member-copy small { color: #5b6b82; }
+
+/* ---- Dashboard card ---- */
+.community-slot:empty { display: none; }
+.community-card { display: grid; gap: 8px; }
+.community-title { display: flex; align-items: center; gap: 8px; margin: 0; color: #153354; font-size: 18px; }
+.community-title .icon { width: 20px; height: 20px; color: #22a06b; }
+.community-list { display: grid; margin: 0; padding: 0; list-style: none; }
+.community-item { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid #eef2f7; }
+.community-top, .community-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.community-top strong { color: #153354; }
+.community-unread { padding: 1px 8px; border-radius: 10px; background: #22a06b; color: #fff; font-size: 11px; font-weight: 700; }
+.community-text { display: -webkit-box; margin: 0; overflow: hidden; color: #24374f; white-space: pre-line; overflow-wrap: anywhere; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.community-foot { justify-content: space-between; color: #5b6b82; font-size: 13px; }
+.community-open { border: 0; background: none; font: inherit; font-weight: 600; cursor: pointer; }
 
 /* ---- Small screens: one pane at a time ---- */
 @media (max-width: 860px) {
