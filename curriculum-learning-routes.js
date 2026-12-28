@@ -10,6 +10,7 @@ const {
   parseAiLearn, parseAiPractice, lessonTypes, defaultSteps, normalizeLessonPlan, lessonPlanSystemPrompt,
   lessonPlanContext, parseAiLessonPlan, planForFamily, reportPeriod,
 } = require("./curriculum-learning");
+const { homePermissionAllows } = require("./home-teaching-routes");
 
 const learningSchemaSql = `
   CREATE TABLE IF NOT EXISTS chapter_content (
@@ -59,9 +60,9 @@ const learningSchemaSql = `
     author_role TEXT NOT NULL,
     is_sample BOOLEAN NOT NULL DEFAULT false,
     status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','scheduled','taught','missed','cancelled')),
-    title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 160),
-    lesson_type TEXT NOT NULL CHECK (lesson_type IN ('live','self_study','home_activity','revision','test')),
-    duration_minutes INTEGER NOT NULL CHECK (duration_minutes BETWEEN 5 AND 240),
+    title TEXT NOT NULL,
+    lesson_type TEXT CHECK (lesson_type IN ('live','self_study','home_activity','revision','test')),
+    duration_minutes INTEGER CHECK (duration_minutes BETWEEN 5 AND 240),
     scheduled_at TIMESTAMPTZ,
     chapter_id UUID REFERENCES curriculum_chapters(id) ON DELETE SET NULL,
     topic_id UUID REFERENCES curriculum_topics(id) ON DELETE SET NULL,
@@ -82,6 +83,12 @@ const learningSchemaSql = `
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
   ALTER TABLE lesson_plans ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMPTZ;
+  -- Only the child and the title are needed to share a plan, and an unfinished draft may have no title yet.
+  ALTER TABLE lesson_plans ALTER COLUMN lesson_type DROP NOT NULL;
+  ALTER TABLE lesson_plans ALTER COLUMN duration_minutes DROP NOT NULL;
+  ALTER TABLE lesson_plans DROP CONSTRAINT IF EXISTS lesson_plans_title_check;
+  ALTER TABLE lesson_plans DROP CONSTRAINT IF EXISTS lesson_plans_title_length;
+  ALTER TABLE lesson_plans ADD CONSTRAINT lesson_plans_title_length CHECK (length(title) <= 160 AND (length(title) >= 1 OR (status IN ('draft','cancelled') AND NOT is_sample)));
   CREATE INDEX IF NOT EXISTS idx_lesson_plans_author ON lesson_plans(author_id, scheduled_at);
   CREATE INDEX IF NOT EXISTS idx_lesson_plans_status ON lesson_plans(status, scheduled_at);
   CREATE INDEX IF NOT EXISTS idx_lesson_plans_chapter ON lesson_plans(chapter_id);
@@ -327,7 +334,7 @@ function registerLearningRoutes(app, deps) {
       `SELECT p.*,u.name author_name FROM lesson_plans p
        JOIN lesson_plan_learners l ON l.plan_id=p.id AND l.learner_id=$1
        LEFT JOIN users u ON u.id=p.author_id
-       WHERE p.chapter_id=$2 AND p.status IN ('scheduled','taught','missed')
+       WHERE p.chapter_id=$2 AND p.author_role<>'student' AND p.status IN ('scheduled','taught','missed')
        ORDER BY p.scheduled_at DESC NULLS LAST LIMIT 20`,
       [learnerId, chapterId],
     );
@@ -623,12 +630,13 @@ function registerLearningRoutes(app, deps) {
   function planBasics(row) {
     const details = row.details || {};
     return {
-      id: row.id, title: row.title, status: row.status, lessonType: row.lesson_type, durationMinutes: row.duration_minutes,
-      scheduledAt: row.scheduled_at, chapterId: row.chapter_id, topicId: row.topic_id, subjectName: row.subject_name,
+      id: row.id, title: row.title || "Untitled lesson", untitled: !row.title, status: row.status, lessonType: row.lesson_type, durationMinutes: row.duration_minutes,
+      scheduledAt: row.scheduled_at, chapterId: row.chapter_id, topicId: row.topic_id, subjectId: details.subjectId || null, subjectName: row.subject_name,
       objectiveIds: row.objective_ids || [], customObjectives: details.customObjectives || [], materials: details.materials || [],
       steps: details.steps || [], support: details.support || { struggle: "", challenge: "" }, homework: details.homework || null,
       parentTip: details.parentTip || "", privateNotes: row.private_notes, checkContentId: row.check_content_id,
       batchId: row.batch_id, liveClassId: row.live_class_id, schoolworkItemId: row.schoolwork_item_id,
+      resumeSection: details.resumeSection || "", materialId: details.materialId || null,
       aiDrafted: row.ai_drafted, outcome: row.outcome, isSample: row.is_sample, copiedFrom: row.copied_from,
       author: { id: row.author_id, name: row.author_name || "", role: row.author_role },
       createdAt: row.created_at, updatedAt: row.updated_at,
@@ -655,13 +663,15 @@ function registerLearningRoutes(app, deps) {
       "SELECT class_id,user_id FROM live_class_attendance WHERE class_id=ANY($1::uuid[]) AND seconds_attended>0",
       [rows.map((row) => row.live_class_id).filter(Boolean)],
     )).rows;
-    const visibleLearners = req.user.role === "student" ? new Set([req.user.id]) : null;
+    // A shared plan can hold children of several families. Only its author sees them all; everyone else sees their own.
+    const visibleLearners = ["student", "parent", "teacher", "tutor"].includes(req.user.role) && rows.some((row) => row.author_id !== req.user.id)
+      ? new Set((await plannableLearners(req)).map((learner) => learner.id)) : null;
     return rows.map((row) => {
       const plan = planBasics(row);
       const chapter = chapters.rows.find((item) => item.id === row.chapter_id);
       plan.chapter = chapter ? chapterSummary(chapter) : null;
       plan.objectives = (row.objective_ids || []).map((id) => objectives.rows.find((item) => item.id === id)).filter(Boolean);
-      plan.learners = learners.rows.filter((item) => item.plan_id === row.id && (!visibleLearners || visibleLearners.has(item.learner_id)))
+      plan.learners = learners.rows.filter((item) => item.plan_id === row.id && (!visibleLearners || row.author_id === req.user.id || visibleLearners.has(item.learner_id)))
         .map((item) => ({
           id: item.learner_id, name: item.name, attendance: item.attendance,
           joinedLive: row.live_class_id ? joined.some((entry) => entry.class_id === row.live_class_id && entry.user_id === item.learner_id) : null,
@@ -693,12 +703,14 @@ function registerLearningRoutes(app, deps) {
   async function sweepMissed() {
     const missed = await pool.query(
       `UPDATE lesson_plans SET status='missed',updated_at=NOW()
-       WHERE status='scheduled' AND scheduled_at + ((duration_minutes + 120) * INTERVAL '1 minute') < NOW()
-       RETURNING id,author_id,title`,
+       WHERE status='scheduled' AND scheduled_at + ((COALESCE(duration_minutes,40) + 120) * INTERVAL '1 minute') < NOW()
+       RETURNING id,author_id,author_role,title`,
     );
     for (const plan of missed.rows) {
       if (!plan.author_id) continue;
-      await notify(pool, plan.author_id, "Lesson needs rescheduling", `"${plan.title}" wasn't marked as taught. Open Lesson plans to reschedule it or mark it as taught.`);
+      await notify(pool, plan.author_id, "Lesson needs rescheduling", plan.author_role === "student"
+        ? `"${plan.title}" wasn't marked as done. Open My lessons to choose a new time or mark it as done.`
+        : `"${plan.title}" wasn't marked as taught. Open Lesson plans to reschedule it or mark it as taught.`);
       broadcast({ type: "lesson-plans-updated", userId: plan.author_id });
     }
     if (missed.rowCount) await pool.query("UPDATE lesson_plans SET missed_notified_at=NOW() WHERE id=ANY($1::uuid[])", [missed.rows.map((row) => row.id)]);
@@ -719,8 +731,15 @@ function registerLearningRoutes(app, deps) {
   const sweepTimer = setInterval(() => sweepMissed().catch((error) => console.error("Missed-lesson check failed:", error.message)), 10 * 60 * 1000);
   sweepTimer.unref?.();
 
-  // Learners the signed-in person may plan for.
+  // Learners the signed-in person may plan for. A student plans only for themselves.
   async function plannableLearners(req) {
+    if (req.user.role === "student") {
+      return (await pool.query(
+        `SELECT u.id,u.name,fa.profile->'academicProfile' academic FROM users u
+         LEFT JOIN family_account_applications fa ON fa.user_id=u.id AND fa.role='student' WHERE u.id=$1`,
+        [req.user.id],
+      )).rows;
+    }
     if (req.user.role === "parent") {
       return (await pool.query(
         `SELECT u.id,u.name,fa.profile->'academicProfile' academic FROM family_links f JOIN users u ON u.id=f.learner_id
@@ -749,7 +768,17 @@ function registerLearningRoutes(app, deps) {
     };
   };
 
-  app.get("/api/lesson-plans/options", authenticate, requireRole("teacher", "tutor", "parent", "system"), async (req, res) => {
+  const planAuthors = ["teacher", "tutor", "parent", "student", "system"];
+
+  // A parent can turn off "Child can create lesson plans" (Home-school setup, Permissions).
+  const canCreatePlans = async (req) => planAuthors.includes(req.user.role)
+    && (req.user.role !== "student" || homePermissionAllows(pool, req.user.id, "lessonPlans"));
+  const planAuthor = [authenticate, requireRole(...planAuthors), async (req, res, next) => {
+    if (await canCreatePlans(req)) return next();
+    return res.status(403).json({ error: req.user.role === "student" ? "Your parent has turned off making lesson plans." : "You can't make lesson plans." });
+  }];
+
+  app.get("/api/lesson-plans/options", ...planAuthor, async (req, res) => {
     const learners = (await plannableLearners(req)).map(learnerOption);
     const subjectIds = [...new Set(learners.flatMap((learner) => learner.subjectIds))].filter(isUuid);
     const [subjects, batches, liveClasses] = await Promise.all([
@@ -782,7 +811,7 @@ function registerLearningRoutes(app, deps) {
   });
 
   // Chapters of a subject, with objectives and Practice quizzes, for the plan form.
-  app.get("/api/lesson-plans/chapters", authenticate, requireRole("teacher", "tutor", "parent", "system"), async (req, res) => {
+  app.get("/api/lesson-plans/chapters", ...planAuthor, async (req, res) => {
     if (!isUuid(req.query.subjectId)) return bad(res, "Choose a subject.");
     const books = (await pool.query(
       "SELECT id,title,medium FROM curriculum_books WHERE subject_id=$1 AND status='approved' ORDER BY array_position(ARRAY['English','Urdu','Sindhi',''],medium),title",
@@ -812,7 +841,14 @@ function registerLearningRoutes(app, deps) {
   });
 
   // Checks the learners, chapter, objectives, quiz, batch and live class against what this person may use.
-  async function checkPlanLinks(req, plan) {
+  async function checkPlanLinks(req, plan, { draft = false } = {}) {
+    // A student's plan is for themselves, without the parts a teacher or parent sets.
+    if (req.user.role === "student") {
+      Object.assign(plan, {
+        learnerIds: [req.user.id], batchId: null, liveClassId: null, homework: null, parentTip: "", privateNotes: "",
+        support: { struggle: "", challenge: "" }, aiDrafted: false,
+      });
+    }
     let learnerIds = plan.learnerIds;
     if (req.user.role === "system") {
       if (learnerIds.length || plan.batchId || plan.liveClassId) return { error: "Sample plans don't have learners." };
@@ -826,6 +862,7 @@ function registerLearningRoutes(app, deps) {
         learnerIds = [...new Set([...learnerIds, ...batch.rows[0].ids])];
       }
       const allowed = new Set((await plannableLearners(req)).map((row) => row.id));
+      if (draft) learnerIds = learnerIds.filter((id) => allowed.has(id));
       if (learnerIds.some((id) => !allowed.has(id))) return { error: "You can only plan for your own children or connected learners." };
     }
     if (plan.chapterId) {
@@ -838,10 +875,14 @@ function registerLearningRoutes(app, deps) {
         return { error: "That Practice quiz isn't part of this chapter." };
       }
       plan.subjectName = row.subject_name;
+      plan.subjectId = row.subject_id;
     } else if (plan.objectiveIds.length || plan.topicId || plan.checkContentId) {
       return { error: "Choose the chapter first." };
-    } else if (!plan.subjectName) {
-      return { error: "Choose a chapter, or type the subject." };
+    } else if (plan.subjectId) {
+      // A library subject without a chapter still names the subject.
+      const subject = (await pool.query("SELECT name FROM curriculum_subjects WHERE id=$1 AND status='approved'", [plan.subjectId])).rows[0];
+      if (subject) plan.subjectName = subject.name;
+      else plan.subjectId = null;
     }
     if (plan.liveClassId && !(await pool.query("SELECT 1 FROM live_classes WHERE id=$1 AND teacher_id=$2", [plan.liveClassId, req.user.id])).rowCount) {
       return { error: "That live class isn't yours." };
@@ -851,7 +892,8 @@ function registerLearningRoutes(app, deps) {
 
   const planDetails = (plan) => JSON.stringify({
     customObjectives: plan.customObjectives, materials: plan.materials, steps: plan.steps, support: plan.support,
-    homework: plan.homework, parentTip: plan.parentTip,
+    homework: plan.homework, parentTip: plan.parentTip, subjectId: plan.subjectId || null,
+    ...(plan.resumeSection ? { resumeSection: plan.resumeSection } : {}), ...(plan.materialId ? { materialId: plan.materialId } : {}),
   });
 
   async function saveLearners(db, planId, learnerIds) {
@@ -876,8 +918,10 @@ function registerLearningRoutes(app, deps) {
   // Homework from a plan goes into Schoolwork, under the author's "Lesson plan homework" course.
   async function syncHomework(db, req, planId, plan, learnerIds, scheduledAt) {
     const row = (await db.query("SELECT schoolwork_item_id FROM lesson_plans WHERE id=$1", [planId])).rows[0];
-    if (!plan.homework || !learnerIds.length || !scheduledAt) return;
-    const due = plan.homework.dueAt || new Date(new Date(scheduledAt).getTime() + 3 * 86400000).toISOString();
+    if (!plan.homework || !learnerIds.length) return;
+    // Schoolwork needs a due date: the one set, or 3 days after the lesson. Without either it waits for a date.
+    const due = plan.homework.dueAt || (scheduledAt ? new Date(new Date(scheduledAt).getTime() + 3 * 86400000).toISOString() : null);
+    if (!due) return;
     const description = `${plan.homework.details || ""}\n\nFrom the lesson "${plan.title}".`.trim();
     let itemId = row?.schoolwork_item_id;
     if (itemId) {
@@ -926,6 +970,15 @@ function registerLearningRoutes(app, deps) {
          ORDER BY p.scheduled_at DESC NULLS LAST,p.created_at DESC LIMIT 300`,
         [learner.id, req.user.id, from, to],
       )).rows;
+    } else if (view === "children") {
+      // Plans students made for themselves, for their parent and connected teachers.
+      if (!["parent", "teacher", "tutor"].includes(req.user.role)) return res.status(403).json({ error: "For parents and teachers only." });
+      rows = (await pool.query(
+        `SELECT p.*,u.name author_name FROM lesson_plans p JOIN users u ON u.id=p.author_id
+         WHERE p.author_role='student' AND p.author_id=ANY($1::int[]) AND p.status IN ('scheduled','taught','missed')
+         ORDER BY p.scheduled_at DESC NULLS FIRST,p.updated_at DESC LIMIT 300`,
+        [(await plannableLearners(req)).map((row) => row.id)],
+      )).rows;
     } else if (view === "academy") {
       if (!["admin", "system"].includes(req.user.role)) return res.status(403).json({ error: "Admins only." });
       rows = (await pool.query(
@@ -944,27 +997,30 @@ function registerLearningRoutes(app, deps) {
       )).rows;
     }
     noStore(res);
-    res.json({ plans: await planViews(rows, req) });
+    res.json({ plans: await planViews(rows, req), canPlan: await canCreatePlans(req) });
   });
 
   app.get("/api/lesson-plans/:id", authenticate, async (req, res) => {
     const row = await planRow(req.params.id);
     if (!row || !await canViewPlan(req, row)) return res.status(404).json({ error: "Lesson plan not found." });
     const [plan] = await planViews([row], req);
+    // A draft linked to a file under review is read by its reviewers, so it isn't saved while typing.
+    if (row.author_id === req.user.id) {
+      plan.inReview = (await pool.query("SELECT 1 FROM learning_materials WHERE plan_id=$1", [row.id])).rowCount > 0;
+    }
     noStore(res);
-    res.json({ plan });
+    res.json({ plan, canPlan: await canCreatePlans(req) });
   });
 
-  const planAuthors = ["teacher", "tutor", "parent", "system"];
-
-  app.post("/api/lesson-plans", authenticate, requireRole(...planAuthors), async (req, res) => {
-    if (!planAuthors.includes(req.user.role)) return res.status(403).json({ error: "Only teachers, tutors, parents and the Super Admin make lesson plans." });
-    const checked = normalizeLessonPlan(req.body);
+  // draft: true saves an unfinished plan (it saves itself while someone types). Sample plans are public at once, so they never do.
+  app.post("/api/lesson-plans", ...planAuthor, async (req, res) => {
+    const sample = req.user.role === "system";
+    const draft = req.body?.draft === true && !sample;
+    const checked = normalizeLessonPlan(req.body, { draft });
     if (checked.error) return bad(res, checked.error);
     const plan = checked.plan;
-    const links = await checkPlanLinks(req, plan);
+    const links = await checkPlanLinks(req, plan, { draft });
     if (links.error) return bad(res, links.error);
-    const sample = req.user.role === "system";
     const saved = await pool.query(
       `INSERT INTO lesson_plans(tenant_id,author_id,author_role,is_sample,title,lesson_type,duration_minutes,scheduled_at,chapter_id,topic_id,
          subject_name,objective_ids,details,private_notes,check_content_id,batch_id,live_class_id,ai_drafted,copied_from)
@@ -979,27 +1035,34 @@ function registerLearningRoutes(app, deps) {
     res.status(201).json({ id: saved.rows[0].id, message: sample ? "Sample plan saved." : "Lesson plan saved as a draft." });
   });
 
-  app.put("/api/lesson-plans/:id", authenticate, async (req, res) => {
+  app.put("/api/lesson-plans/:id", ...planAuthor, async (req, res) => {
     const row = await planRow(req.params.id);
     if (!row || row.author_id !== req.user.id) return res.status(404).json({ error: "Lesson plan not found." });
     if (["taught", "cancelled"].includes(row.status)) return res.status(409).json({ error: "This lesson is finished, so it can't be changed. Copy it instead." });
-    const checked = normalizeLessonPlan(req.body);
+    const draft = req.body?.draft === true && !row.is_sample;
+    if (draft && row.status !== "draft") return res.status(409).json({ error: "This lesson is already shared. Press Save changes to update it." });
+    const checked = normalizeLessonPlan(req.body, { draft });
     if (checked.error) return bad(res, checked.error);
     const plan = checked.plan;
-    const links = await checkPlanLinks(req, plan);
+    const links = await checkPlanLinks(req, plan, { draft });
     if (links.error) return bad(res, links.error);
-    if (row.status !== "draft" && (!plan.scheduledAt || !links.learnerIds.length)) return bad(res, "A scheduled lesson needs a date and at least one learner.");
+    if (row.status !== "draft" && !links.learnerIds.length) return bad(res, "A shared lesson needs at least one child.");
+    const before = (await pool.query("SELECT learner_id FROM lesson_plan_learners WHERE plan_id=$1", [row.id])).rows.map((item) => item.learner_id);
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      await client.query(
+      const saved = await client.query(
         `UPDATE lesson_plans SET title=$1,lesson_type=$2,duration_minutes=$3,scheduled_at=$4,chapter_id=$5,topic_id=$6,subject_name=$7,
            objective_ids=$8,details=$9,private_notes=$10,check_content_id=$11,batch_id=$12,live_class_id=$13,
-           ai_drafted=ai_drafted OR $14,reminded_at=CASE WHEN scheduled_at IS DISTINCT FROM $4::timestamptz THEN NULL ELSE reminded_at END,status=CASE WHEN status='missed' AND $4::timestamptz > NOW() THEN 'scheduled' ELSE status END,updated_at=NOW()
-         WHERE id=$15`,
+           ai_drafted=ai_drafted OR $14,reminded_at=CASE WHEN scheduled_at IS DISTINCT FROM $4::timestamptz THEN NULL ELSE reminded_at END,status=CASE WHEN status='missed' AND ($4::timestamptz IS NULL OR $4::timestamptz > NOW()) THEN 'scheduled' ELSE status END,updated_at=NOW()
+         WHERE id=$15 AND (NOT $16 OR status='draft')`,
         [plan.title, plan.lessonType, plan.durationMinutes, plan.scheduledAt, plan.chapterId, plan.topicId, plan.subjectName || "",
-          plan.objectiveIds, planDetails(plan), plan.privateNotes, plan.checkContentId, plan.batchId, plan.liveClassId, plan.aiDrafted, row.id],
+          plan.objectiveIds, planDetails(plan), plan.privateNotes, plan.checkContentId, plan.batchId, plan.liveClassId, plan.aiDrafted, row.id, draft],
       );
+      if (!saved.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "This lesson is already shared. Press Save changes to update it." });
+      }
       await saveLearners(client, row.id, links.learnerIds);
       if (row.status !== "draft") await syncHomework(client, req, row.id, plan, links.learnerIds, plan.scheduledAt);
       await client.query("COMMIT");
@@ -1009,25 +1072,70 @@ function registerLearningRoutes(app, deps) {
     } finally {
       client.release();
     }
-    await audit(req, "lesson_plan.update", "lesson_plan", row.id);
+    if (!draft) await audit(req, "lesson_plan.update", "lesson_plan", row.id);
+    if (row.status !== "draft") {
+      // One plan for every child on it: each family sees the edit, and a child added now is told about the lesson.
+      const added = links.learnerIds.filter((id) => !before.includes(id));
+      await tellFamilies(req, { title: plan.title, scheduledAt: plan.scheduledAt }, added);
+      await refreshFamilies(req, [...new Set([...before, ...links.learnerIds])]);
+    }
     broadcast({ type: "lesson-plans-updated", userId: req.user.id });
-    res.json({ message: "Lesson plan saved." });
+    res.json({ message: row.status === "draft" ? "Lesson plan saved." : `Saved for ${links.learnerIds.length === 1 ? "the child" : `all ${links.learnerIds.length} children`} on this lesson.` });
   });
 
-  app.post("/api/lesson-plans/:id/schedule", authenticate, async (req, res) => {
+  // Tells the children and their parents about a lesson that was just shared with them.
+  async function tellFamilies(req, plan, learnerIds) {
+    const byStudent = req.user.role === "student";
+    const when = plan.scheduledAt ? whenText(plan.scheduledAt) : "No date yet";
+    const message = `${plan.title} · ${when}${["parent", "student"].includes(req.user.role) ? "" : ` · with ${req.user.name}`}`;
+    const told = new Set([req.user.id]);
+    for (const member of await familyOf(learnerIds)) {
+      const guardianKey = `${member.guardian_id}:${member.learner_id}`;
+      if (member.guardian_id && member.guardian_id !== req.user.id && !told.has(guardianKey)) {
+        told.add(guardianKey);
+        await notify(pool, member.guardian_id, byStudent ? `${member.learner_name} planned a lesson` : `New lesson for ${member.learner_name}`, message);
+      }
+      if (!told.has(member.learner_id)) {
+        told.add(member.learner_id);
+        await notify(pool, member.learner_id, "New lesson planned", message);
+      }
+    }
+  }
+
+  // Open screens of the children, their parents and (for a student's own plan) their teachers load the plan again.
+  async function refreshFamilies(req, learnerIds) {
+    const userIds = new Set((await familyOf(learnerIds)).flatMap((member) => [member.guardian_id, member.learner_id]));
+    if (req.user.role === "student") {
+      const teachers = await pool.query("SELECT teacher_id FROM educator_connection_requests WHERE learner_id=$1 AND status='accepted'", [req.user.id]);
+      for (const row of teachers.rows) userIds.add(row.teacher_id);
+    }
+    for (const userId of userIds) if (userId && userId !== req.user.id) broadcast({ type: "lesson-plans-updated", userId });
+  }
+
+  // Shares a plan with its children, with or without a date. Only a title and one child are needed.
+  app.post("/api/lesson-plans/:id/schedule", ...planAuthor, async (req, res) => {
     const row = await planRow(req.params.id);
     if (!row || row.author_id !== req.user.id || row.is_sample) return res.status(404).json({ error: "Lesson plan not found." });
-    if (!["draft", "scheduled", "missed"].includes(row.status)) return res.status(409).json({ error: "This lesson can't be scheduled now." });
-    const when = req.body?.scheduledAt ? new Date(req.body.scheduledAt) : row.scheduled_at ? new Date(row.scheduled_at) : null;
-    if (!when || Number.isNaN(when.getTime())) return bad(res, "Choose the date and time of the lesson.");
+    if (!["draft", "scheduled", "missed"].includes(row.status)) return res.status(409).json({ error: "This lesson can't be shared now." });
+    if (!row.title) return bad(res, "Give the lesson a title before sharing it.");
+    const asked = req.body?.scheduledAt === undefined ? row.scheduled_at : req.body.scheduledAt;
+    const when = asked ? new Date(asked) : null;
+    if (when && Number.isNaN(when.getTime())) return bad(res, "Choose a valid date and time.");
+    const scheduledAt = when ? when.toISOString() : null;
     const learnerIds = (await pool.query("SELECT learner_id FROM lesson_plan_learners WHERE plan_id=$1", [row.id])).rows.map((item) => item.learner_id);
-    if (!learnerIds.length) return bad(res, "Choose at least one learner before scheduling.");
+    if (!learnerIds.length) return bad(res, "Choose at least one child before sharing.");
+    const allowed = new Set((await plannableLearners(req)).map((learner) => learner.id));
+    if (learnerIds.some((id) => !allowed.has(id))) return bad(res, "A child on this plan is no longer connected to you. Edit the plan and choose the children again.");
     const plan = planBasics(row);
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      await client.query("UPDATE lesson_plans SET status='scheduled',scheduled_at=$1,missed_notified_at=NULL,reminded_at=NULL,updated_at=NOW() WHERE id=$2", [when.toISOString(), row.id]);
-      await syncHomework(client, req, row.id, plan, learnerIds, when.toISOString());
+      await client.query(
+        `UPDATE lesson_plans SET status='scheduled',scheduled_at=$1,missed_notified_at=NULL,reminded_at=NULL,
+           details=details - 'resumeSection' - 'materialId',updated_at=NOW() WHERE id=$2`,
+        [scheduledAt, row.id],
+      );
+      await syncHomework(client, req, row.id, plan, learnerIds, scheduledAt);
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK");
@@ -1035,30 +1143,29 @@ function registerLearningRoutes(app, deps) {
     } finally {
       client.release();
     }
-    const family = await familyOf(learnerIds);
-    const told = new Set();
-    for (const member of family) {
-      const message = `${row.title} · ${whenText(when)}${req.user.role === "parent" ? "" : ` · with ${req.user.name}`}`;
-      if (member.guardian_id && member.guardian_id !== req.user.id && !told.has(member.guardian_id)) {
-        told.add(member.guardian_id);
-        await notify(pool, member.guardian_id, `New lesson for ${member.learner_name}`, message);
-        broadcast({ type: "lesson-plans-updated", userId: member.guardian_id });
-      }
-      if (!told.has(member.learner_id)) {
-        told.add(member.learner_id);
-        await notify(pool, member.learner_id, "New lesson planned", message);
-        broadcast({ type: "lesson-plans-updated", userId: member.learner_id });
-      }
-    }
-    await audit(req, "lesson_plan.schedule", "lesson_plan", row.id, { scheduledAt: when.toISOString(), learners: learnerIds.length });
+    await tellFamilies(req, { title: row.title, scheduledAt }, learnerIds);
+    await refreshFamilies(req, learnerIds);
+    await audit(req, "lesson_plan.schedule", "lesson_plan", row.id, { scheduledAt, learners: learnerIds.length });
     broadcast({ type: "lesson-plans-updated", userId: req.user.id });
-    res.json({ message: `Scheduled for ${whenText(when)}. Families were told.` });
+    const who = req.user.role === "student" ? "Your parent was told." : "Families were told.";
+    res.json({ message: scheduledAt ? `Scheduled for ${whenText(scheduledAt)}. ${who}` : `Shared without a date. ${who}` });
   });
 
   app.post("/api/lesson-plans/:id/taught", authenticate, async (req, res) => {
     const row = await planRow(req.params.id);
     if (!row || row.author_id !== req.user.id || row.is_sample) return res.status(404).json({ error: "Lesson plan not found." });
-    if (!["scheduled", "missed"].includes(row.status)) return res.status(409).json({ error: "Schedule the lesson before marking it as taught." });
+    if (!["scheduled", "missed"].includes(row.status)) return res.status(409).json({ error: "Share the lesson before marking it as taught." });
+    // A student ticks off their own lesson. It isn't a teacher's result, so progress, goals and attendance stay as they are.
+    if (row.author_role === "student") {
+      await pool.query(
+        "UPDATE lesson_plans SET status='taught',scheduled_at=COALESCE(scheduled_at,NOW()),outcome=$1,updated_at=NOW() WHERE id=$2",
+        [JSON.stringify({ result: "well", parentNote: "", selfMarked: true, taughtAt: new Date().toISOString() }), row.id],
+      );
+      await audit(req, "lesson_plan.self_done", "lesson_plan", row.id);
+      await refreshFamilies(req, [req.user.id]);
+      broadcast({ type: "lesson-plans-updated", userId: req.user.id });
+      return res.json({ message: "Well done! Marked as done.", revisionOffered: false });
+    }
     const result = req.body?.result;
     if (!["well", "again"].includes(result)) return bad(res, "Choose how the lesson went.");
     const parentNote = String(req.body?.parentNote || "").trim().slice(0, 1500);
@@ -1077,7 +1184,7 @@ function registerLearningRoutes(app, deps) {
     try {
       await client.query("BEGIN");
       await client.query(
-        "UPDATE lesson_plans SET status='taught',outcome=$1,updated_at=NOW() WHERE id=$2",
+        "UPDATE lesson_plans SET status='taught',scheduled_at=COALESCE(scheduled_at,NOW()),outcome=$1,updated_at=NOW() WHERE id=$2",
         [JSON.stringify({ result, parentNote, taughtAt: new Date().toISOString() }), row.id],
       );
       for (const learnerId of learners) {
@@ -1133,15 +1240,16 @@ function registerLearningRoutes(app, deps) {
   async function copyPlan(req, row, overrides = {}) {
     const plan = planBasics(row);
     const copy = {
-      ...plan, ...overrides, scheduledAt: overrides.scheduledAt ?? null, aiDrafted: false,
+      ...plan, title: row.title, ...overrides, scheduledAt: overrides.scheduledAt ?? null, aiDrafted: false,
       learnerIds: overrides.learnerIds ?? (row.author_id === req.user.id ? (await pool.query("SELECT learner_id FROM lesson_plan_learners WHERE plan_id=$1", [row.id])).rows.map((item) => item.learner_id) : []),
       batchId: row.author_id === req.user.id ? plan.batchId : null, liveClassId: null,
       privateNotes: row.author_id === req.user.id ? plan.privateNotes : "",
       checkContentId: plan.checkContentId,
     };
-    const checked = normalizeLessonPlan(copy);
+    // The copy is a new draft: it keeps the lesson, not where the author stopped or the file it was made for.
+    const checked = normalizeLessonPlan({ ...copy, resumeSection: "", materialId: null }, { draft: req.user.role !== "system" });
     if (checked.error) return { error: checked.error };
-    const links = await checkPlanLinks(req, checked.plan);
+    const links = await checkPlanLinks(req, checked.plan, { draft: true });
     if (links.error) return { error: links.error };
     const sample = req.user.role === "system";
     const saved = await pool.query(
@@ -1156,11 +1264,11 @@ function registerLearningRoutes(app, deps) {
     return { id: saved.rows[0].id };
   }
 
-  app.post("/api/lesson-plans/:id/copy", authenticate, requireRole(...planAuthors), async (req, res) => {
+  app.post("/api/lesson-plans/:id/copy", ...planAuthor, async (req, res) => {
     const row = await planRow(req.params.id);
     if (!row || !(row.author_id === req.user.id || row.is_sample)) return res.status(404).json({ error: "Lesson plan not found." });
     const learnerIds = Array.isArray(req.body?.learnerIds) ? req.body.learnerIds.map(Number) : undefined;
-    const made = await copyPlan(req, row, { ...(learnerIds ? { learnerIds } : {}), title: row.is_sample ? row.title : `${row.title} (copy)`.slice(0, 160) });
+    const made = await copyPlan(req, row, { ...(learnerIds ? { learnerIds } : {}), title: row.is_sample || !row.title ? row.title : `${row.title.slice(0, 153)} (copy)` });
     if (made.error) return bad(res, made.error);
     await audit(req, "lesson_plan.copy", "lesson_plan", made.id, { from: row.id });
     broadcast({ type: "lesson-plans-updated", userId: req.user.id });
@@ -1168,7 +1276,7 @@ function registerLearningRoutes(app, deps) {
   });
 
   // After a lesson that needs another go: a revision draft for the objectives not yet met.
-  app.post("/api/lesson-plans/:id/revision", authenticate, async (req, res) => {
+  app.post("/api/lesson-plans/:id/revision", ...planAuthor, async (req, res) => {
     const row = await planRow(req.params.id);
     if (!row || row.author_id !== req.user.id || row.status !== "taught") return res.status(404).json({ error: "Lesson plan not found." });
     // An objective needs revision unless every learner who was there met it in this lesson.
@@ -1218,7 +1326,7 @@ function registerLearningRoutes(app, deps) {
   });
 
   // AI fills in the plan form. It gets the class, subject, chapter and objectives — never a child's name or details.
-  app.post("/api/lesson-plans/ai-draft", authenticate, requireRole(...planAuthors), aiLimit, async (req, res) => {
+  app.post("/api/lesson-plans/ai-draft", authenticate, requireRole("teacher", "tutor", "parent", "system"), aiLimit, async (req, res) => {
     const durationMinutes = Number(req.body?.durationMinutes) || 40;
     const lessonType = lessonTypes.includes(req.body?.lessonType) ? req.body.lessonType : "live";
     let ctx = { lessonType, durationMinutes, learnerCount: Math.max(1, Math.min(60, Number(req.body?.learnerCount) || 1)) };
@@ -1256,7 +1364,12 @@ function registerLearningRoutes(app, deps) {
     const end = new Date(start.getTime() + 7 * 86400000);
     const startDate = req.query.start;
     const endDate = new Date(end.getTime() + 5 * 3600000).toISOString().slice(0, 10);
-    const [lessons, family, own, homework, live] = await Promise.all([
+    const [undated, lessons, family, own, homework, live] = await Promise.all([
+      pool.query(
+        `SELECT p.*,u.name author_name FROM lesson_plans p JOIN lesson_plan_learners l ON l.plan_id=p.id AND l.learner_id=$1
+         LEFT JOIN users u ON u.id=p.author_id WHERE p.status='scheduled' AND p.scheduled_at IS NULL ORDER BY p.updated_at DESC LIMIT 30`,
+        [learner.id],
+      ),
       pool.query(
         `SELECT p.*,u.name author_name FROM lesson_plans p JOIN lesson_plan_learners l ON l.plan_id=p.id AND l.learner_id=$1
          LEFT JOIN users u ON u.id=p.author_id
@@ -1293,6 +1406,7 @@ function registerLearningRoutes(app, deps) {
     res.json({
       learner: { id: learner.id, name: (await learnerAcademic(learner.id))?.name || "" },
       start: startDate,
+      undated: await planViews(undated.rows, req),
       items: [
         ...plans.map((plan) => ({ kind: "lesson", id: plan.id, title: plan.title, at: plan.scheduledAt, minutes: plan.durationMinutes, status: plan.status, detail: [plan.chapter ? `${plan.chapter.subject.name} · Ch ${plan.chapter.number}` : plan.subjectName, plan.author.name].filter(Boolean).join(" · "), plan })),
         ...family.rows.map((row) => ({ kind: "study", id: row.id, title: row.title, day: row.day, minutes: row.duration_minutes, status: row.status, detail: [row.subject, row.topic].filter(Boolean).join(" · ") })),
@@ -1398,7 +1512,7 @@ function registerLearningRoutes(app, deps) {
       pool.query(
         `SELECT p.id,p.title,p.status,p.scheduled_at,p.outcome,p.subject_name,u.name author_name,l.attendance FROM lesson_plans p
          JOIN lesson_plan_learners l ON l.plan_id=p.id AND l.learner_id=$1 LEFT JOIN users u ON u.id=p.author_id
-         WHERE p.status IN ('taught','missed','scheduled') AND p.scheduled_at>=$2 AND p.scheduled_at<$3 ORDER BY p.scheduled_at`,
+         WHERE p.status IN ('taught','missed','scheduled') AND p.author_role<>'student' AND p.scheduled_at>=$2 AND p.scheduled_at<$3 ORDER BY p.scheduled_at`,
         params,
       ),
     ]);
@@ -1481,7 +1595,7 @@ function registerLearningRoutes(app, deps) {
       ),
       pool.query(
         `SELECT p.author_id,u.name,u.role,p.status,COUNT(*)::int n FROM lesson_plans p JOIN users u ON u.id=p.author_id
-         WHERE NOT p.is_sample AND ($1::int IS NULL OR p.tenant_id=$1) GROUP BY 1,2,3,4`,
+         WHERE NOT p.is_sample AND p.author_role<>'student' AND ($1::int IS NULL OR p.tenant_id=$1) GROUP BY 1,2,3,4`,
         [tenantId],
       ),
     ]);

@@ -306,7 +306,7 @@ function registerMaterialRoutes(app, deps) {
            owner.name owner_name,owner.role owner_role,learner.name learner_name,reviewer.name reviewer_name,reviewer.role reviewer_role,
            c.number chapter_number,c.title chapter_title,
            bd.name board_name,bd.short_name board_short,cs.name subject_name,
-           p.title plan_title,p.status plan_status,p.author_id plan_author_id,
+           COALESCE(NULLIF(p.title,''),'Untitled lesson') plan_title,p.status plan_status,p.author_id plan_author_id,
            (SELECT count(*)::int FROM learning_material_comments mc WHERE mc.material_id=m.id) comment_count,
            (SELECT count(*)::int FROM learning_material_versions mv WHERE mv.material_id=m.id) version_count
     FROM learning_materials m
@@ -529,7 +529,7 @@ function registerMaterialRoutes(app, deps) {
     const objectives = (plan.objective_ids || []).length
       ? (await pool.query("SELECT text FROM curriculum_objectives WHERE id=ANY($1::uuid[])", [plan.objective_ids])).rows.map((row) => row.text) : [];
     return {
-      id: plan.id, title: plan.title, status: plan.status, lessonType: plan.lesson_type, durationMinutes: plan.duration_minutes,
+      id: plan.id, title: plan.title || "Untitled lesson", status: plan.status, lessonType: plan.lesson_type, durationMinutes: plan.duration_minutes,
       scheduledAt: plan.scheduled_at, chapter: plan.chapter_id ? { number: plan.chapter_number, title: plan.chapter_title } : null,
       objectives: [...objectives, ...(details.customObjectives || [])], steps: details.steps || [], materials: details.materials || [],
       homework: details.homework || null, support: details.support || null,

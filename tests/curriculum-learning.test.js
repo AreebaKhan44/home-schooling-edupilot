@@ -115,9 +115,8 @@ test("Lesson plans are checked field by field", () => {
   assert.match(normalizeLessonPlan({ ...base, durationMinutes: 300 }).error, /5 to 240/);
   assert.equal(normalizeLessonPlan({ ...base, lessonType: "party" }).error, "Choose the lesson type.");
   assert.equal(normalizeLessonPlan({ ...base, chapterId: "nope" }).error, "Choose the chapter again.");
-  assert.match(normalizeLessonPlan({ ...base, materials: [{ label: "Video", url: "http://x.com" }] }).error, /https/);
-  assert.match(normalizeLessonPlan({ ...base, steps: [{ title: "Teach", minutes: 0 }] }).error, /1 to 240 minutes/);
-  assert.match(normalizeLessonPlan({ ...base, homework: { title: "", details: "Do page 4" } }).error, /Homework needs a title/);
+  assert.match(normalizeLessonPlan({ ...base, materials: [{ label: "Video", url: "javascript:alert(1)" }] }).error, /web address/);
+  assert.match(normalizeLessonPlan({ ...base, steps: [{ title: "Teach", minutes: 300 }] }).error, /1 to 240 minutes/);
   assert.equal(normalizeLessonPlan({ ...base, scheduledAt: "soon" }).error, "Choose a valid date and time.");
   assert.equal(normalizeLessonPlan({ ...base, learnerIds: ["x"] }).error, "Choose the learners again.");
   const { plan } = normalizeLessonPlan({
@@ -152,4 +151,37 @@ test("Missed lessons and report periods", () => {
   assert.equal(reportPeriod("term", "2026-05").label, "Term 1 2026");
   assert.equal(reportPeriod("term", "2026-10").label, "Term 2 2026");
   assert.equal(reportPeriod("term", "2027-02").to, "2027-04-01T00:00:00.000Z");
+});
+
+test("lesson plan: only the title is needed, and half-filled rows are kept", () => {
+  const { plan } = normalizeLessonPlan({ title: "Fractions" });
+  assert.equal(plan.durationMinutes, null);
+  assert.equal(plan.lessonType, null);
+  assert.equal(plan.scheduledAt, null);
+  assert.deepEqual(plan.steps, []);
+  const half = normalizeLessonPlan({
+    title: "Fractions", steps: [{ title: "Teach", minutes: "" }, { title: "", detail: "Cut an apple" }, { title: "", minutes: 5 }],
+    materials: [{ label: "", url: "example.com/sheet" }, { label: "Clip", url: "http://example.com" }], homework: { title: "", details: "Page 4" },
+  }).plan;
+  assert.deepEqual(half.steps, [{ title: "Teach", minutes: null, detail: "" }, { title: "Step 2", minutes: null, detail: "Cut an apple" }]);
+  assert.deepEqual(half.materials, [{ label: "https://example.com/sheet", url: "https://example.com/sheet" }, { label: "Clip", url: "https://example.com" }]);
+  assert.equal(half.homework.title, "Homework");
+});
+
+test("lesson plan draft: an unfinished form always saves and never keeps an unsafe link", () => {
+  assert.equal(normalizeLessonPlan({}, { draft: true }).plan.title, "");
+  const { plan, error } = normalizeLessonPlan({
+    durationMinutes: 3, scheduledAt: "someday", steps: [{ title: "Teach", minutes: 999 }], materials: [{ label: "Clip", url: "javascript:alert(1)" }],
+    homework: { details: "Page 4", dueAt: "soon" }, resumeSection: "steps", materialId: objectiveA,
+  }, { draft: true });
+  assert.equal(error, undefined);
+  assert.equal(plan.durationMinutes, null);
+  assert.equal(plan.scheduledAt, null);
+  assert.equal(plan.steps[0].minutes, null);
+  assert.deepEqual(plan.materials, [{ label: "Clip javascript:alert(1)", url: "" }]);
+  assert.equal(plan.homework.dueAt, null);
+  assert.equal(plan.resumeSection, "steps");
+  assert.equal(normalizeLessonPlan({ title: "A", resumeSection: "steps", materialId: objectiveA }).plan.resumeSection, "");
+  const family = planForFamily({ title: "A", privateNotes: "x", resumeSection: "steps", materialId: objectiveA });
+  assert.deepEqual(family, { title: "A" });
 });

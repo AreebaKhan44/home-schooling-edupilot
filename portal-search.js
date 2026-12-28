@@ -40,7 +40,7 @@ function registerPortalSearchRoutes(app, { pool, authenticate, searchTeachers })
     const params = [user.id, families.includes(user.role) ? learnerIds : []];
     const match = searchSql("concat_ws(' ',p.title,p.subject_name,c.title)", patterns, params);
     return (await run(
-      `SELECT p.id,p.title,p.subject_name subject,p.status,p.scheduled_at at FROM lesson_plans p
+      `SELECT p.id,COALESCE(NULLIF(p.title,''),'Untitled lesson') title,p.subject_name subject,p.status,p.scheduled_at at FROM lesson_plans p
        LEFT JOIN curriculum_chapters c ON c.id=p.chapter_id
        WHERE NOT p.is_sample AND ${match} AND (p.author_id=$1 OR (p.status IN ('scheduled','taught','missed')
          AND EXISTS (SELECT 1 FROM lesson_plan_learners l WHERE l.plan_id=p.id AND l.learner_id=ANY($2::int[]))))

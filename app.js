@@ -4738,6 +4738,7 @@ const notificationTargets = [
   [/^exam registration deadline/i, { parent: "home-exams" }],
   [/^course waiting for review|^course published|^course needs changes/i, { any: "academic-studio" }],
   [/^new lesson planned|^lesson today/i, { student: "lesson-plans" }],
+  [/planned a lesson$/i, { parent: "learning-week" }],
   [/^enrolled in a course/i, { student: "learner-catalog" }],
   [/^new exam scheduled/i, { student: "exams-reports", parent: "exams-reports", educator: "exams-reports", staff: "exams-reports" }],
   [/schoolwork|^new assignment published/i, { student: "assignments-hub", parent: "assignments-hub", educator: "assignments-hub", staff: "assignments-hub" }],

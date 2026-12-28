@@ -11,7 +11,7 @@
 // Server: /api/materials (materials-routes.js).
 import { icon, escapeHtml } from "../utils.js";
 import { epAvatar, epBadge, epEmptyState, epLoadingState, epPage } from "../components/ui-kit.js";
-import { api, toast, currentRoute, role, openPlanEditor, lessonTypeLabels, localInputValue } from "../components/learning-common.js";
+import { api, toast, currentRoute, role, openPlanEditor, lessonTypeLabel, lengthText, localInputValue } from "../components/learning-common.js";
 
 export const materialRoutes = new Set(["materials"]);
 
@@ -419,11 +419,11 @@ function planMarkup(modal) {
   const material = modal.material;
   if (!plan) return "";
   return `<section class="mt-plan" aria-label="Lesson plan">
-    <header><div><p class="cl-eyebrow">Lesson plan · ${escapeHtml(lessonTypeLabels[plan.lessonType] || plan.lessonType)} · ${plan.durationMinutes} min${plan.scheduledAt ? ` · ${escapeHtml(formatTime(plan.scheduledAt))}` : ""}</p>
+    <header><div><p class="cl-eyebrow">Lesson plan · ${escapeHtml([lessonTypeLabel(plan.lessonType), lengthText(plan.durationMinutes)].filter(Boolean).join(" · "))}${plan.scheduledAt ? ` · ${escapeHtml(formatTime(plan.scheduledAt))}` : ""}</p>
       <h4>${escapeHtml(plan.title)}</h4><small>By ${escapeHtml(plan.author.name)}${plan.status === "draft" ? " · draft until the file is final" : ""}</small></div>
       ${plan.isMine && material.canChange ? `<button class="ep-button ep-button-secondary cl-small" type="button" data-mt-plan-edit>${icon("pencil")}Edit the plan</button>` : ""}</header>
     ${plan.objectives.length ? `<div><b>Goals</b><ul>${plan.objectives.map((objective) => `<li>${escapeHtml(objective)}</li>`).join("")}</ul></div>` : ""}
-    ${plan.steps.length ? `<div><b>Steps</b><ol>${plan.steps.map((step) => `<li><span>${escapeHtml(step.title)}</span><small>${step.minutes} min</small>${step.detail ? `<p>${escapeHtml(step.detail)}</p>` : ""}</li>`).join("")}</ol></div>` : ""}
+    ${plan.steps.length ? `<div><b>Steps</b><ol>${plan.steps.map((step) => `<li><span>${escapeHtml(step.title)}</span><small>${lengthText(step.minutes)}</small>${step.detail ? `<p>${escapeHtml(step.detail)}</p>` : ""}</li>`).join("")}</ol></div>` : ""}
     ${plan.homework ? `<p class="lc-tip lc-tip-hw">${icon("clipboard")}<span><b>Homework:</b> ${escapeHtml(plan.homework.title)}${plan.homework.details ? ` · ${escapeHtml(plan.homework.details)}` : ""}</span></p>` : ""}
     ${plan.parentTip ? `<p class="lc-tip">${icon("info")}<span><b>Tip for home:</b> ${escapeHtml(plan.parentTip)}</span></p>` : ""}
   </section>`;

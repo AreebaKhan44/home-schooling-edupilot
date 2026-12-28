@@ -9,7 +9,7 @@ import { icon, escapeHtml, classText } from "../utils.js";
 import { epBadge, epEmptyState, epLoadingState, epPage, epStat, epNotice } from "../components/ui-kit.js";
 import {
   api, toast, currentRoute, role, loadLearners, chosenLearnerId, chooseLearner, learnerQuery, learnerSwitch,
-  chapterBadge, chapterStatusInfo, chapterStatusOrder, objectiveBadge, lessonTypeLabels, planBadge,
+  chapterBadge, chapterStatusInfo, chapterStatusOrder, objectiveBadge, lessonTypeLabel, planBadge,
   dayKey, weekStart, parseDay, addDays, formatWhen, formatDay, openChapter, openSubject, openPlan, openPlanEditor, errorCard,
 } from "../components/learning-common.js";
 import { addMaterialFor } from "./materials.js";
@@ -88,7 +88,7 @@ function goalsLine(plan) {
 function weekItem(item) {
   const [label, tone, iconName] = kindInfo[item.kind];
   const time = item.at ? formatWhen(item.at, { withDay: false }) : item.minutes ? `${item.minutes} min` : "";
-  const status = item.kind === "lesson" ? planBadge(item.status)
+  const status = item.kind === "lesson" ? planBadge(item.plan)
     : item.status === "completed" || item.status === "graded" || item.status === "submitted" ? epBadge(item.status === "graded" ? "Marked" : item.status === "submitted" ? "Handed in" : "Done", "green")
       : "";
   return `<button class="lw-item ep-tone-${tone} ${item.status === "missed" ? "is-missed" : ""}" type="button" data-lw-open="${item.kind}" data-id="${escapeHtml(item.id)}">
@@ -115,7 +115,7 @@ function todayCards(items) {
           <strong>${escapeHtml(item.title)}</strong>
           ${plan?.chapter ? `<span>${escapeHtml(plan.chapter.subject.name)} · Chapter ${plan.chapter.number}: ${escapeHtml(plan.chapter.title)}</span>` : item.detail ? `<span>${escapeHtml(item.detail)}</span>` : ""}
           ${plan && goalsLine(plan) ? `<span class="lw-goals">${icon("target")}${goalsLine(plan)}</span>` : ""}
-          ${plan && plan.status !== "scheduled" ? planBadge(plan.status) : ""}
+          ${plan && plan.status !== "scheduled" ? planBadge(plan) : ""}
         </div>
         <button class="ep-button ep-button-secondary" type="button" data-lw-open="${item.kind}" data-id="${escapeHtml(item.id)}">${item.kind === "lesson" ? "Open lesson" : item.kind === "live" ? "Open class" : "Open homework"}</button>
       </article>`;
@@ -151,7 +151,12 @@ function renderWeek(data, learners, learnerId) {
         <header><span>${escapeHtml(formatDay(day, { weekday: "short" }))}</span><strong>${day.getDate()}</strong></header>
         ${own.length ? own.map(weekItem).join("") : '<p class="lw-free">Free</p>'}
       </section>`;
-    }).join("")}</div>`;
+    }).join("")}</div>
+    ${data.undated?.length ? `<section class="lw-undated"><h2 class="lw-heading">${icon("calendar")}No date yet</h2>
+      <div class="lw-undated-list">${data.undated.map((plan) => weekItem({
+        kind: "lesson", id: plan.id, title: plan.title, status: plan.status, plan,
+        detail: [plan.chapter ? `${plan.chapter.subject.name} · Ch ${plan.chapter.number}` : plan.subjectName, plan.author.name].filter(Boolean).join(" · "),
+      })).join("")}</div></section>` : ""}`;
 }
 
 async function showWeek({ quiet = false } = {}) {
@@ -513,7 +518,7 @@ function teacherTab(data) {
       ${data.myNotes.length ? `<ul class="lc-my-notes">${data.myNotes.map((item) => `<li><strong>${escapeHtml(item.title)}</strong>${epBadge(item.status === "rejected" ? "Not approved" : "Waiting for review", item.status === "rejected" ? "red" : "orange")}</li>`).join("")}</ul>` : ""}
     </form>` : "";
   return `${plans.length ? `<section class="lc-plans">${plans.map((plan) => `<article class="ep-card lc-plan">
-      <header><div><small>${escapeHtml(lessonTypeLabels[plan.lessonType])} · ${escapeHtml(formatWhen(plan.scheduledAt))}</small><h3>${escapeHtml(plan.title)}</h3><small>${escapeHtml(plan.author.name)}</small></div>${planBadge(plan.status)}</header>
+      <header><div><small>${escapeHtml(lessonTypeLabel(plan.lessonType))} · ${escapeHtml(formatWhen(plan.scheduledAt))}</small><h3>${escapeHtml(plan.title)}</h3><small>${escapeHtml(plan.author.name)}</small></div>${planBadge(plan)}</header>
       ${plan.parentTip ? `<p class="lc-tip">${icon("info")}<span><b>Tip for home:</b> ${escapeHtml(plan.parentTip)}</span></p>` : ""}
       ${plan.homework ? `<p class="lc-tip lc-tip-hw">${icon("clipboard")}<span><b>Homework:</b> ${escapeHtml(plan.homework.title)}</span></p>` : ""}
       ${plan.materials.length ? `<ul class="lc-materials">${plan.materials.map((item) => `<li>${item.url ? `<a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${icon("external")}${escapeHtml(item.label)}</a>` : `${icon("file")}${escapeHtml(item.label)}`}</li>`).join("")}</ul>` : ""}

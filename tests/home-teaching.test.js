@@ -38,6 +38,7 @@ test("profile: keeps known choices and checks who teaches each subject", () => {
 
 test("permissions: known keys, boolean allowed, leaderboard needs a name", () => {
   assert.deepEqual(normalizePermissionChange({ key: "aiTutor", allowed: false }).value, { key: "aiTutor", allowed: false, displayName: "" });
+  assert.equal(normalizePermissionChange({ key: "lessonPlans", allowed: false }).value.key, "lessonPlans");
   assert.ok(normalizePermissionChange({ key: "camera", allowed: true }).error);
   assert.ok(normalizePermissionChange({ key: "aiTutor", allowed: "no" }).error);
   assert.ok(normalizePermissionChange({ key: "leaderboard", allowed: true, displayName: "A" }).error);

@@ -1,14 +1,15 @@
 // Curriculum Phase 4: lesson plans.
 //   lesson-plans      week, all plans, sample plans; academy plans for admins
 //   lesson-plan       one plan: details, Start lesson (teaching mode), Mark as taught
-//   lesson-plan-edit  create or edit: learners, chapter, objectives, start blank / copy / AI draft
+//   lesson-plan-edit  create or edit: learners, chapter, objectives, start blank / copy / AI draft. Drafts save themselves.
+// Students plan for themselves (My lessons) unless their parent turned it off.
 // Server: /api/lesson-plans* in curriculum-learning-routes.js. Styles: lp-* in client/styles/learning.css.
 import { icon, escapeHtml } from "../utils.js";
 import { currentApiUserId } from "../session.js";
 import { epBadge, epEmptyState, epLoadingState, epPage, epRecord, epStat, epNotice, epAvatar } from "../components/ui-kit.js";
 import { loadCurriculumOptions, curriculumOptions } from "../components/curriculum-picker.js";
 import {
-  api, toast, currentRoute, role, isEducator, lessonTypeLabels, planBadge, objectiveInfo,
+  api, toast, currentRoute, role, isEducator, lessonTypeLabels, lessonTypeLabel, lengthText, planBadge, planStatus, objectiveInfo,
   planStatusInfo, dayKey, weekStart, parseDay, addDays, formatWhen, formatDay, localInputValue, openPlan, openPlanEditor, openChapter, errorCard,
 } from "../components/learning-common.js";
 import { registerDownload, downloadButton, block, chart, tally } from "../components/document-download.js";
@@ -19,6 +20,11 @@ const titles = {
   "lesson-plans": ["Lesson plans", "PLAN · SCHEDULE · TEACH · TRACK"],
   "lesson-plan": ["Lesson plan", "STEPS · HOMEWORK · RESULTS"],
   "lesson-plan-edit": ["Plan a lesson", "LEARNERS · CHAPTER · OBJECTIVES · STEPS"],
+};
+
+const studentTitles = {
+  "lesson-plans": ["My lessons", "PLANNED BY YOU, YOUR PARENTS AND TEACHERS"],
+  "lesson-plan-edit": ["Plan a lesson", "TITLE · SUBJECT · STEPS"],
 };
 
 const state = {
@@ -33,14 +39,16 @@ const state = {
   scheduling: false,
   teach: null,
   edit: null,
+  canPlan: true,
 };
 
 function shell(route, content) {
-  const [title, subtitle] = route === "lesson-plans" && role() === "student" ? ["My lessons", "PLANNED BY YOUR PARENTS AND TEACHERS"] : titles[route];
+  const [title, subtitle] = (role() === "student" && studentTitles[route]) || titles[route];
   document.querySelector("#app").innerHTML = window.appShared.renderShell(epPage(`<div class="lh-page lp-page">${content}</div>`), title, subtitle);
 }
 
-const canAuthor = () => ["teacher", "tutor", "parent", "system"].includes(role());
+const isStudent = () => role() === "student";
+const canAuthor = () => ["teacher", "tutor", "parent", "student", "system"].includes(role()) && state.canPlan;
 
 function defaultSteps(minutes = 40) {
   const total = Math.max(10, Math.min(240, Number(minutes) || 40));
@@ -56,18 +64,21 @@ function defaultSteps(minutes = 40) {
 
 const chapterLine = (plan) => (plan.chapter
   ? `${plan.chapter.subject.name} · ${plan.chapter.grade.label} · Ch ${plan.chapter.number}: ${plan.chapter.title}`
-  : plan.subjectName || "No chapter chosen");
+  : plan.subjectName || "No subject chosen");
+const kindLine = (plan) => [lessonTypeLabel(plan.lessonType), lengthText(plan.durationMinutes)].filter(Boolean).join(" · ");
+const stepsTotal = (plan) => plan.steps.reduce((sum, step) => sum + (step.minutes || 0), 0);
+const stepsHeading = (plan) => ["Steps", lengthText(stepsTotal(plan))].filter(Boolean).join(" · ");
 
 /* ================= Download ================= */
 
-const statusText = (plan) => (plan.isSample ? "Sample" : planStatusInfo[plan.status]?.[0] || plan.status);
+const statusText = (plan) => (plan.isSample ? "Sample" : planStatus(plan)[0]);
 
 function planBlocks(plan) {
   const homework = plan.homework;
   return [
     ...block.section("Objectives", block.list([...plan.objectives.map((item) => [item.code, item.text].filter(Boolean).join(" · ")), ...plan.customObjectives])),
-    ...block.section(`Steps · ${plan.steps.reduce((sum, step) => sum + step.minutes, 0)} min`,
-      block.list(plan.steps.map((step) => `${step.title} (${step.minutes} min)${step.detail ? `\n${step.detail}` : ""}`), true)),
+    ...block.section(stepsHeading(plan),
+      block.list(plan.steps.map((step) => `${step.title}${step.minutes ? ` (${step.minutes} min)` : ""}${step.detail ? `\n${step.detail}` : ""}`), true)),
     ...block.section("Support", block.text(plan.support.struggle, "If they struggle"), block.text(plan.support.challenge, "To stretch them")),
     ...block.section("Materials", block.list(plan.materials.map((item) => [item.label, item.url].filter(Boolean).join(": ")))),
     ...block.section("Homework", homework ? block.text(homework.details || homework.title, homework.details ? homework.title : "") : null),
@@ -77,6 +88,7 @@ function planBlocks(plan) {
 
 function outcomeBlocks(plan) {
   if (plan.status !== "taught" || !plan.outcome) return [];
+  if (plan.outcome.selfMarked) return block.section("How the lesson went", block.text(`${plan.author.name} marked this lesson as done.`));
   return block.section("How the lesson went",
     block.text(plan.outcome.result === "well" ? "Went well" : "Needs another lesson"),
     block.text(plan.outcome.parentNote, "Note for parents"),
@@ -91,7 +103,7 @@ function outcomeBlocks(plan) {
 // The same plan for the lesson template: a PDF, Word file or web page with a place for every part.
 function planLesson(plan) {
   const when = !plan.isSample && plan.scheduledAt ? new Date(plan.scheduledAt) : null;
-  const taught = plan.status === "taught" && plan.outcome;
+  const taught = plan.status === "taught" && plan.outcome && !plan.outcome.selfMarked;
   const present = taught ? plan.learners.filter((learner) => learner.attendance !== "absent") : [];
   const resultsOf = (status) => plan.objectives.flatMap((objective) => {
     const names = present.filter((learner) => learner.results[objective.id] === status).map((learner) => learner.name);
@@ -99,8 +111,8 @@ function planLesson(plan) {
   });
   return {
     title: plan.title,
-    kind: lessonTypeLabels[plan.lessonType],
-    duration: `${plan.durationMinutes} minutes`,
+    kind: lessonTypeLabel(plan.lessonType),
+    duration: plan.durationMinutes ? `${plan.durationMinutes} minutes` : "",
     facts: [
       ["Class", plan.chapter?.grade.label],
       ["Subject", plan.chapter?.subject.name || plan.subjectName],
@@ -130,7 +142,7 @@ const inLesson = (blocks) => blocks.map((item) => ({ ...item, inLesson: true }))
 function planDocument(plan, { includePrivate = false } = {}) {
   return {
     title: plan.title,
-    subtitle: `Lesson plan · ${lessonTypeLabels[plan.lessonType]} · ${plan.durationMinutes} min`,
+    subtitle: `Lesson plan · ${kindLine(plan)}`,
     fileName: `Lesson plan - ${plan.title}`,
     meta: [
       ["Chapter", chapterLine(plan)],
@@ -159,7 +171,7 @@ const fullPlansInExport = 100;
 registerDownload("lesson-plans", () => {
   const start = state.week ? parseDay(state.week) : weekStart();
   const all = state.list.plans;
-  const plans = (state.tab === "week" ? weekPlans(all, start) : state.tab === "list" ? filteredPlans(all) : [...all])
+  const plans = (state.tab === "mine" ? all.filter((plan) => plan.status !== "draft") : state.tab === "week" ? weekPlans(all, start) : state.tab === "list" ? filteredPlans(all) : [...all])
     .sort((a, b) => new Date(a.scheduledAt || 0) - new Date(b.scheduledAt || 0));
   if (!plans.length) throw new Error("There are no lesson plans to export here.");
   const range = state.tab === "week" ? `Week of ${formatDay(start, { day: "numeric", month: "long", year: "numeric" })}` : tabsFor().find(([key]) => key === state.tab)[1];
@@ -175,7 +187,7 @@ registerDownload("lesson-plans", () => {
           { draft: "neutral", scheduled: "info", missed: "warn", taught: "good", cancelled: "bad" }[status]])),
         chart.bars("Plans by subject", Object.entries(tally(plans, (plan) => plan.chapter?.subject.name || plan.subjectName || "No subject")).sort((a, b) => b[1] - a[1]))),
       block.table(["When", "Lesson", "Subject and chapter", "Type", "Minutes", "Learners", "Status", "Planned by"], plans.map((plan) => [
-        plan.isSample ? "" : formatWhen(plan.scheduledAt), plan.title, chapterLine(plan), lessonTypeLabels[plan.lessonType], plan.durationMinutes,
+        plan.isSample ? "" : formatWhen(plan.scheduledAt), plan.title, chapterLine(plan), lessonTypeLabel(plan.lessonType), plan.durationMinutes || "",
         plan.learners.map((learner) => learner.name).join(", "), statusText(plan), plan.author.name || "EduPilot"]), { primary: true }),
       ...plans.slice(0, fullPlansInExport).flatMap((plan, index) => {
         const [first, ...rest] = planBlocks(plan);
@@ -193,15 +205,15 @@ function tabsFor() {
   if (role() === "student") return [["mine", "My lessons", "presentation"]];
   if (role() === "admin") return [["academy", "Academy plans", "layers"]];
   if (role() === "system") return [["samples", "Sample plans", "book-open"], ["academy", "All lesson plans", "layers"]];
-  return [["week", "Week", "calendar"], ["list", "All my plans", "clipboard-list"], ["samples", "Sample plans", "book-open"]];
+  return [["week", "Week", "calendar"], ["list", "All my plans", "clipboard-list"], ["children", isEducator() ? "Learners' own plans" : "Children's own plans", "user-round"], ["samples", "Sample plans", "book-open"]];
 }
 
 function planCard(plan, { compact = false } = {}) {
   const mine = plan.author.id === currentApiUserId();
   return `<article class="ep-card lp-card ${compact ? "is-compact" : ""} ${plan.status === "missed" ? "is-missed" : ""}">
     <header class="lp-card-head">
-      <span class="lp-type">${icon(plan.lessonType === "live" ? "video" : plan.lessonType === "test" ? "clipboard-check" : plan.lessonType === "revision" ? "refresh" : plan.lessonType === "home_activity" ? "house" : "book-open")}${escapeHtml(lessonTypeLabels[plan.lessonType])} · ${plan.durationMinutes} min</span>
-      ${plan.isSample ? epBadge("Sample", "purple", "star") : planBadge(plan.status)}
+      <span class="lp-type">${icon(plan.lessonType === "live" ? "video" : plan.lessonType === "test" ? "clipboard-check" : plan.lessonType === "revision" ? "refresh" : plan.lessonType === "home_activity" ? "house" : "book-open")}${escapeHtml(kindLine(plan))}</span>
+      ${plan.isSample ? epBadge("Sample", "purple", "star") : planBadge(plan)}
     </header>
     <h3>${escapeHtml(plan.title)}</h3>
     <p class="lp-card-line">${icon("book")}${escapeHtml(chapterLine(plan))}</p>
@@ -212,16 +224,41 @@ function planCard(plan, { compact = false } = {}) {
       <button class="ep-button ep-button-secondary cl-small" type="button" data-lp-open="${plan.id}">Open</button>
       ${role() === "student" ? downloadButton("lesson-plan", { id: plan.id, tone: "quiet", small: true }) : ""}
       ${plan.isSample && role() !== "system" && canAuthor() ? `<button class="ep-button ep-button-primary cl-small" type="button" data-lp-copy="${plan.id}">${icon("plus")}Use this plan</button>` : ""}
-      ${plan.canEdit ? `<button class="ep-button ep-button-quiet cl-small" type="button" data-lp-edit="${plan.id}">${icon("pencil")}Edit</button>` : ""}
+      ${plan.canEdit && canAuthor() ? `<button class="ep-button ep-button-quiet cl-small" type="button" data-lp-edit="${plan.id}">${icon("pencil")}${plan.status === "draft" && !plan.isSample ? "Continue" : "Edit"}</button>` : ""}
     </div>
   </article>`;
+}
+
+// The latest unfinished drafts, on top of the page, so nobody has to look for what they were writing.
+const draftsShown = 3;
+const latestDrafts = (plans) => plans.filter((plan) => plan.status === "draft" && !plan.isSample && plan.canEdit)
+  .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt)).slice(0, draftsShown);
+
+const sectionNames = {
+  who: "Title and children", chapter: "Subject and chapter", objectives: "Objectives", start: "How to start", lesson: "The lesson",
+  steps: "Steps", materials: "Materials", support: "Support", homework: "Homework", check: "Check and notes",
+};
+
+function continueDrafts(plans) {
+  const drafts = canAuthor() ? latestDrafts(plans) : [];
+  if (!drafts.length) return "";
+  return `<section class="ep-card lp-continue" aria-labelledby="lp-continue-title">
+    <h2 class="lw-heading" id="lp-continue-title">${icon("file-pen-line")}Continue where you left off</h2>
+    <ul>${drafts.map((plan) => `<li><div><strong>${escapeHtml(plan.title)}</strong>
+        <small>${escapeHtml([isStudent() ? "" : plan.learners.map((learner) => learner.name).join(", "), `Saved ${formatWhen(plan.updatedAt)}`,
+          sectionNames[plan.resumeSection] ? `You stopped at ${sectionNames[plan.resumeSection]}` : ""].filter(Boolean).join(" · "))}</small></div>
+      <button class="ep-button ep-button-primary cl-small" type="button" data-lp-edit="${plan.id}">${icon("pencil")}Continue</button></li>`).join("")}</ul>
+  </section>`;
 }
 
 function weekView(plans) {
   const start = state.week ? parseDay(state.week) : weekStart();
   const days = Array.from({ length: 7 }, (_, index) => addDays(start, index));
   const today = dayKey(new Date());
-  const unscheduled = plans.filter((plan) => !plan.scheduledAt && plan.status === "draft");
+  const onTop = new Set(latestDrafts(plans).map((plan) => plan.id));
+  const unscheduled = plans.filter((plan) => !plan.scheduledAt && plan.status === "draft" && !onTop.has(plan.id));
+  const undated = plans.filter((plan) => !plan.scheduledAt && plan.status === "scheduled");
+  const group = (title, iconName, list) => (list.length ? `<section class="lp-unscheduled"><h2 class="lw-heading">${icon(iconName)}${title}</h2><div class="lp-cards">${list.map((plan) => planCard(plan, { compact: true })).join("")}</div></section>` : "");
   return `<section class="ep-card lw-head">
       <div class="lw-range">
         <button class="ep-icon-button" type="button" data-lp-week="prev" aria-label="Previous week">${icon("chevron")}</button>
@@ -237,12 +274,13 @@ function weekView(plans) {
       return `<section class="lw-day ${key === today ? "is-today" : ""}" aria-label="${escapeHtml(formatDay(day, { weekday: "long", day: "numeric", month: "long" }))}">
         <header><span>${escapeHtml(formatDay(day, { weekday: "short" }))}</span><strong>${day.getDate()}</strong></header>
         ${own.length ? own.map((plan) => `<button class="lw-item ep-tone-${plan.status === "taught" ? "green" : plan.status === "missed" ? "orange" : "blue"} ${plan.status === "missed" ? "is-missed" : ""}" type="button" data-lp-open="${plan.id}">
-          <span class="lw-item-top">${icon("presentation")}<span>${escapeHtml(lessonTypeLabels[plan.lessonType])}</span><time>${escapeHtml(formatWhen(plan.scheduledAt, { withDay: false }))}</time></span>
+          <span class="lw-item-top">${icon("presentation")}<span>${escapeHtml(lessonTypeLabel(plan.lessonType))}</span><time>${escapeHtml(formatWhen(plan.scheduledAt, { withDay: false }))}</time></span>
           <strong>${escapeHtml(plan.title)}</strong><small>${escapeHtml(plan.learners.map((learner) => learner.name.split(" ")[0]).join(", ") || chapterLine(plan))}</small>
-          ${planBadge(plan.status)}</button>`).join("") : '<p class="lw-free">Free</p>'}
+          ${planBadge(plan)}</button>`).join("") : '<p class="lw-free">Free</p>'}
       </section>`;
     }).join("")}</div>
-    ${unscheduled.length ? `<section class="lp-unscheduled"><h2 class="lw-heading">${icon("file-pen-line")}Drafts without a date</h2><div class="lp-cards">${unscheduled.map((plan) => planCard(plan, { compact: true })).join("")}</div></section>` : ""}`;
+    ${group("No date yet", "calendar", undated)}
+    ${group("Other drafts without a date", "file-pen-line", unscheduled)}`;
 }
 
 function listView(plans) {
@@ -265,6 +303,13 @@ function academyView(data) {
     ${plans.length ? `<div class="lp-cards">${plans.map((plan) => planCard(plan)).join("")}</div>` : epEmptyState({ title: "No lesson plans yet", text: "Plans teachers and parents schedule appear here. Drafts stay private to their author." })}`;
 }
 
+function childrenView(plans) {
+  const who = isEducator() ? "learners" : "children";
+  return `${epNotice(`Lessons your ${who} planned themselves`, isEducator() ? "You can read them. Only the learner can change them, and they don't count as taught lessons."
+    : `You can read them. Only your child can change them, and they don't count as taught lessons. To turn this off, open Permissions in <a href="#teach-setup">Home-school setup</a>.`, { iconName: "user-round" })}
+    ${plans.length ? `<div class="lp-cards">${plans.map((plan) => planCard(plan)).join("")}</div>` : epEmptyState({ title: "No plans yet", text: `When one of your ${who} plans a lesson and shares it, it appears here.` })}`;
+}
+
 function samplesView(plans) {
   return `${role() === "system" ? epNotice("Sample plans", "Teachers and parents can copy these and adapt them. Sample plans have no learners or dates.", { iconName: "star", tone: "purple" }) : ""}
     ${plans.length ? `<div class="lp-cards">${plans.map((plan) => planCard(plan)).join("")}</div>`
@@ -276,20 +321,21 @@ function renderList() {
   const tab = state.tab;
   const plans = state.list.plans;
   const thisWeek = plans.filter((plan) => plan.scheduledAt && plan.status === "scheduled" && new Date(plan.scheduledAt) >= weekStart() && new Date(plan.scheduledAt) < addDays(weekStart(), 7)).length;
-  const stats = tab === "samples" || role() === "admin" || role() === "system" ? "" : `<div class="ep-grid ep-stats lh-stats">
+  const stats = ["samples", "children"].includes(tab) || role() === "admin" || role() === "system" ? "" : `<div class="ep-grid ep-stats lh-stats">
       ${epStat({ value: String(thisWeek), label: "Scheduled this week", iconName: "calendar", tone: "blue" })}
       ${epStat({ value: String(plans.filter((plan) => plan.status === "draft").length), label: "Drafts", iconName: "file-pen-line", tone: "slate" })}
       ${epStat({ value: String(plans.filter((plan) => plan.status === "missed").length), label: "Needs rescheduling", iconName: "triangle-alert", tone: "orange" })}
       ${epStat({ value: String(plans.filter((plan) => plan.status === "taught").length), label: "Taught", iconName: "circle-check", tone: "green" })}
     </div>`;
-  const body = tab === "week" ? weekView(plans) : tab === "list" ? listView(plans) : tab === "samples" ? samplesView(plans) : academyView(state.list);
+  const body = tab === "week" ? weekView(plans) : tab === "list" ? listView(plans) : tab === "samples" ? samplesView(plans) : tab === "children" ? childrenView(plans) : academyView(state.list);
   return `<nav class="lh-bar ep-card" aria-label="Lesson plan views">
       <div class="lh-tabs">${tabs.map(([key, label, iconName]) => `<button class="lh-tab ${key === tab ? "is-active" : ""}" type="button" data-lp-tab="${key}" ${key === tab ? 'aria-current="page"' : ""}>${icon(iconName)}${label}</button>`).join("")}</div>
       <div class="cl-actions">${plans.length ? downloadButton("lesson-plans", { label: "Export plans" }) : ""}
-      ${canAuthor() && (tab !== "academy") ? `<button class="ep-button ep-button-primary" type="button" data-lp-new>${icon("plus")}${role() === "system" ? "New sample plan" : "New lesson plan"}</button>` : ""}</div>
+      ${canAuthor() && !["academy", "children"].includes(tab) ? `<button class="ep-button ep-button-primary" type="button" data-lp-new>${icon("plus")}${role() === "system" ? "New sample plan" : "New lesson plan"}</button>` : ""}</div>
     </nav>
+    ${tab === "week" || tab === "list" ? continueDrafts(plans) : ""}
     ${stats}
-    ${plans.some((plan) => plan.status === "missed") && tab !== "samples" && tab !== "academy" ? epNotice("Some lessons need rescheduling", "They weren't marked as taught after their time. Open each one to reschedule it, or mark it as taught.", { iconName: "triangle-alert", tone: "orange" }) : ""}
+    ${plans.some((plan) => plan.status === "missed") && !["samples", "academy", "children"].includes(tab) ? epNotice("Some lessons need rescheduling", "They weren't marked as taught after their time. Open each one to reschedule it, or mark it as taught.", { iconName: "triangle-alert", tone: "orange" }) : ""}
     ${body}`;
 }
 
@@ -299,25 +345,35 @@ function renderList() {
 function splitLessons(plans) {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  const byTime = [...plans].sort((a, b) => new Date(a.scheduledAt) - new Date(b.scheduledAt));
+  const shared = plans.filter((plan) => plan.status !== "draft");
+  const byTime = shared.filter((plan) => plan.scheduledAt).sort((a, b) => new Date(a.scheduledAt) - new Date(b.scheduledAt));
   const isNext = (plan) => plan.status === "scheduled" && new Date(plan.scheduledAt) >= today;
-  return { next: byTime.filter(isNext), earlier: byTime.filter((plan) => !isNext(plan)).reverse() };
+  const undated = shared.filter((plan) => !plan.scheduledAt);
+  return {
+    next: byTime.filter(isNext), undated: undated.filter((plan) => plan.status === "scheduled"),
+    earlier: [...byTime.filter((plan) => !isNext(plan)).reverse(), ...undated.filter((plan) => plan.status !== "scheduled")],
+  };
 }
 
 function myLessonsView(plans) {
-  if (!plans.length) return epEmptyState({ title: "No lessons yet", text: "When your parent or teacher schedules a lesson for you, it appears here.", action: '<a class="ep-button ep-button-secondary" href="#learning-week">Open My week</a>' });
-  const { next, earlier } = splitLessons(plans);
+  const newButton = canAuthor() ? `<button class="ep-button ep-button-primary" type="button" data-lp-new>${icon("plus")}New lesson plan</button>` : "";
+  if (!plans.length) return epEmptyState({ title: "No lessons yet", text: `Lessons your parent or teacher plans for you appear here.${canAuthor() ? " You can also plan your own." : ""}`, action: `${newButton}<a class="ep-button ep-button-secondary" href="#learning-week">Open My week</a>` });
+  const { next, undated, earlier } = splitLessons(plans);
+  const shared = plans.length - plans.filter((plan) => plan.status === "draft").length;
   const group = (title, iconName, list) => (list.length ? `<section class="lp-unscheduled"><h2 class="lw-heading">${icon(iconName)}${title}</h2><div class="lp-cards">${list.map((plan) => planCard(plan)).join("")}</div></section>` : "");
   return `<nav class="lh-bar ep-card" aria-label="My lessons">
       <a class="ep-button ep-button-secondary" href="#learning-week">${icon("calendar")}My week</a>
-      <div class="cl-actions">${downloadButton("lesson-plans", { label: "Download all" })}</div>
+      <div class="cl-actions">${shared ? downloadButton("lesson-plans", { label: "Download all" }) : ""}${newButton}</div>
     </nav>
+    ${continueDrafts(plans)}
     <div class="ep-grid ep-stats lh-stats">
       ${epStat({ value: String(next.length), label: "Coming up", iconName: "calendar", tone: "blue" })}
-      ${epStat({ value: String(plans.filter((plan) => plan.status === "taught").length), label: "Taught", iconName: "circle-check", tone: "green" })}
+      ${epStat({ value: String(plans.filter((plan) => plan.status === "taught").length), label: "Finished", iconName: "circle-check", tone: "green" })}
       ${epStat({ value: String(plans.filter((plan) => plan.status === "missed").length), label: "Needs rescheduling", iconName: "triangle-alert", tone: "orange" })}
     </div>
-    ${next.length ? group("Today and coming up", "calendar", next) : epNotice("Nothing coming up", "Your parent or teacher hasn't scheduled a new lesson yet.", { iconName: "calendar", tone: "blue" })}
+    ${next.length ? group("Today and coming up", "calendar", next) : epNotice("Nothing coming up", "No lesson has a date ahead of today.", { iconName: "calendar", tone: "blue" })}
+    ${group("No date yet", "calendar", undated)}
+    ${group("Other drafts", "file-pen-line", plans.filter((plan) => plan.status === "draft" && !(canAuthor() && latestDrafts(plans).includes(plan))))}
     ${group("Earlier lessons", "clock", earlier)}`;
 }
 
@@ -325,8 +381,9 @@ async function showMyLessons({ quiet }) {
   const route = "lesson-plans";
   if (!quiet) shell(route, epLoadingState("Loading your lessons…"));
   try {
-    const { plans } = await api("/api/lesson-plans?view=learner");
+    const { plans, canPlan } = await api("/api/lesson-plans?view=learner");
     if (currentRoute() !== route) return;
+    state.canPlan = canPlan;
     state.tab = "mine";
     state.list = { plans };
     shell(route, myLessonsView(plans));
@@ -342,22 +399,23 @@ export async function studyPlanLessons() {
   let body;
   try {
     const { plans } = await api("/api/lesson-plans?view=learner");
-    const { next, earlier } = splitLessons(plans);
+    const { next, undated, earlier } = splitLessons(plans);
+    const total = next.length + undated.length + earlier.length;
     const row = (plan) => {
-      const [label, tone, iconName] = planStatusInfo[plan.status];
+      const [label, tone, iconName] = planStatus(plan);
       return epRecord({
         title: plan.title, detail: [formatWhen(plan.scheduledAt), chapterLine(plan), plan.author.name].filter(Boolean).join(" · "),
         iconName, tone, badge: label, actions: `<button class="ep-button ep-button-secondary" type="button" data-lp-open="${plan.id}">Open</button>`,
       });
     };
-    const shown = [...next.slice(0, panelNext), ...earlier.slice(0, panelEarlier)];
+    const shown = [...[...next, ...undated].slice(0, panelNext), ...earlier.slice(0, panelEarlier)];
     body = shown.length ? `<div class="ep-record-list">${shown.map(row).join("")}</div>
-      <div class="ep-actions"><a class="ep-button ep-button-secondary" href="#lesson-plans">All my lessons (${plans.length}) ${icon("arrow")}</a></div>`
+      <div class="ep-actions"><a class="ep-button ep-button-secondary" href="#lesson-plans">All my lessons (${total}) ${icon("arrow")}</a></div>`
       : '<p class="ep-empty-line">No lessons yet. When your parent or teacher schedules a lesson for you, it appears here.</p>';
   } catch (error) {
     body = `<p class="ep-empty-line" role="alert">Your lessons couldn't be loaded. ${escapeHtml(error.message)}</p>`;
   }
-  return `<section class="ep-panel" data-lp-study-panel>${window.appShared.panelHeader("Lessons planned for you", "", "lesson")}<div class="ep-card ep-panel-body">${body}</div></section>`;
+  return `<section class="ep-panel" data-lp-study-panel>${window.appShared.panelHeader("My lessons", "", "lesson")}<div class="ep-card ep-panel-body">${body}</div></section>`;
 }
 
 // Only the panel is redrawn, so an activity being typed on Study plan is kept.
@@ -370,11 +428,12 @@ async function refreshStudyPlanLessons() {
 async function showList({ quiet = false } = {}) {
   const route = "lesson-plans";
   if (role() === "student") return showMyLessons({ quiet });
+  state.canPlan = true;
   const tabs = tabsFor();
   if (!tabs.some(([key]) => key === state.tab)) state.tab = tabs[0][0];
   if (!quiet) shell(route, epLoadingState("Loading lesson plans…"));
   try {
-    const view = state.tab === "samples" ? "samples" : state.tab === "academy" ? "academy" : "mine";
+    const view = state.tab === "samples" ? "samples" : ["academy", "children"].includes(state.tab) ? state.tab : "mine";
     const [list, coverage] = await Promise.all([
       api(`/api/lesson-plans?view=${view}`),
       view === "academy" ? api("/api/progress/coverage").catch(() => ({ teachers: [] })) : null,
@@ -395,6 +454,7 @@ function section(title, iconName, content) {
 
 function outcomeSection(plan) {
   if (plan.status !== "taught" || !plan.outcome) return "";
+  if (plan.outcome.selfMarked) return section("How the lesson went", "circle-check", `<p>${isStudent() ? "You marked this lesson as done." : `${escapeHtml(plan.author.name)} marked this lesson as done. It isn't a teacher's result.`}</p>`);
   const objectives = plan.objectives;
   return section("How the lesson went", "circle-check", `
     <p class="lp-outcome ${plan.outcome.result === "well" ? "is-good" : "is-again"}">${icon(plan.outcome.result === "well" ? "circle-check" : "refresh")}${plan.outcome.result === "well" ? "Went well" : "Needs another lesson"}</p>
@@ -420,13 +480,19 @@ function authorActions(plan) {
   }
   if (["scheduled", "missed"].includes(plan.status)) {
     buttons.push(`<button class="ep-button ep-button-primary" type="button" data-lp-teach>${icon("play")}Start lesson</button>`);
-    buttons.push(`<button class="ep-button ep-button-secondary" type="button" data-lp-mark>${icon("circle-check")}Mark as taught</button>`);
+    buttons.push(`<button class="ep-button ep-button-secondary" type="button" data-lp-mark>${icon("circle-check")}${isStudent() ? "Mark as done" : "Mark as taught"}</button>`);
   }
-  if (plan.status === "draft") buttons.push(`<button class="ep-button ep-button-primary" type="button" data-lp-schedule>${icon("calendar")}Schedule</button>`);
-  if (plan.status === "missed" || plan.status === "scheduled") buttons.push(`<button class="ep-button ep-button-quiet" type="button" data-lp-schedule>${icon("calendar")}Reschedule</button>`);
-  if (plan.canEdit) buttons.push(`<button class="ep-button ep-button-quiet" type="button" data-lp-edit="${plan.id}">${icon("pencil")}Edit</button>`);
-  buttons.push(`<button class="ep-button ep-button-quiet" type="button" data-lp-copy="${plan.id}">${icon("plus")}Copy</button>`);
-  if (["scheduled", "missed", "draft"].includes(plan.status)) buttons.push(`<button class="ep-button ep-button-quiet" type="button" data-lp-cancel>${icon("circle-x")}Cancel lesson</button>`);
+  if (canAuthor()) {
+    if (plan.status === "draft") {
+      buttons.push(`<button class="ep-button ep-button-primary" type="button" data-lp-edit="${plan.id}">${icon("pencil")}Continue</button>`);
+      if (!plan.untitled && plan.learners.length) buttons.push(`<button class="ep-button ep-button-secondary" type="button" data-lp-schedule>${icon("send")}${isStudent() ? "Add to my lessons" : "Share"}</button>`);
+    } else {
+      if (plan.canEdit) buttons.push(`<button class="ep-button ep-button-quiet" type="button" data-lp-schedule>${icon("calendar")}${plan.scheduledAt ? "Change the date" : "Add a date"}</button>`);
+      if (plan.canEdit) buttons.push(`<button class="ep-button ep-button-quiet" type="button" data-lp-edit="${plan.id}">${icon("pencil")}Edit</button>`);
+    }
+    buttons.push(`<button class="ep-button ep-button-quiet" type="button" data-lp-copy="${plan.id}">${icon("plus")}Copy</button>`);
+  }
+  if (["scheduled", "missed"].includes(plan.status)) buttons.push(`<button class="ep-button ep-button-quiet" type="button" data-lp-cancel>${icon("circle-x")}Cancel lesson</button>`);
   if (["draft", "cancelled"].includes(plan.status)) buttons.push(`<button class="ep-button ep-button-danger" type="button" data-lp-delete>${icon("trash")}Delete</button>`);
   return buttons.join("");
 }
@@ -434,10 +500,10 @@ function authorActions(plan) {
 function scheduleForm(plan) {
   if (!state.scheduling) return "";
   return `<form class="ep-card lp-panel lp-inline-form" data-lp-schedule-form>
-    <h3>${icon("calendar")}${plan.status === "draft" ? "Schedule this lesson" : "Choose a new time"}</h3>
-    <p class="cl-muted">${plan.learners.length ? `Families of ${escapeHtml(plan.learners.map((learner) => learner.name).join(", "))} will be told.` : "Choose the learners first: edit the plan."}</p>
-    <label class="ep-field"><span>Date and time</span><input type="datetime-local" name="scheduledAt" required value="${escapeHtml(localInputValue(plan.scheduledAt && new Date(plan.scheduledAt) > new Date() ? plan.scheduledAt : ""))}"></label>
-    <div class="ep-actions"><button class="ep-button ep-button-primary" type="submit">${icon("check")}Schedule</button><button class="ep-button ep-button-quiet" type="button" data-lp-schedule-close>Close</button></div>
+    <h3>${icon("calendar")}${plan.status === "draft" ? (isStudent() ? "Add to my lessons" : "Share this lesson") : "Choose the date"}</h3>
+    <p class="cl-muted">${isStudent() ? "Your parent and connected teachers can see it." : `Families of ${escapeHtml(plan.learners.map((learner) => learner.name).join(", "))} will be told.`}</p>
+    <label class="ep-field"><span>Date and time (optional)</span><input type="datetime-local" name="scheduledAt" value="${escapeHtml(localInputValue(plan.scheduledAt && new Date(plan.scheduledAt) > new Date() ? plan.scheduledAt : ""))}"></label>
+    <div class="ep-actions"><button class="ep-button ep-button-primary" type="submit">${icon("check")}${plan.status === "draft" ? (isStudent() ? "Add" : "Share") : "Save the date"}</button><button class="ep-button ep-button-quiet" type="button" data-lp-schedule-close>Close</button></div>
   </form>`;
 }
 
@@ -474,11 +540,11 @@ function teachOverlay(plan) {
   const mm = String(Math.floor(Math.max(0, teach.remaining) / 60)).padStart(2, "0");
   const ss = String(Math.max(0, teach.remaining) % 60).padStart(2, "0");
   return `<div class="lp-teach" role="dialog" aria-modal="true" aria-labelledby="lp-teach-title">
-    <header class="lp-teach-head"><div><p class="cl-eyebrow">Teaching · ${escapeHtml(lessonTypeLabels[plan.lessonType])}</p><h2 id="lp-teach-title">${escapeHtml(plan.title)}</h2></div>
+    <header class="lp-teach-head"><div><p class="cl-eyebrow">${isStudent() ? "Learning" : "Teaching"} · ${escapeHtml(lessonTypeLabel(plan.lessonType))}</p><h2 id="lp-teach-title">${escapeHtml(plan.title)}</h2></div>
       <button class="ep-button ep-button-quiet" type="button" data-lp-teach-close>${icon("close")}Close</button></header>
     <div class="lp-teach-body">
       <ol class="lp-teach-steps">${plan.steps.map((item, index) => `<li><button type="button" class="${index === teach.index ? "is-current" : ""} ${teach.done.includes(index) ? "is-done" : ""}" data-lp-step="${index}">
-        <span class="lp-tick">${teach.done.includes(index) ? icon("check") : index + 1}</span><span>${escapeHtml(item.title)}</span><small>${item.minutes} min</small></button></li>`).join("")}</ol>
+        <span class="lp-tick">${teach.done.includes(index) ? icon("check") : index + 1}</span><span>${escapeHtml(item.title)}</span><small>${lengthText(item.minutes)}</small></button></li>`).join("")}</ol>
       ${step ? `<section class="lp-teach-now">
         <p class="cl-eyebrow">Step ${teach.index + 1} of ${plan.steps.length}</p><h3>${escapeHtml(step.title)}</h3>
         <p class="lp-teach-detail">${escapeHtml(step.detail || "")}</p>
@@ -497,7 +563,9 @@ function teachOverlay(plan) {
 function backLink(plan, mine) {
   const places = { "learning-week": "Week", "lesson-plans": role() === "student" ? "My lessons" : "Lesson plans", "study-plan": "Study plan" };
   const from = sessionStorage.getItem("edupilotPlanFrom");
-  const route = role() === "student" ? (places[from] ? from : "lesson-plans") : !mine && role() === "parent" && !plan.isSample ? "learning-week" : "lesson-plans";
+  const route = isStudent() ? (places[from] ? from : "lesson-plans")
+    : !mine && !plan.isSample && ["learning-week", "lesson-plans"].includes(from) ? from
+      : !mine && role() === "parent" && !plan.isSample ? "learning-week" : "lesson-plans";
   return `<a class="lh-back" href="#${route}">${icon("arrow")}${places[route]}</a>`;
 }
 
@@ -505,12 +573,11 @@ function renderPlan() {
   const plan = state.plan.plan;
   const mine = state.plan.mine;
   const objectives = [...plan.objectives.map((item) => `<li>${item.code ? `<span class="cl-code">${escapeHtml(item.code)}</span>` : ""}<span>${escapeHtml(item.text)}</span></li>`), ...plan.customObjectives.map((item) => `<li><span>${escapeHtml(item)}</span></li>`)];
-  const totalMinutes = plan.steps.reduce((sum, step) => sum + step.minutes, 0);
   return `${backLink(plan, mine)}
     ${state.revisionOffered ? epNotice("Plan a revision lesson?", `Some objectives weren't fully met. <button class="ep-button ep-button-primary cl-small" type="button" data-lp-revision>${icon("refresh")}Draft a revision plan</button>`, { iconName: "refresh", tone: "orange" }) : ""}
     ${mine && plan.aiDrafted && plan.status === "draft" ? epNotice("AI draft: check before sharing", "Parts of this plan were drafted by AI. Read every step before you schedule it.", { iconName: "sparkles", tone: "purple" }) : ""}
     <section class="ep-card lp-hero">
-      <div class="lp-hero-top"><span class="lp-type">${icon("presentation")}${escapeHtml(lessonTypeLabels[plan.lessonType])} · ${plan.durationMinutes} min</span>${plan.isSample ? epBadge("Sample", "purple", "star") : planBadge(plan.status)}</div>
+      <div class="lp-hero-top"><span class="lp-type">${icon("presentation")}${escapeHtml(kindLine(plan))}</span>${plan.isSample ? epBadge("Sample", "purple", "star") : planBadge(plan)}</div>
       <h2>${escapeHtml(plan.title)}</h2>
       <ul class="lp-facts">
         ${plan.isSample ? "" : `<li>${icon("clock")}${escapeHtml(formatWhen(plan.scheduledAt))}</li>`}
@@ -528,7 +595,7 @@ function renderPlan() {
     <div class="lp-detail-grid">
       <div class="lp-detail-main">
         ${section("Objectives", "target", objectives.length ? `<ul class="lm-objectives">${objectives.join("")}</ul>` : "")}
-        ${section(`Steps · ${totalMinutes} min`, "workflow", plan.steps.length ? `<ol class="lp-steps">${plan.steps.map((step) => `<li><div class="lp-step-head"><strong>${escapeHtml(step.title)}</strong><span>${step.minutes} min</span></div>${step.detail ? `<p>${escapeHtml(step.detail)}</p>` : ""}</li>`).join("")}</ol>` : "")}
+        ${section(stepsHeading(plan), "workflow", plan.steps.length ? `<ol class="lp-steps">${plan.steps.map((step) => `<li><div class="lp-step-head"><strong>${escapeHtml(step.title)}</strong><span>${lengthText(step.minutes)}</span></div>${step.detail ? `<p>${escapeHtml(step.detail)}</p>` : ""}</li>`).join("")}</ol>` : "")}
         ${section("Support", "help", plan.support.struggle || plan.support.challenge ? `${plan.support.struggle ? `<p><b>If they struggle:</b> ${escapeHtml(plan.support.struggle)}</p>` : ""}${plan.support.challenge ? `<p><b>To stretch them:</b> ${escapeHtml(plan.support.challenge)}</p>` : ""}` : "")}
       </div>
       <div class="lp-detail-side">
@@ -554,8 +621,9 @@ async function showPlan({ quiet = false } = {}) {
   if (state.plan?.plan.id !== id) Object.assign(state, { marking: false, revisionOffered: false, scheduling: false, teach: null });
   if (!quiet) shell(route, epLoadingState("Loading the lesson…"));
   try {
-    const { plan } = await api(`/api/lesson-plans/${encodeURIComponent(id)}`);
+    const { plan, canPlan } = await api(`/api/lesson-plans/${encodeURIComponent(id)}`);
     if (currentRoute() !== route) return;
+    state.canPlan = canPlan;
     state.plan = { plan, mine: "privateNotes" in plan };
     redrawPlan();
   } catch (error) {
@@ -589,12 +657,12 @@ function goToStep(index) {
 
 function emptyForm(prefill = {}) {
   return {
-    id: null, status: "draft", title: prefill.title || "", lessonType: prefill.lessonType || "live", durationMinutes: 40, scheduledAt: "",
-    learnerIds: prefill.learnerIds || [], batchId: "", liveClassId: "",
+    id: null, status: "draft", title: prefill.title || "", lessonType: prefill.lessonType || (isStudent() ? "self_study" : "live"),
+    durationMinutes: isStudent() ? "" : 40, scheduledAt: "", learnerIds: prefill.learnerIds || [], batchId: "", liveClassId: "",
     subjectId: prefill.subjectId || "", subjectMode: !prefill.subjectId && !prefill.chapterId && prefill.subjectName ? "typed" : "list", otherBoard: "", otherGrade: "",
     subjectName: !prefill.subjectId && !prefill.chapterId ? prefill.subjectName || "" : "",
     chapterId: prefill.chapterId || "", topicId: "", objectiveIds: [], customObjectives: "",
-    materials: [], steps: defaultSteps(40), support: { struggle: "", challenge: "" },
+    materials: [], steps: isStudent() ? [] : defaultSteps(40), support: { struggle: "", challenge: "" },
     homeworkOn: false, homework: { title: "", details: "", dueAt: "" },
     checkContentId: "", parentTip: "", privateNotes: "", aiDrafted: false,
   };
@@ -602,12 +670,12 @@ function emptyForm(prefill = {}) {
 
 function formFromPlan(plan) {
   return {
-    ...emptyForm(), id: plan.id, status: plan.status, title: plan.title, lessonType: plan.lessonType, durationMinutes: plan.durationMinutes,
+    ...emptyForm(), id: plan.id, status: plan.status, title: plan.untitled ? "" : plan.title, lessonType: plan.lessonType || "", durationMinutes: plan.durationMinutes || "",
     scheduledAt: localInputValue(plan.scheduledAt), learnerIds: plan.learners.map((learner) => learner.id), batchId: plan.batchId || "",
-    liveClassId: plan.liveClassId || "", subjectId: plan.chapter?.subject.id || "", subjectName: plan.chapter ? "" : plan.subjectName,
-    subjectMode: plan.chapter ? "list" : plan.subjectName ? "typed" : "list",
+    liveClassId: plan.liveClassId || "", subjectId: plan.chapter?.subject.id || plan.subjectId || "", subjectName: plan.chapter || plan.subjectId ? "" : plan.subjectName,
+    subjectMode: plan.chapter || plan.subjectId ? "list" : plan.subjectName ? "typed" : "list",
     chapterId: plan.chapterId || "", topicId: plan.topicId || "", objectiveIds: plan.objectiveIds, customObjectives: plan.customObjectives.join("\n"),
-    materials: plan.materials, steps: plan.steps.length ? plan.steps : defaultSteps(plan.durationMinutes), support: plan.support,
+    materials: plan.materials, steps: plan.steps, support: plan.support,
     homeworkOn: Boolean(plan.homework), homework: plan.homework ? { ...plan.homework, dueAt: localInputValue(plan.homework.dueAt) } : { title: "", details: "", dueAt: "" },
     checkContentId: plan.checkContentId || "", parentTip: plan.parentTip, privateNotes: plan.privateNotes || "", aiDrafted: plan.aiDrafted,
   };
@@ -631,7 +699,7 @@ function subjectChoices() {
   const selectedOther = edit.form.subjectMode === "list" && edit.form.subjectId && !own.some((subject) => subject.id === edit.form.subjectId) ? libraryName(edit.form.subjectId) : "";
   return `<label class="ep-field"><span>Subject</span><select data-lp-subject>
       <option value="">Choose a subject</option>
-      ${own.length ? `<optgroup label="${role() === "parent" ? "Your children's subjects" : "Your learners' subjects"}">${own.map((subject) => `<option value="${subject.id}" ${edit.form.subjectMode === "list" && edit.form.subjectId === subject.id ? "selected" : ""}>${escapeHtml(`${subject.name} · ${subject.grade} · ${subject.board}`)}</option>`).join("")}</optgroup>` : ""}
+      ${own.length ? `<optgroup label="${isStudent() ? "My subjects" : role() === "parent" ? "Your children's subjects" : "Your learners' subjects"}">${own.map((subject) => `<option value="${subject.id}" ${edit.form.subjectMode === "list" && edit.form.subjectId === subject.id ? "selected" : ""}>${escapeHtml(`${subject.name} · ${subject.grade} · ${subject.board}`)}</option>`).join("")}</optgroup>` : ""}
       ${selectedOther ? `<option value="${edit.form.subjectId}" selected>${escapeHtml(selectedOther)}</option>` : ""}
       <option value="__other" ${edit.form.subjectMode === "other" ? "selected" : ""}>Another class or board…</option>
       <option value="__typed" ${edit.form.subjectMode === "typed" ? "selected" : ""}>A subject not in the library…</option>
@@ -663,14 +731,37 @@ function rowsEditor(kind, rows) {
   return `<ol class="lp-rows lp-step-rows">${rows.map((row, index) => `<li class="lp-row lp-step-row" data-lp-row="steps" data-index="${index}">
       <span class="lp-tick">${index + 1}</span>
       <input data-k="title" maxlength="120" placeholder="Step name" value="${escapeHtml(row.title)}" aria-label="Step ${index + 1} name">
-      <label class="lp-minutes"><input data-k="minutes" type="number" min="1" max="240" value="${row.minutes}" aria-label="Step ${index + 1} minutes"><span>min</span></label>
+      <label class="lp-minutes"><input data-k="minutes" type="number" min="1" max="240" value="${row.minutes || ""}" aria-label="Step ${index + 1} minutes"><span>min</span></label>
       <div class="lp-row-tools">
         <button class="ep-icon-button" type="button" data-lp-move="up" data-index="${index}" aria-label="Move up" ${index === 0 ? "disabled" : ""}>${icon("chevron", "lp-up")}</button>
         <button class="ep-icon-button" type="button" data-lp-remove="steps" data-index="${index}" aria-label="Remove">${icon("trash")}</button>
       </div>
-      <textarea data-k="detail" rows="2" maxlength="1500" placeholder="What the teacher and learner do" aria-label="Step ${index + 1} details">${escapeHtml(row.detail || "")}</textarea>
+      <textarea data-k="detail" rows="2" maxlength="1500" placeholder="${isStudent() ? "What I will do" : "What the teacher and learner do"}" aria-label="Step ${index + 1} details">${escapeHtml(row.detail || "")}</textarea>
     </li>`).join("")}</ol>
     <button class="cl-add" type="button" data-lp-add="steps">${icon("plus")}Add step</button>`;
+}
+
+// Minutes of the steps next to the lesson's length.
+function stepMinutes(form) {
+  const total = form.steps.reduce((sum, step) => sum + (Number(step.minutes) || 0), 0);
+  const length = Number(form.durationMinutes) || 0;
+  return { text: length ? `${total} of ${length} minutes` : `${total} minutes`, ok: !length || total === length };
+}
+
+// Only a few children need no search; a teacher can have many.
+const searchFrom = 7;
+function learnerPicker(options, form, batch) {
+  const { learners } = options;
+  const chosen = learners.filter((learner) => form.learnerIds.includes(learner.id) || batch?.learnerIds.includes(learner.id)).length;
+  return `<fieldset class="cp-subjects lp-learner-picker"><legend>${role() === "parent" ? "Children" : "Learners"} <small>needed to share</small>${batch ? ` <small>${escapeHtml(batch.name)} members are included</small>` : ""}</legend>
+    ${learners.length > 1 ? `<div class="lp-picker-tools">
+      ${learners.length >= searchFrom ? `<label class="lp-picker-search">${icon("search")}<input type="search" data-lp-learner-search placeholder="Search by name or class" aria-label="Search ${role() === "parent" ? "children" : "learners"}"></label>` : ""}
+      <button class="ep-button ep-button-secondary cl-small" type="button" data-lp-all="on">${icon("check")}Select all</button>
+      <button class="ep-button ep-button-quiet cl-small" type="button" data-lp-all="off">Clear</button>
+      <span class="cl-muted" data-lp-chosen aria-live="polite">${chosen} of ${learners.length} chosen</span></div>` : ""}
+    <div class="cp-chips">${learners.map((learner) => `<label class="cp-chip" data-lp-name="${escapeHtml(`${learner.name} ${learner.grade || ""}`.toLowerCase())}"><input type="checkbox" data-lp-learner value="${learner.id}" ${form.learnerIds.includes(learner.id) || batch?.learnerIds.includes(learner.id) ? "checked" : ""}><span>${icon("check")}${escapeHtml(learner.name)}${learner.grade ? ` · ${escapeHtml(learner.grade)}` : ""}</span></label>`).join("")}</div>
+    <p class="cl-muted" data-lp-none hidden>No one matches that search.</p>
+    ${learners.length > 1 ? '<p class="ep-caption">Everyone you choose shares this one plan, so an edit reaches them all. Attendance and results stay separate.</p>' : ""}</fieldset>`;
 }
 
 function renderEditor() {
@@ -680,23 +771,28 @@ function renderEditor() {
   const chapters = editorChapters();
   const chapter = chapters.find((item) => item.id === form.chapterId);
   const books = edit.chapters?.books || [];
-  const total = form.steps.reduce((sum, step) => sum + (Number(step.minutes) || 0), 0);
+  const minutes = stepMinutes(form);
   const isSample = role() === "system";
+  const student = isStudent();
+  let number = 0;
+  const numbered = () => `<span class="lp-step-no">${number += 1}</span>`;
   const batch = options.batches.find((item) => item.id === form.batchId);
   const field = (name, label, input) => `<label class="ep-field"><span>${label}</span>${input}</label>`;
-  return `<a class="lh-back" href="#lesson-plans">${icon("arrow")}Lesson plans</a>
+  return `<a class="lh-back" href="#lesson-plans">${icon("arrow")}${student ? "My lessons" : "Lesson plans"}</a>
     ${form.aiDrafted ? epNotice("AI draft: check before sharing", "AI suggested the steps, materials and homework from the class, chapter and objectives only — never your learners' names. Edit anything that doesn't fit.", { iconName: "sparkles", tone: "purple" }) : ""}
     <form class="lp-editor" data-lp-editor novalidate>
-      <section class="ep-card lp-panel">
-        <h3><span class="lp-step-no">1</span>${isSample ? "Sample plan" : "Who is it for?"}</h3>
-        ${isSample ? '<p class="cl-muted">Sample plans have no learners or dates. Teachers and parents copy them and adapt them.</p>'
+      <section class="ep-card lp-panel" data-lp-section="who">
+        <h3>${numbered()}${isSample ? "Sample plan" : student ? "What is the lesson?" : "Title and who it's for"}</h3>
+        ${isSample ? "" : `<p class="cl-muted">${student ? "Only the title is needed. Everything else is optional." : "Only the title and a child are needed. Everything else is optional."}</p>`}
+        ${field("title", "Title", `<input data-lp-field="title" maxlength="160" required value="${escapeHtml(form.title)}" placeholder="${escapeHtml(chapter ? `${chapter.title}: …` : "For example: Adding tens and ones")}">`)}
+        ${isSample ? '<p class="cl-muted">Sample plans have no learners or dates. Teachers and parents copy them and adapt them.</p>' : student ? ""
           : options.learners.length ? `${options.batches.length ? field("batch", "Batch (optional)", `<select data-lp-field="batchId"><option value="">No batch</option>${options.batches.map((item) => `<option value="${item.id}" ${item.id === form.batchId ? "selected" : ""}>${escapeHtml(item.name)} · ${item.learnerIds.length} learners</option>`).join("")}</select>`) : ""}
-            <fieldset class="cp-subjects"><legend>Learners${batch ? ` <small>${escapeHtml(batch.name)} members are included</small>` : ""}</legend><div class="cp-chips">${options.learners.map((learner) => `<label class="cp-chip"><input type="checkbox" data-lp-learner value="${learner.id}" ${form.learnerIds.includes(learner.id) || batch?.learnerIds.includes(learner.id) ? "checked" : ""}><span>${icon("check")}${escapeHtml(learner.name)}${learner.grade ? ` · ${escapeHtml(learner.grade)}` : ""}</span></label>`).join("")}</div></fieldset>`
+            ${learnerPicker(options, form, batch)}`
             : `<p class="cp-hint">${icon("info")}${role() === "parent" ? "Add a child in Child access to plan lessons for them. You can still save a draft." : "Accept a learner's request to plan lessons for them. You can still save a draft."}</p>`}
       </section>
 
-      <section class="ep-card lp-panel">
-        <h3><span class="lp-step-no">2</span>Chapter and topic</h3>
+      <section class="ep-card lp-panel" data-lp-section="chapter">
+        <h3>${numbered()}Subject and chapter</h3>
         <div class="ep-fields lp-fields">
           ${subjectChoices()}
           ${form.subjectMode !== "typed" && form.subjectId ? field("chapter", "Chapter", edit.loadingChapters ? '<select disabled><option>Loading…</option></select>'
@@ -705,42 +801,41 @@ function renderEditor() {
         </div>
       </section>
 
-      <section class="ep-card lp-panel">
-        <h3><span class="lp-step-no">3</span>Objectives</h3>
+      <section class="ep-card lp-panel" data-lp-section="objectives">
+        <h3>${numbered()}${student ? "What I want to learn" : "Objectives"}</h3>
         ${chapter?.objectives.length ? `<div class="lp-checks">${chapter.objectives.map((objective) => `<label class="ep-check lp-check"><input type="checkbox" data-lp-objective value="${objective.id}" ${form.objectiveIds.includes(objective.id) ? "checked" : ""}><span>${objective.code ? `<b>${escapeHtml(objective.code)}</b> ` : ""}${escapeHtml(objective.text)}</span></label>`).join("")}</div>`
           : `<p class="cl-muted">${chapter ? "This chapter has no objectives in the library yet." : "Choose a chapter to pick its objectives."}</p>`}
-        ${field("custom", "Your own objectives (one per line, optional)", `<textarea data-lp-field="customObjectives" rows="2" maxlength="3000" placeholder="By the end, the learner can…">${escapeHtml(form.customObjectives)}</textarea>`)}
+        ${field("custom", student ? "My goals (one per line)" : "Your own objectives (one per line)", `<textarea data-lp-field="customObjectives" rows="2" maxlength="3000" placeholder="${student ? "By the end, I can…" : "By the end, the learner can…"}">${escapeHtml(form.customObjectives)}</textarea>`)}
       </section>
 
-      ${!form.id ? `<section class="ep-card lp-panel lp-start">
-        <h3><span class="lp-step-no">4</span>How do you want to start?</h3>
+      ${edit.isNew ? `<section class="ep-card lp-panel lp-start" data-lp-section="start">
+        <h3>${numbered()}How do you want to start?</h3>
         <div class="lp-start-options">
           <button type="button" class="lp-start-option" data-lp-start="blank">${icon("file")}<strong>Standard steps</strong><small>Warm-up, teach, practise, check</small></button>
           <button type="button" class="lp-start-option" data-lp-start="copy">${icon("layers")}<strong>Copy a plan</strong><small>One of yours or a sample</small></button>
-          <button type="button" class="lp-start-option" data-lp-start="ai" ${edit.aiBusy ? "disabled" : ""}>${icon("sparkles")}<strong>${edit.aiBusy ? "Drafting…" : "Draft with AI"}</strong><small>Uses the class, chapter and objectives only</small></button>
+          ${student ? "" : `<button type="button" class="lp-start-option" data-lp-start="ai" ${edit.aiBusy ? "disabled" : ""}>${icon("sparkles")}<strong>${edit.aiBusy ? "Drafting…" : "Draft with AI"}</strong><small>Uses the class, chapter and objectives only</small></button>`}
         </div>
-        ${edit.copyList ? `<div class="lp-copy-list">${edit.copyList.length ? edit.copyList.map((plan) => `<button type="button" class="lp-copy-item" data-lp-copy-from="${plan.id}">${plan.isSample ? epBadge("Sample", "purple") : planBadge(plan.status)}<strong>${escapeHtml(plan.title)}</strong><small>${escapeHtml(chapterLine(plan))}</small></button>`).join("") : '<p class="cl-muted">No plans to copy yet.</p>'}</div>` : ""}
+        ${edit.copyList ? `<div class="lp-copy-list">${edit.copyList.length ? edit.copyList.map((plan) => `<button type="button" class="lp-copy-item" data-lp-copy-from="${plan.id}">${plan.isSample ? epBadge("Sample", "purple") : planBadge(plan)}<strong>${escapeHtml(plan.title)}</strong><small>${escapeHtml(chapterLine(plan))}</small></button>`).join("") : '<p class="cl-muted">No plans to copy yet.</p>'}</div>` : ""}
       </section>` : ""}
 
-      <section class="ep-card lp-panel">
-        <h3><span class="lp-step-no">${form.id ? 4 : 5}</span>The lesson</h3>
+      <section class="ep-card lp-panel" data-lp-section="lesson">
+        <h3>${numbered()}The lesson</h3>
         <div class="ep-fields lp-fields">
-          ${field("title", "Title", `<input data-lp-field="title" maxlength="160" required value="${escapeHtml(form.title)}" placeholder="${escapeHtml(chapter ? `${chapter.title}: …` : "For example: Adding tens and ones")}">`)}
-          ${field("type", "Lesson type", `<select data-lp-field="lessonType">${Object.entries(lessonTypeLabels).map(([key, label]) => `<option value="${key}" ${key === form.lessonType ? "selected" : ""}>${label}</option>`).join("")}</select>`)}
-          ${field("duration", "Length (minutes)", `<input data-lp-field="durationMinutes" type="number" min="5" max="240" value="${form.durationMinutes}">`)}
-          ${isSample ? "" : field("when", "Date and time", `<input data-lp-field="scheduledAt" type="datetime-local" value="${escapeHtml(form.scheduledAt)}">`)}
+          ${field("type", "Lesson type", `<select data-lp-field="lessonType"><option value="">Not chosen</option>${Object.entries(lessonTypeLabels).map(([key, label]) => `<option value="${key}" ${key === form.lessonType ? "selected" : ""}>${label}</option>`).join("")}</select>`)}
+          ${field("duration", "Length (minutes)", `<input data-lp-field="durationMinutes" type="number" min="5" max="240" value="${escapeHtml(form.durationMinutes || "")}">`)}
+          ${isSample ? "" : field("when", "Date and time (can be added later)", `<input data-lp-field="scheduledAt" type="datetime-local" value="${escapeHtml(form.scheduledAt)}">`)}
           ${isEducator() && form.lessonType === "live" && options.liveClasses.length ? field("live", "Live class (optional)", `<select data-lp-field="liveClassId"><option value="">Not linked</option>${options.liveClasses.map((item) => `<option value="${item.id}" ${item.id === form.liveClassId ? "selected" : ""}>${escapeHtml(item.title)} · ${escapeHtml(formatWhen(item.scheduledAt))}</option>`).join("")}</select>`) : ""}
         </div>
       </section>
 
-      <section class="ep-card lp-panel">
-        <div class="lp-panel-head"><h3>${icon("workflow")}Steps</h3><span class="lp-total ${total === Number(form.durationMinutes) ? "is-ok" : "is-off"}">${total} of ${form.durationMinutes} minutes</span></div>
+      <section class="ep-card lp-panel" data-lp-section="steps">
+        <div class="lp-panel-head"><h3>${icon("workflow")}Steps</h3><span class="lp-total ${minutes.ok ? "is-ok" : "is-off"}" data-lp-total>${minutes.text}</span></div>
         ${rowsEditor("steps", form.steps)}
       </section>
 
-      <section class="ep-card lp-panel"><h3>${icon("folder-open")}Materials</h3>${rowsEditor("materials", form.materials)}</section>
+      <section class="ep-card lp-panel" data-lp-section="materials"><h3>${icon("folder-open")}Materials</h3>${rowsEditor("materials", form.materials)}</section>
 
-      <section class="ep-card lp-panel">
+      ${student ? "" : `<section class="ep-card lp-panel" data-lp-section="support">
         <h3>${icon("help")}Support</h3>
         <div class="ep-fields lp-fields">
           ${field("struggle", "If they struggle", `<textarea data-lp-support="struggle" rows="3" maxlength="1500">${escapeHtml(form.support.struggle)}</textarea>`)}
@@ -748,31 +843,32 @@ function renderEditor() {
         </div>
       </section>
 
-      <section class="ep-card lp-panel">
+      <section class="ep-card lp-panel" data-lp-section="homework">
         <label class="cl-switch"><input type="checkbox" data-lp-homework ${form.homeworkOn ? "checked" : ""}><span></span>Set homework</label>
         ${form.homeworkOn ? `<div class="ep-fields lp-fields">
           ${field("hw-title", "Homework title", `<input data-lp-hw="title" maxlength="160" value="${escapeHtml(form.homework.title)}">`)}
           ${isSample ? "" : field("hw-due", "Due (optional, 3 days after the lesson if empty)", `<input data-lp-hw="dueAt" type="datetime-local" value="${escapeHtml(form.homework.dueAt || "")}">`)}
           <label class="ep-field lp-wide"><span>What to do</span><textarea data-lp-hw="details" rows="3" maxlength="3000">${escapeHtml(form.homework.details)}</textarea></label>
-        </div><p class="ep-caption">When the lesson is scheduled, the homework goes to the learners' Schoolwork.</p>` : ""}
-      </section>
+        </div><p class="ep-caption">When the lesson is shared, the homework goes to the learners' Schoolwork. If neither the lesson nor the homework has a date, it goes there once you add one.</p>` : ""}
+      </section>`}
 
-      <section class="ep-card lp-panel">
-        <h3>${icon("clipboard-check")}Check and notes</h3>
+      ${student && !chapter?.quizzes.length ? "" : `<section class="ep-card lp-panel" data-lp-section="check">
+        <h3>${icon("clipboard-check")}${student ? "Check what I learned" : "Check and notes"}</h3>
         <div class="ep-fields lp-fields">
           ${chapter?.quizzes.length ? field("check", "Check with the chapter's Practice quiz", `<select data-lp-field="checkContentId"><option value="">No quiz</option>${chapter.quizzes.map((quiz) => `<option value="${quiz.id}" ${quiz.id === form.checkContentId ? "selected" : ""}>Practice quiz · ${quiz.questions} questions</option>`).join("")}</select>`) : ""}
-          <label class="ep-field lp-wide"><span>Tip for parents</span><textarea data-lp-field="parentTip" rows="2" maxlength="1500" placeholder="How a parent can help at home">${escapeHtml(form.parentTip)}</textarea></label>
-          <label class="ep-field lp-wide"><span>${icon("lock")}Private notes (only you see these)</span><textarea data-lp-field="privateNotes" rows="2" maxlength="3000">${escapeHtml(form.privateNotes)}</textarea></label>
+          ${student ? "" : `<label class="ep-field lp-wide"><span>Tip for parents</span><textarea data-lp-field="parentTip" rows="2" maxlength="1500" placeholder="How a parent can help at home">${escapeHtml(form.parentTip)}</textarea></label>
+          <label class="ep-field lp-wide"><span>${icon("lock")}Private notes (only you see these)</span><textarea data-lp-field="privateNotes" rows="2" maxlength="3000">${escapeHtml(form.privateNotes)}</textarea></label>`}
         </div>
-      </section>
+      </section>`}
 
       <div class="ep-card lp-save">
         ${state.edit.materialId ? `<p class="ep-caption lp-wide">${icon("folder-open")}This plan goes with a file under review. It's shared and scheduled when the file is finalized.</p>
         <button class="ep-button ep-button-primary" type="submit" data-lp-save="draft">${icon("check")}${form.id ? "Save the plan" : "Save and add to the file"}</button>
         <a class="ep-button ep-button-quiet" href="#materials" data-lp-material-back="${escapeHtml(state.edit.materialId)}">Cancel</a>` : `
-        <button class="ep-button ep-button-secondary" type="submit" data-lp-save="draft">${icon("file")}${form.id && form.status !== "draft" ? "Save changes" : isSample ? "Save sample plan" : "Save as draft"}</button>
-        ${!isSample && form.status === "draft" ? `<button class="ep-button ep-button-primary" type="submit" data-lp-save="schedule">${icon("calendar")}Save and schedule</button>` : ""}
-        <a class="ep-button ep-button-quiet" href="#lesson-plans">Cancel</a>`}
+        ${!isSample && form.status === "draft" ? `<button class="ep-button ep-button-primary" type="submit" data-lp-save="schedule">${icon("send")}${student ? "Add to my lessons" : "Save and share"}</button>` : ""}
+        <button class="ep-button ep-button-${isSample || form.status !== "draft" ? "primary" : "secondary"}" type="submit" data-lp-save="draft">${icon("file")}${form.id && form.status !== "draft" ? "Save changes" : isSample ? "Save sample plan" : "Save as draft"}</button>
+        ${autosaves(edit) ? `<button class="ep-button ep-button-quiet" type="button" data-lp-discard aria-label="Delete draft" ${form.id ? "" : "hidden"}>${icon("trash")}Delete draft</button>` : '<a class="ep-button ep-button-quiet" href="#lesson-plans">Cancel</a>'}`}
+        <p class="lp-saved ${edit.saveError ? "is-error" : ""}" data-lp-saved role="status">${escapeHtml(edit.saveText || startText(edit))}</p>
       </div>
     </form>`;
 }
@@ -798,25 +894,134 @@ function readEditor() {
 }
 
 function redrawEditor() {
-  shell("lesson-plan-edit", renderEditor());
+  if (currentRoute() === "lesson-plan-edit") shell("lesson-plan-edit", renderEditor());
 }
 
-function planBody() {
-  const form = state.edit.form;
+/* ---------- drafts save themselves ---------- */
+
+const autosaveDelay = 2000;
+const retryDelay = 15000;
+// Changes to a shared lesson aren't saved while typing. They're kept here if someone leaves, until the page is reloaded.
+const unsavedEdits = new Map();
+
+// Sample plans are public at once, a shared lesson is already with families, and a draft in review is read by others: none of them save themselves.
+const autosaves = (edit) => edit.form.status === "draft" && role() !== "system" && !edit.inReview;
+
+function startText(edit) {
+  if (autosaves(edit)) return edit.form.id ? "Draft. It saves by itself, and only you can see it." : "Saves by itself as a draft that only you can see.";
+  return edit.form.id && role() !== "system" ? "Others can see this plan, so changes are saved only when you press Save." : "";
+}
+
+function saveStatus(edit, message, error = false) {
+  Object.assign(edit, { saveText: message, saveError: error });
+  if (edit !== state.edit) return;
+  const line = document.querySelector("[data-lp-saved]");
+  if (line) {
+    line.textContent = message;
+    line.classList.toggle("is-error", error);
+  }
+  const discard = document.querySelector("[data-lp-discard]");
+  if (discard) discard.hidden = !edit.form.id;
+}
+
+// Something in the form changed.
+function touchEditor() {
+  const edit = state.edit;
+  if (!edit) return;
+  edit.dirty = true;
+  if (!autosaves(edit)) return;
+  clearTimeout(edit.timer);
+  edit.timer = setTimeout(() => void saveDraft(edit), autosaveDelay);
+}
+
+// Saves one after another, so a new plan is never created twice. closing: the page may be about to go away.
+function saveDraft(edit, { closing = false } = {}) {
+  clearTimeout(edit.timer);
+  if (!edit.dirty || !autosaves(edit)) return edit.saving;
+  edit.saving = edit.saving.then(async () => {
+    if (!edit.dirty || edit.done || edit.userId !== currentApiUserId()) return;
+    const { form } = edit;
+    const body = JSON.stringify({ ...planBody(edit), draft: true });
+    edit.dirty = false;
+    saveStatus(edit, "Saving…");
+    try {
+      // A browser finishes a small request even when the page closes.
+      const options = { body, keepalive: closing && body.length < 20000 };
+      if (form.id) await api(`/api/lesson-plans/${form.id}`, { method: "PUT", ...options });
+      else {
+        form.id = (await api("/api/lesson-plans", { method: "POST", ...options })).id;
+        rememberDraft(edit);
+      }
+      saveStatus(edit, `Saved as a draft at ${formatWhen(new Date().toISOString(), { withDay: false })}.`);
+    } catch (error) {
+      edit.dirty = true;
+      saveStatus(edit, `Not saved yet: ${error.message}`, true);
+      if (!edit.left) edit.timer = setTimeout(() => void saveDraft(edit), retryDelay);
+    }
+  });
+  return edit.saving;
+}
+
+// Reloading the page opens this draft again instead of an empty form.
+function rememberDraft(edit) {
+  if (edit !== state.edit || edit.left) return;
+  edit.key = JSON.stringify({ id: edit.form.id, ...(edit.materialId ? { materialId: edit.materialId } : {}) });
+  sessionStorage.setItem("edupilotPlanEdit", edit.key);
+}
+
+function leaveEditor() {
+  const edit = state.edit;
+  if (!edit || edit.left || edit.done) return;
+  edit.left = true;
+  if (autosaves(edit)) void saveDraft(edit);
+  else if (edit.dirty && edit.form.id) {
+    unsavedEdits.set(edit.form.id, { userId: edit.userId, form: edit.form });
+    toast("Your changes aren't saved yet. Open Edit again to finish them.");
+  }
+}
+
+window.addEventListener("hashchange", () => {
+  if (currentRoute() !== "lesson-plan-edit") leaveEditor();
+});
+// Switching to another app on a phone can be the last thing the page hears.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && state.edit && !state.edit.left) void saveDraft(state.edit, { closing: true });
+});
+window.addEventListener("pagehide", () => {
+  if (state.edit && !state.edit.left) void saveDraft(state.edit, { closing: true });
+});
+window.addEventListener("beforeunload", (event) => {
+  const edit = state.edit;
+  if ((edit && !edit.left && !edit.done && edit.dirty && !autosaves(edit)) || unsavedEdits.size) event.preventDefault();
+});
+
+// Goes back to the part of the form where the author stopped.
+function openSection(name) {
+  const target = name && name !== "who" ? document.querySelector(`[data-lp-section="${name}"]`) : null;
+  if (!target) return;
+  target.scrollIntoView({ block: "start" });
+  target.classList.add("is-resumed");
+  target.querySelector("input, select, textarea, button")?.focus({ preventScroll: true });
+}
+
+function planBody(edit = state.edit) {
+  const { form } = edit;
+  const chapterId = form.subjectMode === "typed" ? null : form.chapterId || null;
   const toIso = (value) => (value ? new Date(value).toISOString() : null);
   return {
-    title: form.title.trim(), lessonType: form.lessonType, durationMinutes: Number(form.durationMinutes),
+    title: form.title.trim(), lessonType: form.lessonType || null, durationMinutes: Number(form.durationMinutes) || null,
     scheduledAt: role() === "system" ? null : toIso(form.scheduledAt),
     learnerIds: form.learnerIds,
     batchId: form.batchId || null, liveClassId: form.lessonType === "live" ? form.liveClassId || null : null,
-    chapterId: form.subjectMode === "typed" ? null : form.chapterId || null, topicId: form.subjectMode === "typed" ? null : form.topicId || null,
+    chapterId, topicId: chapterId ? form.topicId || null : null, subjectId: form.subjectMode === "typed" ? null : form.subjectId || null,
     subjectName: form.subjectMode === "typed" ? form.subjectName.trim() : "",
-    objectiveIds: form.subjectMode === "typed" ? [] : form.objectiveIds,
+    objectiveIds: chapterId ? form.objectiveIds : [],
     customObjectives: form.customObjectives.split("\n").map((line) => line.trim()).filter(Boolean),
-    materials: form.materials.filter((item) => item.label || item.url), steps: form.steps.filter((step) => step.title || step.detail),
+    materials: form.materials.filter((item) => item.label || item.url), steps: form.steps.filter((step) => step.title || step.detail).map((step) => ({ ...step, minutes: step.minutes || null })),
     support: form.support,
     homework: form.homeworkOn ? { title: form.homework.title, details: form.homework.details, dueAt: toIso(form.homework.dueAt) } : null,
-    checkContentId: form.checkContentId || null, parentTip: form.parentTip, privateNotes: form.privateNotes, aiDrafted: form.aiDrafted,
+    checkContentId: chapterId ? form.checkContentId || null : null, parentTip: form.parentTip, privateNotes: form.privateNotes, aiDrafted: form.aiDrafted,
+    resumeSection: edit.section || "", materialId: edit.linked ? null : edit.materialId,
   };
 }
 
@@ -841,33 +1046,55 @@ async function loadEditorChapters() {
 
 async function showEditor() {
   const route = "lesson-plan-edit";
-  if (!canAuthor()) return shell(route, epEmptyState({ title: "Lesson plans", text: "Teachers, tutors and parents plan lessons. Yours are in My lessons.", action: '<a class="ep-button ep-button-primary" href="#learning-week">Open My week</a>' }));
+  const key = sessionStorage.getItem("edupilotPlanEdit") || "{}";
+  const previous = state.edit;
+  // The page was drawn again while someone was typing: keep the form as it is.
+  if (previous && !previous.left && !previous.done && previous.key === key && previous.userId === currentApiUserId()) return redrawEditor();
+  state.edit = null;
   shell(route, epLoadingState("Opening the planner…"));
   try {
-    const prefill = JSON.parse(sessionStorage.getItem("edupilotPlanEdit") || "{}");
+    await previous?.saving;
+    const prefill = JSON.parse(key);
     const [options] = await Promise.all([api("/api/lesson-plans/options"), loadCurriculumOptions().catch(() => null)]);
+    state.canPlan = true;
     if (prefill.chapterId && !prefill.subjectId && !prefill.id) {
       prefill.subjectId = (await api(`/api/learn/chapters/${encodeURIComponent(prefill.chapterId)}`)).chapter.subject.id;
     }
     let form = emptyForm(prefill);
+    let plan = null;
     if (prefill.id) {
-      const { plan } = await api(`/api/lesson-plans/${encodeURIComponent(prefill.id)}`);
+      ({ plan } = await api(`/api/lesson-plans/${encodeURIComponent(prefill.id)}`));
+      if (!plan.canEdit) throw new Error("This lesson can't be changed. Copy it instead.");
       form = formFromPlan(plan);
+    } else if (options.learners.length === 1 && !form.learnerIds.length) form.learnerIds = [options.learners[0].id];
+    const unsaved = unsavedEdits.get(form.id);
+    if (unsaved?.userId === currentApiUserId()) {
+      form = { ...unsaved.form, status: form.status };
+      toast("Your unsaved changes are back. Press Save changes to keep them.");
     }
-    if (form.subjectId && !options.subjects.some((subject) => subject.id === form.subjectId)) {
+    if (form.subjectId && form.subjectMode === "list" && !options.subjects.some((subject) => subject.id === form.subjectId)) {
       const library = curriculumOptions();
       for (const board of library?.boards || []) for (const grade of board.grades) {
         if (grade.subjects.some((subject) => subject.id === form.subjectId)) Object.assign(form, { subjectMode: "other", otherBoard: board.slug, otherGrade: grade.code });
       }
     }
     if (currentRoute() !== route) return;
-    state.edit = { form, options, chapters: null, copyList: null, aiBusy: false, materialId: prefill.materialId || null };
+    const edit = {
+      form, options, chapters: null, copyList: null, aiBusy: false, key, userId: currentApiUserId(), isNew: !prefill.id,
+      // linked: the file already has this plan. A draft that never got that far still remembers its file.
+      materialId: prefill.materialId || plan?.materialId || null, linked: Boolean(plan?.inReview),
+      inReview: Boolean(plan?.inReview), section: plan?.resumeSection || "", saving: Promise.resolve(), dirty: Boolean(unsaved),
+    };
+    state.edit = edit;
+    unsavedEdits.delete(form.id);
     await loadEditorChapters();
     if (prefill.chapterId && !prefill.id) {
       const chapter = editorChapters().find((item) => item.id === prefill.chapterId);
       if (chapter) form.objectiveIds = chapter.objectives.map((objective) => objective.id);
     }
-    if (currentRoute() === route) redrawEditor();
+    if (currentRoute() !== route || state.edit !== edit) return;
+    redrawEditor();
+    if (plan?.status === "draft") openSection(edit.section);
   } catch (error) {
     if (currentRoute() === route) shell(route, errorCard("Planner unavailable", error));
   }
@@ -896,42 +1123,65 @@ async function aiDraft() {
       title: form.title || draft.title, steps: draft.steps, materials: draft.materials.length ? draft.materials : form.materials,
       support: draft.support, parentTip: draft.parentTip || form.parentTip, aiDrafted: true,
     });
+    touchEditor();
     if (draft.homework) Object.assign(form, { homeworkOn: true, homework: { ...form.homework, title: draft.homework.title, details: draft.homework.details } });
     toast(message);
   } catch (error) {
     toast(error.message);
   } finally {
     edit.aiBusy = false;
-    redrawEditor();
+    if (edit === state.edit) redrawEditor();
   }
+}
+
+// Opens the part of the form with the missing answer.
+function askFor(selector, message) {
+  const input = document.querySelector(selector);
+  input?.scrollIntoView({ block: "center" });
+  input?.focus({ preventScroll: true });
+  throw new Error(message);
 }
 
 async function saveEditor(mode) {
   readEditor();
-  const form = state.edit.form;
-  const body = planBody();
-  if (!body.title) throw new Error("Give the lesson a title.");
-  if (mode === "schedule" && !body.scheduledAt) throw new Error("Choose the date and time before scheduling.");
-  if (mode === "schedule" && !body.learnerIds.length && !body.batchId) throw new Error("Choose at least one learner before scheduling.");
-  let id = form.id;
-  if (id) await api(`/api/lesson-plans/${id}`, { method: "PUT", body: JSON.stringify(body) });
-  else id = (await api("/api/lesson-plans", { method: "POST", body: JSON.stringify(body) })).id;
-  const materialId = state.edit.materialId;
-  if (materialId) {
+  const edit = state.edit;
+  const { form } = edit;
+  const wasSaved = Boolean(form.id) && !edit.isNew;
+  // "Save as draft" takes an unfinished plan; sharing, a file's plan and a sample need the title.
+  const unfinished = mode === "draft" && autosaves(edit) && !edit.materialId;
+  const body = planBody(edit);
+  if (!unfinished && !body.title) askFor('[data-lp-field="title"]', "Give the lesson a title.");
+  if ((mode === "schedule" || (form.id && form.status !== "draft")) && !isStudent() && role() !== "system" && !body.learnerIds.length && !body.batchId) {
+    askFor("[data-lp-learner]", "Choose at least one child.");
+  }
+  clearTimeout(edit.timer);
+  await edit.saving;
+  const saved = JSON.stringify(unfinished ? { ...body, draft: true } : body);
+  let result = {};
+  if (form.id) result = await api(`/api/lesson-plans/${form.id}`, { method: "PUT", body: saved });
+  else {
+    form.id = (await api("/api/lesson-plans", { method: "POST", body: saved })).id;
+    rememberDraft(edit);
+  }
+  const { id } = form;
+  if (edit.materialId) {
     // A plan made from a file under review stays a draft; it's scheduled when the file is finalized.
-    if (!form.id) await api(`/api/materials/${encodeURIComponent(materialId)}/plan`, { method: "POST", body: JSON.stringify({ planId: id }) });
-    toast(form.id ? "Lesson plan saved." : "Lesson plan added to the file.");
+    const { materialId } = edit;
+    if (!edit.linked) await api(`/api/materials/${encodeURIComponent(materialId)}/plan`, { method: "POST", body: JSON.stringify({ planId: id }) });
+    toast(edit.linked ? "Lesson plan saved." : "Lesson plan added to the file.");
+    edit.done = true;
     sessionStorage.removeItem("edupilotPlanEdit");
     sessionStorage.setItem("edupilotMaterialOpen", materialId);
     window.location.hash = "materials";
     return;
   }
   if (mode === "schedule") {
-    const result = await api(`/api/lesson-plans/${id}/schedule`, { method: "POST", body: JSON.stringify({ scheduledAt: body.scheduledAt }) });
-    toast(result.message);
+    const shared = await api(`/api/lesson-plans/${id}/schedule`, { method: "POST", body: JSON.stringify({ scheduledAt: body.scheduledAt }) });
+    toast(shared.message);
   } else {
-    toast(form.id ? "Lesson plan saved." : role() === "system" ? "Sample plan saved." : "Saved as a draft.");
+    toast(form.status !== "draft" ? result.message : role() === "system" ? (wasSaved ? "Lesson plan saved." : "Sample plan saved.") : "Saved as a draft.");
   }
+  edit.done = true;
   sessionStorage.removeItem("edupilotPlanEdit");
   openPlan(id);
 }
@@ -950,6 +1200,12 @@ export function handleLessonPlansRealtime(message) {
   if (route === "lesson-plans") void showList({ quiet: true });
   if (route === "study-plan" && role() === "student") void refreshStudyPlanLessons();
   if (route === "lesson-plan" && !state.marking && !state.teach && !state.scheduling) void showPlan({ quiet: true });
+}
+
+// A student ticks off their own lesson; there is nothing to fill in.
+async function markOwnDone(plan) {
+  toast((await api(`/api/lesson-plans/${plan.id}/taught`, { method: "POST", body: JSON.stringify({ result: "well" }) })).message);
+  await showPlan({ quiet: true });
 }
 
 async function copyAndEdit(id) {
@@ -993,6 +1249,7 @@ document.addEventListener("click", async (event) => {
       state.scheduling = false;
       return redrawPlan();
     }
+    if ("lpMark" in data && isStudent()) return void await markOwnDone(plan);
     if ("lpMark" in data) {
       state.marking = true;
       return redrawPlan();
@@ -1019,13 +1276,14 @@ document.addEventListener("click", async (event) => {
       if (!state.teach.done.includes(state.teach.index)) state.teach.done.push(state.teach.index);
       if (state.teach.index >= plan.steps.length - 1) {
         state.teach = null;
+        if (isStudent()) return void await markOwnDone(plan);
         state.marking = true;
         return redrawPlan();
       }
       return goToStep(state.teach.index + 1);
     }
     if ("lpCancel" in data) {
-      if (!window.confirm("Cancel this lesson? Families will be told if it was scheduled.")) return;
+      if (!window.confirm(isStudent() ? "Cancel this lesson?" : "Cancel this lesson? Families will be told.")) return;
       toast((await api(`/api/lesson-plans/${plan.id}/cancel`, { method: "POST", body: "{}" })).message);
       return void showPlan({ quiet: true });
     }
@@ -1043,14 +1301,41 @@ document.addEventListener("click", async (event) => {
     }
     // Editor
     if (!state.edit || currentRoute() !== "lesson-plan-edit") return;
+    if ("lpDiscard" in data) {
+      if (!window.confirm("Delete this draft? This can't be undone.")) return;
+      const edit = state.edit;
+      edit.done = true;
+      clearTimeout(edit.timer);
+      try {
+        await edit.saving;
+        toast((await api(`/api/lesson-plans/${edit.form.id}`, { method: "DELETE" })).message);
+      } catch (error) {
+        edit.done = false;
+        throw error;
+      }
+      sessionStorage.removeItem("edupilotPlanEdit");
+      window.location.hash = "lesson-plans";
+      return;
+    }
+    if (data.lpAll) {
+      // With a search, only the names shown are chosen or cleared.
+      document.querySelectorAll("[data-lp-name]").forEach((chip) => {
+        if (!chip.hidden) chip.querySelector("input").checked = data.lpAll === "on";
+      });
+      readEditor();
+      showChosen();
+      return touchEditor();
+    }
     if (data.lpAdd) {
       readEditor();
       state.edit.form[data.lpAdd].push(data.lpAdd === "steps" ? { title: "", minutes: 5, detail: "" } : { label: "", url: "" });
+      touchEditor();
       return redrawEditor();
     }
     if (data.lpRemove) {
       readEditor();
       state.edit.form[data.lpRemove].splice(Number(data.index), 1);
+      touchEditor();
       return redrawEditor();
     }
     if (data.lpMove) {
@@ -1058,12 +1343,14 @@ document.addEventListener("click", async (event) => {
       const steps = state.edit.form.steps;
       const index = Number(data.index);
       [steps[index - 1], steps[index]] = [steps[index], steps[index - 1]];
+      touchEditor();
       return redrawEditor();
     }
     if (data.lpStart === "blank") {
       readEditor();
       state.edit.form.steps = defaultSteps(state.edit.form.durationMinutes);
       state.edit.copyList = null;
+      touchEditor();
       redrawEditor();
       return toast("Standard steps added. Edit them to fit your lesson.");
     }
@@ -1071,7 +1358,7 @@ document.addEventListener("click", async (event) => {
       readEditor();
       const [mine, samples] = await Promise.all([api("/api/lesson-plans?view=mine"), api("/api/lesson-plans?view=samples")]);
       const chapterId = state.edit.form.chapterId;
-      state.edit.copyList = [...samples.plans, ...mine.plans.filter((item) => item.status !== "cancelled")]
+      state.edit.copyList = [...samples.plans, ...mine.plans.filter((item) => item.status !== "cancelled" && item.id !== state.edit.form.id)]
         .sort((a, b) => Number(b.chapterId === chapterId) - Number(a.chapterId === chapterId)).slice(0, 30);
       return redrawEditor();
     }
@@ -1081,13 +1368,14 @@ document.addEventListener("click", async (event) => {
       const keep = state.edit.form;
       const copied = formFromPlan(source);
       state.edit.form = {
-        ...copied, id: null, status: "draft", scheduledAt: keep.scheduledAt, learnerIds: keep.learnerIds, batchId: keep.batchId, liveClassId: "",
+        ...copied, id: keep.id, status: "draft", title: copied.title || keep.title, scheduledAt: keep.scheduledAt, learnerIds: keep.learnerIds, batchId: keep.batchId, liveClassId: "",
         subjectId: copied.subjectId || keep.subjectId, subjectMode: copied.subjectId ? "list" : copied.subjectMode, otherBoard: keep.otherBoard, otherGrade: keep.otherGrade,
         privateNotes: "", aiDrafted: false,
       };
       if (state.edit.form.subjectId && !state.edit.options.subjects.some((subject) => subject.id === state.edit.form.subjectId)) state.edit.form.subjectMode = "other";
       state.edit.copyList = null;
       await loadEditorChapters();
+      touchEditor();
       redrawEditor();
       return toast("Copied. Check it and change anything you need.");
     }
@@ -1136,10 +1424,44 @@ document.addEventListener("change", async (event) => {
     form.homeworkOn = target.checked;
     return redrawEditor();
   }
-  if (target.matches('[data-lp-field="lessonType"], [data-lp-field="batchId"], [data-lp-field="durationMinutes"], [data-k="minutes"]')) {
+  if (target.matches('[data-lp-field="lessonType"], [data-lp-field="batchId"]')) {
     readEditor();
     return redrawEditor();
   }
+});
+
+function showChosen() {
+  const boxes = [...document.querySelectorAll("[data-lp-learner]")];
+  const line = document.querySelector("[data-lp-chosen]");
+  if (line) line.textContent = `${boxes.filter((box) => box.checked).length} of ${boxes.length} chosen`;
+}
+
+// Every keystroke and choice in the form is kept, so nothing is lost when the page changes.
+document.addEventListener("input", (event) => {
+  if (!state.edit || !event.target.closest?.("[data-lp-editor]")) return;
+  if (event.target.matches("[data-lp-learner-search]")) {
+    const words = event.target.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const chips = [...document.querySelectorAll("[data-lp-name]")];
+    chips.forEach((chip) => { chip.hidden = !words.every((word) => chip.dataset.lpName.includes(word)); });
+    document.querySelector("[data-lp-none]").hidden = chips.some((chip) => !chip.hidden);
+    return;
+  }
+  readEditor();
+  if (event.target.matches("[data-lp-learner]")) showChosen();
+  if (event.target.matches('[data-lp-field="durationMinutes"], [data-k="minutes"]')) {
+    const total = document.querySelector("[data-lp-total]");
+    const minutes = stepMinutes(state.edit.form);
+    total.textContent = minutes.text;
+    total.classList.toggle("is-ok", minutes.ok);
+    total.classList.toggle("is-off", !minutes.ok);
+  }
+  touchEditor();
+});
+
+// Remembers the part of the form someone is working in, to reopen the draft there.
+document.addEventListener("focusin", (event) => {
+  const section = event.target.closest?.("[data-lp-editor] [data-lp-section]");
+  if (section && state.edit) state.edit.section = section.dataset.lpSection;
 });
 
 document.addEventListener("submit", async (event) => {
@@ -1155,7 +1477,7 @@ document.addEventListener("submit", async (event) => {
     const plan = state.plan.plan;
     if (schedule) {
       const value = new FormData(schedule).get("scheduledAt");
-      const result = await api(`/api/lesson-plans/${plan.id}/schedule`, { method: "POST", body: JSON.stringify({ scheduledAt: new Date(value).toISOString() }) });
+      const result = await api(`/api/lesson-plans/${plan.id}/schedule`, { method: "POST", body: JSON.stringify({ scheduledAt: value ? new Date(value).toISOString() : null }) });
       state.scheduling = false;
       toast(result.message);
       return void await showPlan({ quiet: true });

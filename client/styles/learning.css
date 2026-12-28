@@ -366,7 +366,24 @@
 .lp-total { padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 700; }
 .lp-total.is-ok { background: #e7f8ee; color: #15803d; }
 .lp-total.is-off { background: #fff4e5; color: #9a5b00; }
-.lp-save { position: sticky; bottom: 12px; z-index: 5; display: flex; flex-wrap: wrap; gap: 10px; padding: 12px 16px; box-shadow: 0 10px 30px rgb(21 51 84 / 16%); }
+.lp-saved { flex: 1 1 200px; margin: 0; color: #4d6a92; font-size: 13px; }
+.lp-saved.is-error { color: #b42318; font-weight: 700; }
+.lp-editor [data-lp-section] { scroll-margin-top: 90px; }
+.lp-editor .is-resumed { border-color: #9cc0f2; box-shadow: 0 0 0 3px rgb(40 104 235 / 14%); }
+.lp-picker-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0 10px; }
+.lp-picker-search { position: relative; flex: 1 1 220px; max-width: 340px; }
+.lp-picker-search .icon { position: absolute; z-index: 1; top: 50%; left: 11px; width: 17px; height: 17px; color: #4d6a92; transform: translateY(-50%); }
+.app-shell .lp-picker-search input[type="search"] { width: 100%; min-height: 40px; padding: 8px 10px 8px 38px; border: 1px solid #d9e5f5; border-radius: 10px; background: #fff; font: inherit; }
+.lp-learner-picker .cp-chips { max-height: 260px; overflow: auto; }
+.lp-learner-picker .cp-chip[hidden] { display: none; }
+.lp-continue { display: grid; gap: 4px; padding: 16px 20px; border-left: 4px solid #2868eb; }
+.lp-continue ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.lp-continue li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding: 10px 12px; border-radius: 12px; background: #f6f9fe; }
+.lp-continue li div { display: grid; flex: 1 1 220px; min-width: 0; gap: 2px; overflow-wrap: anywhere; }
+.lp-continue small { color: #4d6a92; }
+.lw-undated { display: grid; gap: 6px; margin-top: 14px; }
+.lw-undated-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.lp-save { position: sticky; bottom: 12px; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 16px; box-shadow: 0 10px 30px rgb(21 51 84 / 16%); }
 
 /* ---------- Chapter content (Super Admin) ---------- */
 .cc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; }
@@ -450,6 +467,11 @@
   .lc-score { grid-template-columns: 1fr; }
   .lp-start-options, .lp-other { grid-template-columns: 1fr; }
   .lp-row { grid-template-columns: 1fr auto; }
+  /* A low bar, so the form stays visible: the state on top, then the two ways to save side by side. */
+  .lp-save { bottom: 6px; gap: 6px 8px; padding: 8px 10px; }
+  .lp-save .ep-button { flex: 1 1 0; min-height: 42px; padding: 8px 10px; font-size: 13px; white-space: nowrap; }
+  .lp-save [data-lp-discard] { flex: 0 0 42px; padding: 0; font-size: 0; }
+  .lp-saved { flex-basis: 100%; order: -1; font-size: 12px; }
   .lp-row input[data-k="url"] { grid-column: 1; }
   .lp-step-row { grid-template-columns: auto 1fr auto; }
   .lp-step-row .lp-row-tools { grid-column: 3; grid-row: 1; }

@@ -220,60 +220,93 @@ function isoOrNull(value) {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
-// Returns { plan } or { error }. Everything is optional except the title, so drafts can be saved early.
-function normalizeLessonPlan(input) {
+// A link typed without https:// gets it; anything else that isn't a web link gives undefined.
+function materialUrl(value) {
+  const typed = String(value || "").trim();
+  if (!typed) return "";
+  const url = /^http:\/\//i.test(typed) ? `https://${typed.slice(7)}` : /^[\w-]+(\.[\w-]+)+([/?#]\S*)?$/.test(typed) ? `https://${typed}` : typed;
+  return /^https:\/\/[^\s]{3,500}$/.test(url) ? url : undefined;
+}
+
+// Returns { plan } or { error }. Only the title is needed here; the child is checked when the plan is shared.
+// draft: an unfinished plan saved while someone is still typing. It needs nothing at all, and a value
+// that isn't usable yet (half a date, half a link) is left out instead of stopping the save.
+function normalizeLessonPlan(input, { draft = false } = {}) {
   const value = input && typeof input === "object" ? input : {};
   const fail = (message) => ({ error: message });
-  const title = text(value.title, 160);
-  if (!title) return fail("Give the lesson a title.");
-  const durationMinutes = Number(value.durationMinutes ?? 40);
-  if (!Number.isInteger(durationMinutes) || durationMinutes < 5 || durationMinutes > 240) return fail("The lesson should last 5 to 240 minutes.");
+  const words = (raw, max) => text(draft ? String(raw ?? "").trim().slice(0, max) : raw, max);
+  // An empty number is fine; undefined means it can't be used.
+  const minutes = (raw, min) => {
+    if (raw === undefined || raw === null || raw === "" || Number(raw) === 0) return null;
+    const number = Number(raw);
+    return Number.isInteger(number) && number >= min && number <= 240 ? number : draft ? null : undefined;
+  };
+  const title = words(value.title, 160);
+  if (title === null) return fail("The title is too long.");
+  if (!title && !draft) return fail("Give the lesson a title.");
+  const durationMinutes = minutes(value.durationMinutes, 5);
+  if (durationMinutes === undefined) return fail("The lesson should last 5 to 240 minutes, or leave the length empty.");
   const lessonType = lessonTypes.includes(value.lessonType) ? value.lessonType : null;
-  if (!lessonType) return fail("Choose the lesson type.");
+  if (value.lessonType && !lessonType) return fail("Choose the lesson type.");
   const chapterId = value.chapterId ? (isUuid(value.chapterId) ? value.chapterId : undefined) : null;
   const topicId = value.topicId ? (isUuid(value.topicId) ? value.topicId : undefined) : null;
   if (chapterId === undefined || topicId === undefined) return fail("Choose the chapter again.");
-  const subjectName = text(value.subjectName, 120);
+  const subjectId = value.subjectId ? (isUuid(value.subjectId) ? value.subjectId : undefined) : null;
+  if (subjectId === undefined) return fail("Choose the subject again.");
+  const subjectName = words(value.subjectName, 120);
   if (subjectName === null) return fail("The subject name is too long.");
   const objectiveIds = [...new Set(list(value.objectiveIds).map(String))];
   if (objectiveIds.length > 20 || objectiveIds.some((id) => !isUuid(id))) return fail("Choose up to 20 objectives.");
-  const customObjectives = list(value.customObjectives).map((item) => text(item, 300)).filter((item) => item !== "");
+  const customObjectives = list(value.customObjectives).map((item) => words(item, 300)).filter((item) => item !== "");
   if (customObjectives.length > 10 || customObjectives.includes(null)) return fail("Add up to 10 of your own objectives.");
-  const materials = list(value.materials).map((item) => ({ label: text(item?.label, 160), url: String(item?.url || "").trim() }))
-    .filter((item) => item.label || item.url);
-  if (materials.length > 15 || materials.some((item) => !item.label || (item.url && !/^https:\/\/[^\s]{3,500}$/.test(item.url)))) {
-    return fail("Each material needs a name; links must start with https:// (up to 15).");
+  const materials = [];
+  for (const item of list(value.materials)) {
+    const label = words(item?.label, 160);
+    const typedUrl = String(item?.url || "").trim();
+    const url = materialUrl(typedUrl);
+    if (label === null) return fail("A material's name is too long.");
+    if (url === undefined && !draft) return fail("A material's link must be a web address, for example https://example.com.");
+    // A half-typed link stays as words, so nothing typed is lost and only real links can be opened.
+    if (url === undefined) materials.push({ label: `${label} ${typedUrl}`.trim().slice(0, 160), url: "" });
+    else if (label || url) materials.push({ label: label || url.slice(0, 160), url });
   }
-  const steps = list(value.steps).map((item) => ({ title: text(item?.title, 120), minutes: Number(item?.minutes), detail: text(item?.detail, 1500) }))
-    .filter((item) => item.title || item.detail);
-  if (steps.length > 15 || steps.some((item) => !item.title || item.detail === null || !Number.isInteger(item.minutes) || item.minutes < 1 || item.minutes > 240)) {
-    return fail("Each step needs a name and 1 to 240 minutes (up to 15 steps).");
-  }
-  const support = { struggle: text(value.support?.struggle, 1500), challenge: text(value.support?.challenge, 1500) };
+  if (materials.length > 15) return fail("Add up to 15 materials.");
+  const steps = list(value.steps).filter((item) => String(item?.title ?? "").trim() || String(item?.detail ?? "").trim())
+    .map((item, index) => ({ title: words(item?.title, 120) === "" ? `Step ${index + 1}` : words(item?.title, 120), minutes: minutes(item?.minutes, 1), detail: words(item?.detail, 1500) }));
+  if (steps.length > 15) return fail("Add up to 15 steps.");
+  if (steps.some((item) => item.title === null || item.detail === null)) return fail("A step's name or details are too long.");
+  if (steps.some((item) => item.minutes === undefined)) return fail("A step can last 1 to 240 minutes, or leave its minutes empty.");
+  const support = { struggle: words(value.support?.struggle, 1500), challenge: words(value.support?.challenge, 1500) };
   if (support.struggle === null || support.challenge === null) return fail("The support notes are too long.");
   let homework = null;
-  if (value.homework && (value.homework.title || value.homework.details)) {
+  if (value.homework && (String(value.homework.title || "").trim() || String(value.homework.details || "").trim())) {
     const dueAt = isoOrNull(value.homework.dueAt);
-    homework = { title: text(value.homework.title, 160), details: text(value.homework.details, 3000), dueAt };
-    if (!homework.title || homework.details === null || dueAt === undefined) return fail("Homework needs a title, and a valid due date if you set one.");
+    if (dueAt === undefined && !draft) return fail("Choose a valid due date for the homework, or leave it empty.");
+    homework = { title: words(value.homework.title, 160), details: words(value.homework.details, 3000), dueAt: dueAt || null };
+    if (homework.title === null || homework.details === null) return fail("The homework is too long.");
+    homework.title ||= "Homework";
   }
   const checkContentId = value.checkContentId ? (isUuid(value.checkContentId) ? value.checkContentId : undefined) : null;
   if (checkContentId === undefined) return fail("Choose the Practice quiz again.");
-  const parentTip = text(value.parentTip, 1500);
-  const privateNotes = text(value.privateNotes, 3000);
+  const parentTip = words(value.parentTip, 1500);
+  const privateNotes = words(value.privateNotes, 3000);
   if (parentTip === null || privateNotes === null) return fail("The tip for parents or the private notes are too long.");
   const scheduledAt = isoOrNull(value.scheduledAt);
-  if (scheduledAt === undefined) return fail("Choose a valid date and time.");
+  if (scheduledAt === undefined && !draft) return fail("Choose a valid date and time.");
   const learnerIds = [...new Set(list(value.learnerIds).map(Number))];
-  if (learnerIds.length > 60 || learnerIds.some((id) => !Number.isSafeInteger(id) || id < 1)) return fail("Choose the learners again.");
+  if (learnerIds.some((id) => !Number.isSafeInteger(id) || id < 1)) return fail("Choose the learners again.");
+  if (learnerIds.length > 200) return fail("Choose up to 200 learners.");
   const batchId = value.batchId ? (isUuid(value.batchId) ? value.batchId : undefined) : null;
   const liveClassId = value.liveClassId ? (isUuid(value.liveClassId) ? value.liveClassId : undefined) : null;
   if (batchId === undefined || liveClassId === undefined) return fail("Choose the batch or live class again.");
   return {
     plan: {
-      title, durationMinutes, lessonType, chapterId, topicId, subjectName, objectiveIds, customObjectives, materials, steps,
-      support, homework, checkContentId, parentTip, privateNotes, scheduledAt, learnerIds, batchId, liveClassId,
+      title, durationMinutes, lessonType, chapterId, topicId, subjectId, subjectName, objectiveIds, customObjectives, materials, steps,
+      support, homework, checkContentId, parentTip, privateNotes, scheduledAt: scheduledAt || null, learnerIds, batchId, liveClassId,
       aiDrafted: value.aiDrafted === true,
+      // Where the author stopped, and the file the draft is for. Kept on drafts only.
+      resumeSection: draft && /^[a-z]{2,20}$/.test(value.resumeSection || "") ? value.resumeSection : "",
+      materialId: draft && isUuid(value.materialId) ? value.materialId : null,
     },
   };
 }
@@ -313,9 +346,9 @@ function parseAiLessonPlan(reply, durationMinutes) {
   };
 }
 
-// What a learner or parent may see of a plan: never the author's private notes.
+// What a learner or parent may see of a plan: never the author's private notes or draft details.
 function planForFamily(plan) {
-  const { privateNotes, ...rest } = plan;
+  const { privateNotes, resumeSection, materialId, ...rest } = plan;
   return rest;
 }
 

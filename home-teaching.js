@@ -112,12 +112,13 @@ function normalizeProfile(input) {
 /* ---------- permissions ---------- */
 
 // Columns in home_school_permissions. The leaderboard uses the existing consent record.
-const permissionColumns = { aiTutor: "ai_tutor", teacherMessaging: "teacher_messaging", liveRecording: "live_recording" };
+const permissionColumns = { aiTutor: "ai_tutor", teacherMessaging: "teacher_messaging", liveRecording: "live_recording", lessonPlans: "lesson_plans" };
 const permissionKeys = [...Object.keys(permissionColumns), "leaderboard"];
 const permissionLabels = {
   aiTutor: "AI tutor",
   teacherMessaging: "Messages with teachers",
   liveRecording: "Live-class recordings",
+  lessonPlans: "Making lesson plans",
   leaderboard: "Leaderboard",
 };
 

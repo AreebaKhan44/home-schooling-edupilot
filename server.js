@@ -16558,9 +16558,10 @@ async function canAccessFamilyLearner(req, learnerId) {
   }
   if (["teacher", "tutor"].includes(req.user.role)) {
     const connected = await pool.query(
+      // The connection is saved in the family's workspace. In live mode the teacher has their own, so it isn't compared.
       `SELECT 1 FROM educator_connection_requests
-       WHERE tenant_id=$1 AND teacher_id=$2 AND learner_id=$3 AND status='accepted'`,
-      [req.user.tenant_id, req.user.id, learnerId],
+       WHERE teacher_id=$1 AND learner_id=$2 AND status='accepted'`,
+      [req.user.id, learnerId],
     );
     return connected.rowCount > 0;
   }

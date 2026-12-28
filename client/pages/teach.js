@@ -139,7 +139,7 @@ function todayLesson(learner, lesson) {
        <button class="ep-button ep-button-primary" type="button" data-th-done="${lesson.id}" data-learner="${learner.id}">${icon("check")}Done</button>`
     : `<button class="ep-button ep-button-secondary" type="button" data-th-open-lesson="${lesson.id}">${icon("eye")}Open</button>`;
   return `<li class="th-today-lesson"><time>${formatTime(lesson.scheduledAt)}</time>
-    <span class="th-grow"><strong>${escapeHtml(lesson.title)}</strong><small>${escapeHtml([lesson.subjectName, `${lesson.minutes} min`, lesson.mine ? "" : `with ${lesson.author}`].filter(Boolean).join(" · "))}</small></span>
+    <span class="th-grow"><strong>${escapeHtml(lesson.title)}</strong><small>${escapeHtml([lesson.subjectName, lesson.minutes ? `${lesson.minutes} min` : "", lesson.mine ? "" : `with ${lesson.author}`].filter(Boolean).join(" · "))}</small></span>
     ${loggedBadge}<span class="cl-actions">${actions}</span></li>`;
 }
 
@@ -197,6 +197,7 @@ const permissionInfo = [
   ["aiTutor", "AI tutor", "sparkles", "Your child can ask the AI tutor and AI assistant questions. When off, these are hidden and blocked."],
   ["teacherMessaging", "Messages with teachers", "message", "Your child can message teachers you connected. When off, neither side can send messages; you can still read their chats."],
   ["liveRecording", "Live-class recordings", "video", "Teachers can ask to record live classes your child is in. When off, recordings can't start while your child is in the class."],
+  ["lessonPlans", "Making lesson plans", "presentation", "Your child can plan their own lessons in My lessons. You and connected teachers see each one they share. When off, they can still finish or delete the ones they have."],
   ["leaderboard", "Leaderboard", "award", "Your child's chosen name and photo can appear on the XP leaderboard for signed-in users."],
 ];
 

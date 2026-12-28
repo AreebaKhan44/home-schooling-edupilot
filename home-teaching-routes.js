@@ -44,9 +44,11 @@ const homeTeachingSchemaSql = `
     ai_tutor BOOLEAN NOT NULL DEFAULT true,
     teacher_messaging BOOLEAN NOT NULL DEFAULT true,
     live_recording BOOLEAN NOT NULL DEFAULT true,
+    lesson_plans BOOLEAN NOT NULL DEFAULT true,
     updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
+  ALTER TABLE home_school_permissions ADD COLUMN IF NOT EXISTS lesson_plans BOOLEAN NOT NULL DEFAULT true;
   CREATE TABLE IF NOT EXISTS home_school_permission_events (
     id BIGSERIAL PRIMARY KEY,
     learner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -333,7 +335,7 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
 
   async function permissionsFor(learnerId) {
     const [row, board, events] = await Promise.all([
-      pool.query("SELECT ai_tutor,teacher_messaging,live_recording,updated_at FROM home_school_permissions WHERE learner_id=$1", [learnerId]),
+      pool.query("SELECT ai_tutor,teacher_messaging,live_recording,lesson_plans,updated_at FROM home_school_permissions WHERE learner_id=$1", [learnerId]),
       pool.query("SELECT COALESCE(leaderboard_opt_in AND leaderboard_photo_opt_in,false) opted,COALESCE(leaderboard_display_name,'') display_name FROM student_reward_accounts WHERE user_id=$1", [learnerId]),
       pool.query(
         `SELECT e.permission,e.allowed,e.created_at,u.name changed_by FROM home_school_permission_events e
@@ -347,6 +349,7 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
         aiTutor: own ? own.ai_tutor : true,
         teacherMessaging: own ? own.teacher_messaging : true,
         liveRecording: own ? own.live_recording : true,
+        lessonPlans: own ? own.lesson_plans : true,
         leaderboard: Boolean(board.rows[0]?.opted),
       },
       leaderboardName: board.rows[0]?.display_name || "",
@@ -626,7 +629,7 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
     const materialIds = goals.rows.flatMap((goal) => goal.links.filter((link) => link.kind === "material").map((link) => link.refId));
     const workIds = goals.rows.flatMap((goal) => goal.links.filter((link) => link.kind === "work").map((link) => link.refId));
     const [lessons, materials, work] = await Promise.all([
-      lessonIds.length ? pool.query("SELECT id,title,status,scheduled_at FROM lesson_plans WHERE id=ANY($1::uuid[])", [lessonIds]) : { rows: [] },
+      lessonIds.length ? pool.query("SELECT id,COALESCE(NULLIF(title,''),'Untitled lesson') title,status,scheduled_at FROM lesson_plans WHERE id=ANY($1::uuid[])", [lessonIds]) : { rows: [] },
       materialIds.length ? pool.query("SELECT id,title FROM learning_materials WHERE id=ANY($1::uuid[])", [materialIds]) : { rows: [] },
       workIds.length ? pool.query("SELECT id,title,due_at FROM schoolwork_items WHERE id=ANY($1::uuid[])", [workIds]) : { rows: [] },
     ]);
@@ -1430,11 +1433,11 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
       ),
       // Taught lessons count too (time = the lesson's length) unless the log already has them.
       pool.query(
-        `SELECT p.id,(p.scheduled_at AT TIME ZONE '${KARACHI}')::date::text AS day,p.duration_minutes,
+        `SELECT p.id,(p.scheduled_at AT TIME ZONE '${KARACHI}')::date::text AS day,COALESCE(p.duration_minutes,0) duration_minutes,
                 COALESCE(NULLIF(p.subject_name,''),s.name,'Other') subject_name
          FROM lesson_plans p JOIN lesson_plan_learners l ON l.plan_id=p.id AND l.learner_id=$1
          LEFT JOIN curriculum_chapters ch ON ch.id=p.chapter_id LEFT JOIN curriculum_books b ON b.id=ch.book_id LEFT JOIN curriculum_subjects s ON s.id=b.subject_id
-         WHERE p.status='taught' AND COALESCE(l.attendance,'present')='present'
+         WHERE p.status='taught' AND p.author_role<>'student' AND COALESCE(l.attendance,'present')='present'
            AND (p.scheduled_at AT TIME ZONE '${KARACHI}')::date BETWEEN $2 AND $3`,
         [learner.id, start, end],
       ),
@@ -1584,10 +1587,10 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
         [ids, weekStart, addDaysTo(weekStart, 6)],
       ),
       pool.query(
-        `SELECT l.learner_id,COALESCE(NULLIF(p.subject_name,''),s.name,'Other') subject_name,SUM(p.duration_minutes)::int minutes
+        `SELECT l.learner_id,COALESCE(NULLIF(p.subject_name,''),s.name,'Other') subject_name,COALESCE(SUM(p.duration_minutes),0)::int minutes
          FROM lesson_plans p JOIN lesson_plan_learners l ON l.plan_id=p.id
          LEFT JOIN curriculum_chapters ch ON ch.id=p.chapter_id LEFT JOIN curriculum_books b ON b.id=ch.book_id LEFT JOIN curriculum_subjects s ON s.id=b.subject_id
-         WHERE l.learner_id=ANY($1::int[]) AND p.status='taught' AND COALESCE(l.attendance,'present')='present'
+         WHERE l.learner_id=ANY($1::int[]) AND p.status='taught' AND p.author_role<>'student' AND COALESCE(l.attendance,'present')='present'
            AND (p.scheduled_at AT TIME ZONE '${KARACHI}')::date BETWEEN $2 AND $3
            AND NOT EXISTS (SELECT 1 FROM home_teaching_log g WHERE g.plan_id=p.id AND g.learner_id=l.learner_id)
          GROUP BY l.learner_id,2`,
@@ -1639,12 +1642,12 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
   async function attendanceSessions(learnerId, start, end) {
     const [lessons, live, logs, notes] = await Promise.all([
       pool.query(
-        `SELECT p.id,p.title,p.status,p.scheduled_at,p.duration_minutes,p.author_id,p.author_role,p.live_class_id,l.attendance,u.name author_name,
+        `SELECT p.id,p.title,p.status,p.scheduled_at,COALESCE(p.duration_minutes,0) duration_minutes,p.author_id,p.author_role,p.live_class_id,l.attendance,u.name author_name,
                 COALESCE(NULLIF(p.subject_name,''),s.name,'Other') subject_name
          FROM lesson_plans p JOIN lesson_plan_learners l ON l.plan_id=p.id AND l.learner_id=$1
          LEFT JOIN users u ON u.id=p.author_id
          LEFT JOIN curriculum_chapters ch ON ch.id=p.chapter_id LEFT JOIN curriculum_books b ON b.id=ch.book_id LEFT JOIN curriculum_subjects s ON s.id=b.subject_id
-         WHERE p.status IN ('scheduled','taught','missed') AND (p.scheduled_at AT TIME ZONE '${KARACHI}')::date BETWEEN $2 AND $3`,
+         WHERE p.status IN ('scheduled','taught','missed') AND p.author_role<>'student' AND (p.scheduled_at AT TIME ZONE '${KARACHI}')::date BETWEEN $2 AND $3`,
         [learnerId, start, end],
       ),
       pool.query(

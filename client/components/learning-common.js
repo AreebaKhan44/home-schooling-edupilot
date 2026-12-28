@@ -83,9 +83,18 @@ export const planStatusInfo = {
   missed: ["Needs rescheduling", "orange", "triangle-alert"],
   cancelled: ["Cancelled", "red", "circle-x"],
 };
-export function planBadge(status) {
-  const [label, tone, iconName] = planStatusInfo[status] || planStatusInfo.draft;
-  return epBadge(label, tone, iconName);
+// Everything but the child and the title is optional, so a plan may have no type, length or date.
+export const lessonTypeLabel = (type) => lessonTypeLabels[type] || "Lesson";
+export const lengthText = (minutes) => (minutes ? `${minutes} min` : "");
+
+// [label, tone, icon] for one plan. A student ticks off their own lesson, so it's "Done", not "Taught".
+export function planStatus(plan) {
+  if (plan.status === "scheduled" && !plan.scheduledAt) return ["No date yet", "blue", "calendar"];
+  if (plan.status === "taught" && plan.author?.role === "student") return ["Done", "green", "circle-check"];
+  return planStatusInfo[plan.status] || planStatusInfo.draft;
+}
+export function planBadge(plan) {
+  return epBadge(...planStatus(plan));
 }
 
 /* ---------- dates ---------- */
@@ -111,7 +120,7 @@ export function addDays(date, days) {
 }
 
 export function formatWhen(iso, { withDay = true } = {}) {
-  if (!iso) return "Not scheduled";
+  if (!iso) return "No date yet";
   const date = new Date(iso);
   return date.toLocaleString("en-GB", withDay
     ? { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }
