@@ -41,6 +41,15 @@ const { registerExamPathwayRoutes, setupExamPathways, startExamPathwayReminders 
 const {
   setupCommunities, registerCommunityRoutes, loadCommunityChat, communityHeader, listCommunityChats, notifyOfflineMembers,
 } = require("./community-routes");
+const { setupCommunityGroups, registerCommunityGroupRoutes, listLeftCommunities } = require("./community-group-routes");
+const { setupChatInvites, registerChatInviteRoutes } = require("./chat-invite-routes");
+const { registerChatLibraryRoutes } = require("./chat-library-routes");
+const { rightsOf, setupChatOptions, chatToolsHeader, privateReplyMeta, attachPrivateReplies, registerChatOptionsRoutes } = require("./chat-options-routes");
+const { setupChatPersonal, isChatLocked, personalizeChats, personalHeader, registerChatPersonalRoutes } = require("./chat-personal-routes");
+const { roundVideoOk } = require("./chat-personal");
+const { setupGroupCalls, groupCallHeader, markLiveCalls, registerGroupCallRoutes } = require("./group-call-routes");
+const { isReaction, plainText } = require("./chat-options");
+const { setupChatExtras, attachExtras, resolveMentions, registerChatExtrasRoutes } = require("./chat-extras-routes");
 const {
   setupClassGroups, registerClassGroupRoutes, loadClassGroupChat, classGroupHeader, listClassGroupChats, listLeftGroups, syncGroupsOf,
 } = require("./class-group-routes");
@@ -2328,6 +2337,7 @@ async function authenticateToken(token) {
      f.phone_e164 AS family_contact_phone,f.review_note AS family_review_note,
        CASE WHEN s.active_role=u.role OR s.active_role=u.secondary_role
          THEN s.active_role ELSE u.role END AS role,
+       COALESCE(s.chats_open_until>NOW(),false) AS chats_open,
        u.tenant_id
      FROM users u
      JOIN user_sessions s ON s.user_id=u.id
@@ -3531,10 +3541,10 @@ async function snapshotCaseMessages(caseId, conversationId, messageIds, fallback
   const ids = (messageIds || []).filter(isUuid).slice(0, 20);
   await pool.query(
     `INSERT INTO safety_case_messages(case_id,message_id,sender_id,sender_name,kind,body,upload_id,file_name,mime_type,sent_at)
-     SELECT $1,m.id,m.sender_id,s.name,m.kind,m.body,m.upload_id,COALESCE(up.original_name,''),COALESCE(up.mime_type,''),m.created_at
+     SELECT $1,m.id,m.sender_id,s.name,m.kind,LEFT(m.body || COALESCE((SELECT string_agg(E'\\n[Before editing] ' || e.body,'' ORDER BY e.id DESC) FROM message_edits e WHERE e.message_id=m.id),''),4000),m.upload_id,COALESCE(up.original_name,''),COALESCE(up.mime_type,''),m.created_at
      FROM (
        SELECT * FROM conversation_messages
-       WHERE conversation_id=$2 AND (CASE WHEN cardinality($3::uuid[])>0 THEN id=ANY($3::uuid[]) ELSE true END)
+       WHERE conversation_id=$2 AND kind<>'notice' AND (CASE WHEN cardinality($3::uuid[])>0 THEN id=ANY($3::uuid[]) ELSE true END)
        ORDER BY created_at DESC LIMIT CASE WHEN cardinality($3::uuid[])>0 THEN 20 ELSE $4::int END
      ) m
      JOIN users s ON s.id=m.sender_id LEFT JOIN uploads up ON up.id=m.upload_id
@@ -3594,7 +3604,11 @@ async function chatBlockState(conversation, viewerId) {
 // Loads a chat and how the viewer relates to it: teacher, family (the parent
 // or student in it) or guardian (a parent reading their child's chat).
 async function loadChat(user, conversationId) {
-  if (!isUuid(conversationId)) return null;
+  const chat = isUuid(conversationId) ? await findChat(user, conversationId) : null;
+  return chat && !chat.readOnly && await isChatLocked(pool, user, conversationId) ? null : chat;
+}
+
+async function findChat(user, conversationId) {
   const community = await loadCommunityChat(pool, user, conversationId);
   if (community) return community;
   const classGroup = await loadClassGroupChat(pool, user, conversationId);
@@ -3655,8 +3669,8 @@ function chatBroadcast(conversation, event, except = null) {
 
 async function chatSendState(chat, user) {
   if (chat.group) {
-    if (chat.send.canSend && chat.role !== "admin" && !chat.classGroup && await isLimitedUser(user.id)) {
-      return { ...chat.send, canSend: false, reason: "You can't post here while our safety team reviews reports about your account." };
+    if ((chat.send.canSend || chat.send.canReply) && chat.role !== "admin" && !chat.classGroup && await isLimitedUser(user.id)) {
+      return { ...chat.send, canSend: false, canReply: false, reason: "You can't post here while our safety team reviews reports about your account." };
     }
     return chat.send;
   }
@@ -3699,12 +3713,13 @@ async function chatRateLimited(userId, interval, max, extra = "") {
 function chatPreview(message) {
   if (!message || !message.id) return null;
   if (message.deleted_at) return { kind: "deleted", text: "This message was deleted" };
-  const labels = { image: "📷 Photo", video: "🎬 Video", document: "📄 Document", voice: "🎤 Voice message" };
+  const labels = { image: "📷 Photo", video: "🎬 Video", document: "📄 Document", voice: "🎤 Voice message", poll: "📊 Poll", event: "📅 Event", sticker: "🏷️ Sticker" };
+  if (message.kind === "video" && message.meta?.round) labels.video = "🎬 Video note";
   if (message.kind === "call") {
     const meta = message.meta || {};
     return { kind: "call", text: `${meta.video ? "📹 Video" : "📞 Voice"} call · ${meta.status === "ended" ? "ended" : meta.status === "declined" ? "declined" : "missed"}` };
   }
-  const text = labels[message.kind] ? `${labels[message.kind]}${message.body ? ` · ${message.body}` : ""}` : message.body;
+  const text = labels[message.kind] ? `${labels[message.kind]}${message.body ? ` · ${plainText(message.body)}` : ""}` : plainText(message.body);
   return { kind: message.kind, text: String(text || "").slice(0, 120) };
 }
 
@@ -3716,19 +3731,20 @@ function chatPresence(otherSettings, mySettings, otherId) {
 
 async function notifyOfflineChatRecipient(conversation, recipientId, senderName, preview) {
   if (chatOnlineUsers().has(recipientId)) return;
-  const member = await pool.query("SELECT muted_until FROM conversation_members WHERE conversation_id=$1 AND user_id=$2", [conversation.id, recipientId]);
+  const member = await pool.query("SELECT muted_until,locked_at FROM conversation_members WHERE conversation_id=$1 AND user_id=$2", [conversation.id, recipientId]);
   const mutedUntil = member.rows[0]?.muted_until;
   if (mutedUntil && new Date(mutedUntil) > new Date()) return;
-  const title = `New message from ${senderName}`;
+  const isLocked = Boolean(member.rows[0]?.locked_at);
+  const title = isLocked ? "New message in a locked chat" : `New message from ${senderName}`;
   const recent = await pool.query(
     "SELECT 1 FROM notifications WHERE user_id=$1 AND title=$2 AND read_at IS NULL AND created_at > NOW() - INTERVAL '30 minutes' LIMIT 1",
     [recipientId, title],
   );
   if (recent.rowCount) return;
-  await pool.query("INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3)", [recipientId, title, String(preview || "").slice(0, 200) || "Open Messages to read it."]);
+  await pool.query("INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3)", [recipientId, title, (!isLocked && String(preview || "").slice(0, 200)) || "Open Messages to read it."]);
 }
 
-async function insertChatMessage(chat, user, { kind = "text", body = "", uploadId = null, durationMs = null, replyToId = null, meta = {} }) {
+async function insertChatMessage(chat, user, { kind = "text", body = "", uploadId = null, durationMs = null, replyToId = null, meta = {}, mentions = null, extra = null }) {
   const { conversation } = chat;
   const client = await pool.connect();
   let message;
@@ -3745,10 +3761,12 @@ async function insertChatMessage(chat, user, { kind = "text", body = "", uploadI
       acceptedNow = true;
     }
     message = (await client.query(
-      `INSERT INTO conversation_messages(id,conversation_id,sender_id,body,kind,upload_id,duration_ms,reply_to_id,meta)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id,created_at`,
+      `INSERT INTO conversation_messages(id,conversation_id,sender_id,body,kind,upload_id,duration_ms,reply_to_id,meta,expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,(SELECT NOW()+make_interval(hours => disappear_hours) FROM conversations WHERE id=$2 AND disappear_hours>0)) RETURNING id,created_at`,
       [crypto.randomUUID(), conversation.id, user.id, body, kind, uploadId, durationMs, replyToId, meta],
     )).rows[0];
+    if (extra) await extra(client, message.id);
+    if (mentions?.ids.length) await client.query("INSERT INTO message_mentions(message_id,user_id) SELECT $1,x FROM unnest($2::int[]) x", [message.id, mentions.ids]);
     await client.query("UPDATE conversations SET last_message_at=NOW(),updated_at=NOW() WHERE id=$1", [conversation.id]);
     await client.query(
       `UPDATE conversation_members SET hidden_at=NULL,archived_at=CASE WHEN user_id=$2 THEN archived_at ELSE NULL END,
@@ -3770,7 +3788,19 @@ async function insertChatMessage(chat, user, { kind = "text", body = "", uploadI
   }
   if (chat.group) {
     await communityBroadcast(conversation, { type: "chat-message", messageId: message.id, from: user.id });
-    await notifyOfflineMembers(pool, conversation, user.id, [...chatOnlineUsers()], chatPreview({ id: message.id, kind, body, meta })?.text);
+    const preview = chatPreview({ id: message.id, kind, body, meta })?.text;
+    // A mention is told even when the chat is muted, and replaces the ordinary "new message" notice.
+    const mentioned = mentions?.ids || [];
+    if (mentioned.length) {
+      const notices = await pool.query(
+        `INSERT INTO notifications(user_id,title,body)
+         SELECT m.user_id,CASE WHEN m.locked_at IS NULL THEN $2 ELSE 'You were mentioned in a locked chat' END,CASE WHEN m.locked_at IS NULL THEN $3 ELSE 'Open Messages to read it.' END
+         FROM conversation_members m WHERE m.conversation_id=$4 AND m.user_id=ANY($1::int[]) RETURNING *`,
+        [mentioned, `${user.name} mentioned you in ${conversation.name}`, String(preview || "").slice(0, 200), conversation.id],
+      );
+      for (const notification of notices.rows) broadcast({ type: "notification", userId: notification.user_id, notification });
+    }
+    await notifyOfflineMembers(pool, conversation, user.id, [...chatOnlineUsers(), ...mentioned], preview);
     return message;
   }
   chatBroadcast(conversation, { type: "chat-message", messageId: message.id, from: user.id });
@@ -3788,9 +3818,9 @@ async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
   const member = chat.readOnly ? null
     : (await pool.query("SELECT cleared_at FROM conversation_members WHERE conversation_id=$1 AND user_id=$2", [chat.conversation.id, user.id])).rows[0];
   const result = await pool.query(
-    `SELECT m.id,m.sender_id "senderId",s.name "senderName",m.kind,
+    `SELECT m.id,m.sender_id "senderId",s.name "senderName",COALESCE(sm.tag,'') "senderTag",m.kind,m.expires_at "expiresAt",
             CASE WHEN m.deleted_at IS NULL THEN m.body ELSE '' END body,
-            m.created_at "createdAt",m.deleted_at "deletedAt",m.duration_ms "durationMs",
+            m.created_at "createdAt",m.edited_at "editedAt",m.deleted_at "deletedAt",m.duration_ms "durationMs",
             CASE WHEN m.deleted_at IS NULL THEN m.meta ELSE '{}'::jsonb END meta,
             (m.upload_id IS NOT NULL AND m.deleted_at IS NULL) "hasMedia",
             CASE WHEN m.deleted_at IS NULL THEN up.mime_type END "mimeType",
@@ -3806,10 +3836,11 @@ async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
             EXISTS (SELECT 1 FROM message_stars st WHERE st.message_id=m.id AND st.user_id=$3) starred
      FROM conversation_messages m
      JOIN users s ON s.id=m.sender_id
+     LEFT JOIN conversation_members sm ON sm.conversation_id=m.conversation_id AND sm.user_id=m.sender_id
      LEFT JOIN uploads up ON up.id=m.upload_id
      LEFT JOIN conversation_messages r ON r.id=m.reply_to_id
      LEFT JOIN users rs ON rs.id=r.sender_id
-     WHERE m.conversation_id=$1 AND m.created_at > COALESCE($2::timestamptz,'-infinity')
+     WHERE m.conversation_id=$1 AND m.created_at > COALESCE($2::timestamptz,'-infinity') AND (m.expires_at IS NULL OR m.expires_at>NOW())
        AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$3)
        AND ($4::timestamptz IS NULL OR m.created_at < $4)
      ORDER BY m.created_at DESC,m.id DESC LIMIT $5`,
@@ -3832,12 +3863,18 @@ async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
       message.canDeleteForEveryone = canDeleteForEveryone(message, user.id);
     }
   }
+  if (!chat.readOnly) await attachExtras(pool, chat, messages, user);
+  if (!chat.group) await attachPrivateReplies(pool, messages);
   return { messages, hasMore };
 }
 
 async function chatHeader(chat, user) {
-  if (chat.classGroup) return classGroupHeader(pool, chat, user, chatPreview, chatReportReasons);
-  if (chat.group) return communityHeader(pool, chat, user, chatPreview, chatReportReasons);
+  const header = chat.classGroup ? await classGroupHeader(pool, chat, user, chatReportReasons)
+    : chat.group ? await communityHeader(pool, chat, user, chatReportReasons) : await directChatHeader(chat, user);
+  return { ...header, ...await chatToolsHeader(pool, chat, user, chatPreview), ...await personalHeader(pool, chat, user), ...(chat.group ? await groupCallHeader(pool, chat, user) : {}) };
+}
+
+async function directChatHeader(chat, user) {
   const { conversation } = chat;
   const settings = await chatSettingsFor([user.id, chat.otherId]);
   const send = await chatSendState(chat, user);
@@ -3898,7 +3935,7 @@ app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", 
             t.name teacher_name,t.role teacher_role,f.name family_name,f.role family_role,
             (t.profile_photo_upload_id IS NOT NULL AND COALESCE(tp.is_published,false)) teacher_has_photo,
             (SELECT COUNT(*)::int FROM conversation_messages m
-              WHERE m.conversation_id=c.id AND m.sender_id<>$1
+              WHERE m.conversation_id=c.id AND m.sender_id<>$1 AND m.kind<>'notice'
                 AND m.created_at > GREATEST(COALESCE(me.last_read_at,'-infinity'),COALESCE(me.cleared_at,'-infinity'))
                 AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$1)) unread,
             lm.id lm_id,lm.kind lm_kind,lm.body lm_body,lm.sender_id lm_sender,lm.created_at lm_at,lm.deleted_at lm_deleted,lm.meta lm_meta
@@ -3908,7 +3945,7 @@ app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", 
      LEFT JOIN teacher_public_profiles tp ON tp.user_id=t.id
      LEFT JOIN LATERAL (
        SELECT m.* FROM conversation_messages m
-       WHERE m.conversation_id=c.id AND m.created_at > COALESCE(me.cleared_at,'-infinity')
+       WHERE m.conversation_id=c.id AND m.kind<>'notice' AND m.created_at > COALESCE(me.cleared_at,'-infinity')
          AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$1)
        ORDER BY m.created_at DESC,m.id DESC LIMIT 1) lm ON true
      WHERE me.user_id=$1 AND me.hidden_at IS NULL
@@ -3923,7 +3960,7 @@ app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", 
             lm.id lm_id,lm.kind lm_kind,lm.body lm_body,lm.sender_id lm_sender,lm.created_at lm_at,lm.deleted_at lm_deleted,lm.meta lm_meta
      FROM conversations c JOIN users t ON t.id=c.teacher_id JOIN users f ON f.id=c.family_id
      LEFT JOIN teacher_public_profiles tp ON tp.user_id=t.id
-     LEFT JOIN LATERAL (SELECT m.* FROM conversation_messages m WHERE m.conversation_id=c.id ORDER BY m.created_at DESC,m.id DESC LIMIT 1) lm ON true
+     LEFT JOIN LATERAL (SELECT m.* FROM conversation_messages m WHERE m.conversation_id=c.id AND m.kind<>'notice' ORDER BY m.created_at DESC,m.id DESC LIMIT 1) lm ON true
      WHERE c.status='accepted' AND c.family_id IN (SELECT learner_id FROM family_links WHERE guardian_id=$1 AND revoked_at IS NULL)
      ORDER BY c.last_message_at DESC LIMIT 200`,
     [me],
@@ -3935,9 +3972,7 @@ app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", 
     mine: row.lm_sender === me,
     createdAt: row.lm_at,
   } : null);
-  res.set("Cache-Control", "no-store");
-  res.json({
-    chats: chats.rows.map((row) => {
+  const rows = chats.rows.map((row) => {
       const iAmTeacher = row.teacher_id === me;
       const otherId = iAmTeacher ? row.family_id : row.teacher_id;
       return {
@@ -3957,10 +3992,16 @@ app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", 
         archived: Boolean(row.archivedAt),
         muted: Boolean(row.mutedUntil && new Date(row.mutedUntil) > new Date()),
       };
+  });
+  res.set("Cache-Control", "no-store");
+  res.json({
+    ...await personalizeChats(pool, req.user, {
+      chats: rows,
+      communities: await markLiveCalls(pool, req.user, await listCommunityChats(pool, req.user, chatPreview)),
+      groups: await markLiveCalls(pool, req.user, await listClassGroupChats(pool, req.user, chatPreview)),
     }),
-    communities: await listCommunityChats(pool, req.user, chatPreview),
-    groups: await listClassGroupChats(pool, req.user, chatPreview),
     leftGroups: await listLeftGroups(pool, req.user),
+    leftCommunities: await listLeftCommunities(pool, req.user),
     childChats: childChats.rows.map((row) => ({
       id: row.id,
       readOnly: true,
@@ -3982,10 +4023,10 @@ app.get("/api/chats/starred", authenticate, requireRole("parent", "student", "te
      JOIN conversations c ON c.id=m.conversation_id JOIN users s ON s.id=m.sender_id
      LEFT JOIN users t ON t.id=c.teacher_id LEFT JOIN users f ON f.id=c.family_id
      JOIN conversation_members me ON me.conversation_id=c.id AND me.user_id=$1 AND me.removed_at IS NULL
-     WHERE st.user_id=$1 AND m.deleted_at IS NULL AND c.closed_at IS NULL
-       AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$1)
+     WHERE st.user_id=$1 AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at>NOW()) AND c.closed_at IS NULL
+       AND ($2 OR me.locked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$1)
      ORDER BY st.created_at DESC LIMIT 200`,
-    [req.user.id],
+    [req.user.id, req.user.chats_open],
   );
   res.json({ messages: result.rows.map((row) => ({ ...row, preview: chatPreview({ id: row.id, kind: row.kind, body: row.body })?.text })) });
 });
@@ -3995,7 +4036,9 @@ app.get("/api/chats/:conversationId", authenticate, requireRole("parent", "stude
   if (!chat) return res.status(404).json({ error: "This chat is not available." });
   const before = req.query.before && !Number.isNaN(Date.parse(req.query.before)) ? new Date(req.query.before).toISOString() : null;
   const [header, page] = await Promise.all([chatHeader(chat, req.user), chatMessagesFor(chat, req.user, { before })]);
+  if (header.locked) await keepOpen(req);
   if (!chat.readOnly && !before) {
+    await pool.query("UPDATE conversation_members SET marked_unread=false WHERE conversation_id=$1 AND user_id=$2 AND marked_unread", [chat.conversation.id, req.user.id]);
     const marked = await pool.query(
       `UPDATE conversation_members SET last_read_at=NOW(),last_delivered_at=NOW()
        WHERE conversation_id=$1 AND user_id=$2 AND COALESCE(last_read_at,'-infinity') < (SELECT last_message_at FROM conversations WHERE id=$1)
@@ -4014,10 +4057,13 @@ app.post("/api/chats/:conversationId/messages", authenticate, requireRole("paren
   const body = normalizeChatText(req.body?.body);
   if (!body) return res.status(400).json({ error: "Write a message of up to 2,000 characters." });
   const send = await chatSendState(chat, req.user);
-  if (!send.canSend) return res.status(403).json({ error: send.reason });
+  const answers = async () => isUuid(req.body?.replyToId) && (await pool.query("SELECT 1 FROM conversation_messages WHERE id=$1 AND conversation_id=$2 AND deleted_at IS NULL", [req.body.replyToId, chat.conversation.id])).rowCount > 0;
+  if (!send.canSend && !(send.canReply && await answers())) return res.status(403).json({ error: send.reason });
   if (await chatRateLimited(req.user.id, "1 minute", 30)) return res.status(429).json({ error: "You're sending messages too fast. Wait a moment." });
   const replyToId = isUuid(req.body?.replyToId) ? req.body.replyToId : null;
-  const message = await insertChatMessage(chat, req.user, { body, replyToId });
+  const mentions = await resolveMentions(pool, chat, req.user, req.body?.mentions);
+  if (mentions.error) return res.status(400).json({ error: mentions.error });
+  const message = await insertChatMessage(chat, req.user, { body, replyToId, mentions, meta: { ...(mentions.all ? { mentionAll: true } : {}), ...await privateReplyMeta(loadChatMessage, chat, req.user, req.body?.privateReplyTo) } });
   res.status(201).json({ id: message.id, createdAt: message.created_at });
 });
 
@@ -4061,7 +4107,9 @@ app.post("/api/chats/:conversationId/media", authenticate, requireRole("parent",
   if (await chatRateLimited(req.user.id, "1 hour", 40, "AND upload_id IS NOT NULL")) {
     return res.status(429).json({ error: "You've shared many files in the last hour. Try again later." });
   }
-  const durationMs = kind === "voice" ? Number(req.headers["x-duration-ms"]) : null;
+  const round = kind === "video" && req.headers["x-round"] === "1";
+  const durationMs = kind === "voice" || round ? Number(req.headers["x-duration-ms"]) : null;
+  if (round && !roundVideoOk(durationMs)) return res.status(400).json({ error: "Video notes can be up to 1 minute long." });
   if (kind === "voice" && (!Number.isFinite(durationMs) || durationMs < 300 || durationMs > MAX_VOICE_MS)) {
     return res.status(400).json({ error: "Voice messages can be up to 5 minutes long." });
   }
@@ -4093,7 +4141,8 @@ app.post("/api/chats/:conversationId/media", authenticate, requireRole("parent",
   }
   const replyToId = isUuid(req.headers["x-reply-to"]) ? req.headers["x-reply-to"] : null;
   const message = await insertChatMessage(chat, req.user, {
-    kind, body: caption, uploadId: upload.rows[0].id, durationMs: kind === "voice" ? Math.round(durationMs) : null, replyToId,
+    kind, body: caption, uploadId: upload.rows[0].id, durationMs: durationMs ? Math.round(durationMs) : null, replyToId,
+    meta: { ...(round ? { round: true } : {}), ...await privateReplyMeta(loadChatMessage, chat, req.user, req.headers["x-private-reply-to"]) },
   });
   res.status(201).json({ id: message.id, createdAt: message.created_at });
 });
@@ -4113,7 +4162,7 @@ app.get("/api/chat-media/:messageId", authenticate, async (req, res, next) => {
   if (!isUuid(req.params.messageId)) return res.status(400).json({ error: "Invalid file." });
   const found = await pool.query(
     `SELECT m.conversation_id,up.stored_name,up.mime_type,up.original_name FROM conversation_messages m JOIN uploads up ON up.id=m.upload_id
-     WHERE m.id=$1 AND m.deleted_at IS NULL`,
+     WHERE m.id=$1 AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at>NOW())`,
     [req.params.messageId],
   );
   if (!found.rowCount) return res.status(404).json({ error: "File not found." });
@@ -4121,6 +4170,8 @@ app.get("/api/chat-media/:messageId", authenticate, async (req, res, next) => {
   if (!chat) return res.status(404).json({ error: "File not found." });
   const row = found.rows[0];
   const inline = /^(image|video|audio)\//.test(row.mime_type) && req.query.download !== "1";
+  // A document can only be opened by downloading it, so this limits photos, videos and voice messages.
+  if (!inline && /^(image|video|audio)\//.test(row.mime_type) && chat.group && !rightsOf(chat, req.user).canShare) return res.status(403).json({ error: "Downloads are turned off in this chat." });
   return sendChatFile(res, next, row, inline);
 });
 
@@ -4138,7 +4189,7 @@ app.get("/api/safety/cases/:caseId/media/:messageId", authenticate, requireRole(
 
 async function loadChatMessage(user, messageId) {
   if (!isUuid(messageId)) return null;
-  const found = await pool.query("SELECT * FROM conversation_messages WHERE id=$1", [messageId]);
+  const found = await pool.query("SELECT * FROM conversation_messages WHERE id=$1 AND kind<>'notice' AND (expires_at IS NULL OR expires_at>NOW())", [messageId]);
   if (!found.rowCount) return null;
   const chat = await loadChat(user, found.rows[0].conversation_id);
   if (!chat) return null;
@@ -4156,7 +4207,7 @@ app.post("/api/chat-messages/:messageId/react", authenticate, requireRole("paren
   if (!emoji) {
     await pool.query("DELETE FROM message_reactions WHERE message_id=$1 AND user_id=$2", [found.message.id, req.user.id]);
   } else {
-    if (!chatReactions.includes(emoji)) return res.status(400).json({ error: "Choose one of the reactions." });
+    if (!isReaction(emoji)) return res.status(400).json({ error: "Choose an emoji." });
     await pool.query(
       `INSERT INTO message_reactions(message_id,user_id,emoji) VALUES ($1,$2,$3)
        ON CONFLICT (message_id,user_id) DO UPDATE SET emoji=EXCLUDED.emoji,created_at=NOW()`,
@@ -4191,10 +4242,11 @@ app.post("/api/chat-messages/:messageId/delete", authenticate, requireRole("pare
       "UPDATE conversation_messages SET deleted_at=NOW(),body='',upload_id=NULL,meta='{}'::jsonb WHERE id=$1",
       [message.id],
     );
-    await pool.query("DELETE FROM message_reactions WHERE message_id=$1", [message.id]);
+    for (const table of ["message_reactions", "message_mentions", "message_edits", "message_pins", "chat_polls", "chat_events"]) await pool.query(`DELETE FROM ${table} WHERE message_id=$1`, [message.id]);
     // A file copied into a safety report stays for the safety team.
+    // A forwarded copy uses the same file.
     const reported = message.upload_id
-      ? (await pool.query("SELECT 1 FROM safety_case_messages WHERE upload_id=$1 LIMIT 1", [message.upload_id])).rowCount
+      ? (await pool.query("SELECT 1 FROM safety_case_messages WHERE upload_id=$1 UNION ALL SELECT 1 FROM conversation_messages WHERE upload_id=$1 LIMIT 1", [message.upload_id])).rowCount
       : 0;
     if (message.upload_id && !reported) await deleteUnusedUpload(message.upload_id);
     await audit(req, "chat.message.delete_for_everyone", "conversation", chat.conversation.id, { messageId: message.id });
@@ -4221,7 +4273,7 @@ app.patch("/api/chats/:conversationId", authenticate, requireRole("parent", "stu
     sets.push(`muted_until=CASE WHEN ${param(hours)}::int=0 THEN NULL ELSE NOW() + make_interval(hours => ${param(hours === -1 ? 876000 : hours)}::int) END`);
   }
   if (req.body?.clear === true) sets.push("cleared_at=NOW()");
-  if (!sets.length) return res.status(400).json({ error: "Nothing to change." });
+  if (!sets.length) return await changePersonal(req, res, chat) || res.status(400).json({ error: "Nothing to change." });
   await pool.query(`UPDATE conversation_members SET ${sets.join(",")} WHERE conversation_id=$1 AND user_id=$2`, values);
   const labels = { pinned: req.body?.pinned ? "Chat pinned." : "Chat unpinned.", archived: req.body?.archived ? "Chat archived." : "Chat moved back to your chats.", mutedHours: Number(req.body?.mutedHours) === 0 ? "Notifications on." : "Chat muted.", clear: "Chat cleared." };
   const key = Object.keys(labels).find((name) => req.body?.[name] !== undefined);
@@ -4231,7 +4283,13 @@ app.patch("/api/chats/:conversationId", authenticate, requireRole("parent", "stu
 app.post("/api/chats/:conversationId/typing", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
   const chat = await loadChat(req.user, req.params.conversationId);
   if (!chat || chat.readOnly) return res.status(404).json({ error: "This chat is not available." });
-  if (chat.group) return res.json({ ok: true });
+  if (chat.group) {
+    const send = await chatSendState(chat, req.user);
+    const members = (await pool.query("SELECT COUNT(*)::int n FROM conversation_members WHERE conversation_id=$1 AND removed_at IS NULL", [chat.conversation.id])).rows[0].n;
+    // In a community the name stays hidden until something is sent.
+    if (send.canSend && members <= 256) await communityBroadcast(chat.conversation, { type: "chat-typing", from: req.user.id, name: chat.classGroup ? req.user.name.split(" ")[0] : "" });
+    return res.json({ ok: true });
+  }
   const block = await chatBlockState(chat.conversation, req.user.id);
   if (!block.blocked) chatBroadcast(chat.conversation, { type: "chat-typing", from: req.user.id, name: req.user.name.split(" ")[0] }, req.user.id);
   res.json({ ok: true });
@@ -4365,6 +4423,10 @@ app.post("/api/chats/:conversationId/report", authenticate, requireRole("parent"
 /* ---------- Calls (LiveKit) ---------- */
 
 function callToken(callId, user) {
+  return signCallToken(user, { roomJoin: true, room: `call-${callId}`, canPublish: true, canSubscribe: true, canPublishData: false });
+}
+
+function signCallToken(user, video) {
   const config = getLiveKitConfig();
   const now = Math.floor(Date.now() / 1000);
   return {
@@ -4372,7 +4434,7 @@ function callToken(callId, user) {
     token: jwt.sign(
       {
         iss: config.apiKey, sub: String(user.id), name: user.name, nbf: now, exp: now + 2 * 60 * 60,
-        video: { roomJoin: true, room: `call-${callId}`, canPublish: true, canSubscribe: true, canPublishData: false },
+        video,
       },
       config.apiSecret,
       { algorithm: "HS256" },
@@ -12836,8 +12898,26 @@ registerLearningRoutes(app, {
 registerMaterialRoutes(app, { pool, authenticate, requireRole, audit, broadcast, rateLimit, uploadDirectory });
 registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerExamPathwayRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
-registerClassGroupRoutes(app, { pool, authenticate, requireRole, audit, broadcast, communityBroadcast, isLimitedUser, limitedMessage });
-registerCommunityRoutes(app, { pool, authenticate, requireRole, audit, broadcast, communityBroadcast, chatPreview, receiveChatFile, detectChatMedia, normalizeAttachmentName, sendChatFile, deleteUnusedUpload });
+const { addClassStudents } = registerClassGroupRoutes(app, { pool, authenticate, requireRole, audit, broadcast, communityBroadcast, isLimitedUser, limitedMessage });
+registerChatExtrasRoutes(app, {
+  pool, authenticate, requireRole, audit, broadcast, communityBroadcast, chatBroadcast, loadChat, loadChatMessage, chatSendState, chatRateLimited,
+  insertChatMessage, normalizeChatText, chatSettingsFor,
+});
+registerChatOptionsRoutes(app, {
+  pool, authenticate, requireRole, audit, broadcast, communityBroadcast, chatBroadcast, loadChat, loadChatMessage, chatSendState, chatRateLimited, insertChatMessage,
+  receiveChatFile, detectChatMedia, normalizeAttachmentName, sendChatFile, deleteUnusedUpload, familyMessagingAccess,
+});
+const { changePersonal, keepOpen } = registerChatPersonalRoutes(app, {
+  pool, authenticate, requireRole, audit, loadChat, sessionHash: (req) => crypto.createHash("sha256").update(getSessionToken(req.headers)).digest("hex"),
+});
+registerChatInviteRoutes(app, { pool, authenticate, requireRole, audit, broadcast, loadChat, addClassStudents });
+registerGroupCallRoutes(app, {
+  pool, authenticate, requireRole, audit, broadcast, communityBroadcast, onlineUsers: chatOnlineUsers, loadChat, isLimitedUser, limitedMessage, signCallToken,
+  liveKit: (method, payload) => liveKitRoomService(getLiveKitConfig(), method, payload),
+});
+registerChatLibraryRoutes(app, { pool, authenticate, requireRole, audit, loadChat, chatPreview, rightsOf });
+registerCommunityGroupRoutes(app, { pool, authenticate, audit, broadcast, communityBroadcast });
+registerCommunityRoutes(app, { pool, authenticate, requireRole, audit, broadcast, communityBroadcast, chatPreview });
 registerAcademyCourseRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerDocumentExportRoutes(app, { authenticate, rateLimit });
 registerPortalSearchRoutes(app, { pool, authenticate, searchTeachers });
@@ -18862,7 +18942,13 @@ async function start() {
   await setupHomeTeaching(pool);
   await setupExamPathways(pool);
   await setupCommunities(pool);
+  await setupCommunityGroups(pool);
+  await setupChatExtras(pool);
   await setupClassGroups(pool);
+  await setupChatInvites(pool);
+  await setupChatOptions(pool);
+  await setupChatPersonal(pool);
+  await setupGroupCalls(pool);
   await setupAcademyCourses(pool);
   startExamPathwayReminders(pool, broadcast);
   const host = process.env.HOST || (isProduction ? "0.0.0.0" : "127.0.0.1");

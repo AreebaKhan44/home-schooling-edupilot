@@ -2,6 +2,8 @@
 // Server: community-routes.js. The Messages page (client/pages/messages.js) owns the window and the chat.
 import { icon, escapeHtml } from "../utils.js";
 import { epAvatar } from "./ui-kit.js";
+import { joiningField } from "./community-groups.js";
+import { infoActions } from "./chat-options.js";
 
 const accountTypes = [["student", "Students"], ["parent", "Parents"], ["teacher", "Teachers"], ["tutor", "Tutors"]];
 const roleNames = { student: "Student", parent: "Parent", teacher: "Teacher", tutor: "Tutor" };
@@ -16,26 +18,30 @@ const roleText = (person) => [person.role, person.secondaryRole].filter(Boolean)
 
 /* ---------- Parts shared by the windows ---------- */
 
-function photoField(url) {
+// chat: the group it belongs to; left out for a new community.
+export function photoField(url, chat = null) {
+  const group = Boolean(chat?.classGroup || chat?.parentId);
   return `<div class="cm-photo" id="cm-photo">
-      ${url ? `<img class="mc-avatar" src="${escapeHtml(url)}" alt="Community photo">` : `<span class="mc-avatar mc-avatar-group">${icon("megaphone")}</span>`}
+      ${url ? `<img class="mc-avatar" src="${escapeHtml(url)}" alt="${group ? "Group" : "Community"} photo">` : `<span class="mc-avatar mc-avatar-group ${group ? "is-class" : ""}">${icon(group ? "users" : "megaphone")}</span>`}
       <span class="cm-photo-actions">
         <button type="button" class="ep-button ep-button-secondary" data-cm-action="pick-photo">${url ? "Change photo" : "Add photo"}</button>
         ${url ? '<button type="button" class="ep-button ep-button-secondary" data-cm-action="remove-photo">Remove</button>' : ""}
       </span>
-      <input type="file" data-cm-photo accept="image/png,image/jpeg,image/webp" hidden aria-label="Community photo">
+      <input type="file" data-cm-photo accept="image/png,image/jpeg,image/webp" hidden aria-label="Photo">
     </div>`;
 }
 
-function settingsFields({ name = "", description = "", roles = [], posting = "admins", reactions = true } = {}) {
+function settingsFields({ name = "", description = "", roles = [], posting = "admins", reactions = true, joining = "open", suggestions = true, parentId = null, isGeneral = false } = {}) {
+  const place = parentId ? "group" : "community";
   return `<label class="ep-field"><span>Name</span><input name="name" required minlength="2" maxlength="60" value="${escapeHtml(name)}" placeholder="For example, Grade 6 families"></label>
       <label class="ep-field"><span>Description <em>(optional)</em></span><textarea name="description" rows="2" maxlength="500">${escapeHtml(description)}</textarea></label>
-      <fieldset class="cm-roles"><legend>Who joins automatically</legend>
+      ${parentId ? (isGeneral ? "" : joiningField(joining)) : `<fieldset class="cm-roles"><legend>Who joins automatically</legend>
         ${accountTypes.map(([value, label]) => `<label><input type="checkbox" name="roles" value="${value}" ${roles.includes(value) ? "checked" : ""}><span>${label}</span></label>`).join("")}
-        <small>Includes new accounts. Leave all empty to choose people yourself.</small></fieldset>
-      <label class="ep-field"><span>Who can send messages</span><select name="posting"><option value="admins">Only admins</option><option value="everyone" ${posting === "everyone" ? "selected" : ""}>Everyone in the community</option></select></label>
+        <small>Includes new accounts. Leave all empty to choose people yourself.</small></fieldset>`}
+      <label class="ep-field"><span>Who can send messages</span><select name="posting"><option value="admins">Only admins</option><option value="everyone" ${posting === "everyone" ? "selected" : ""}>Everyone in the ${place}</option></select></label>
       <p class="cm-note" data-cm-open-note ${posting === "everyone" ? "" : "hidden"}>${icon("shield")}<span>Members will see the name and messages of everyone who writes, including students.</span></p>
-      <label class="mc-switch"><input type="checkbox" name="reactions" ${reactions ? "checked" : ""}><span><strong>Reactions</strong><small>Members can react to messages.</small></span></label>`;
+      <label class="mc-switch"><input type="checkbox" name="reactions" ${reactions ? "checked" : ""}><span><strong>Reactions</strong><small>Members can react to messages.</small></span></label>
+      ${parentId ? "" : `<label class="mc-switch"><input type="checkbox" name="suggestions" ${suggestions ? "checked" : ""}><span><strong>Group suggestions</strong><small>Members can suggest groups. An admin approves them.</small></span></label>`}`;
 }
 
 function readSettings(form) {
@@ -45,6 +51,8 @@ function readSettings(form) {
     roles: [...form.querySelectorAll('[name="roles"]:checked')].map((input) => input.value),
     posting: form.elements.posting.value,
     reactions: form.elements.reactions.checked,
+    ...(form.elements.suggestions ? { suggestions: form.elements.suggestions.checked } : {}),
+    ...(form.elements.joining ? { joining: form.elements.joining.value } : {}),
   };
 }
 
@@ -53,7 +61,7 @@ function readSettings(form) {
 function peopleRows() {
   const { found, more, selected, q } = page.getModal();
   if (!found) return '<p class="tc-muted">Loading people…</p>';
-  if (!found.length) return `<p class="tc-muted">${q ? "No one matches your search." : "Everyone is already in this community."}</p>`;
+  if (!found.length) return `<p class="tc-muted">${q ? "No one matches your search." : "Everyone who can be added is already here."}</p>`;
   return `<ul class="mc-member-list">${found.map((person) => `<li><label class="cg-pick">
       <input type="checkbox" value="${person.id}" data-cm-pick ${selected.has(person.id) ? "checked" : ""}>
       <span class="mc-avatar is-small">${epAvatar(person.name)}</span>
@@ -101,7 +109,7 @@ function memberRows() {
       <span class="mc-member-copy"><strong>${name}${member.communityAdmin ? ' <span class="mc-pill">Community admin</span>' : ""}</strong><small>${member.isAdmin ? "Admin" : escapeHtml(roleText(member))} · ${escapeHtml(member.email)}</small></span>
       ${member.isAdmin ? "" : `<span class="cm-member-actions">
         ${canBeAdmin ? `<button type="button" class="ep-button ep-button-secondary" data-cm-member="${member.id}" data-cm-change="${member.communityAdmin ? "dismiss" : "admin"}" aria-label="${member.communityAdmin ? `Remove ${name} as admin` : `Make ${name} an admin`}">${member.communityAdmin ? "Remove as admin" : "Make admin"}</button>` : ""}
-        <button type="button" class="ep-button ep-button-secondary" data-cm-member="${member.id}" data-cm-change="${member.removed ? "restore" : "remove"}" aria-label="${member.removed ? `Add ${name} back` : `Remove ${name}`}">${member.removed ? "Add back" : "Remove"}</button></span>`}
+        ${page.getChat().isGeneral ? "" : `<button type="button" class="ep-button ep-button-secondary" data-cm-member="${member.id}" data-cm-change="${member.removed ? "restore" : "remove"}" aria-label="${member.removed ? `Add ${name} back` : `Remove ${name}`}">${member.removed ? "Add back" : "Remove"}</button>`}</span>`}
     </li>`;
   }).join("")}</ul>${hasMore ? '<button type="button" class="ep-button ep-button-secondary" data-cm-action="more-members">Show more</button>' : ""}`;
 }
@@ -138,23 +146,28 @@ function communityInfo() {
       <div class="mc-modal-actions"><button type="button" class="ep-button ep-button-secondary" data-cm-action="info">Back</button><button type="submit" class="ep-button ep-button-primary">Add</button></div></form>`;
   }
   const count = plural(chat.memberCount, "member", "members");
+  const place = chat.parentId ? "group" : "community";
+  const heading = icon(chat.parentId ? "users" : "megaphone");
   if (!chat.canManage) {
-    return `<div class="mc-modal-form"><h2>${icon("megaphone")}${escapeHtml(chat.other.name)}</h2>
+    return `<div class="mc-modal-form"><h2>${heading}${escapeHtml(chat.other.name)}</h2>
+      ${chat.parentId ? `<p class="tc-muted">Group in ${escapeHtml(chat.parentName)}</p>` : ""}
       ${chat.other.photoUrl ? `<img class="cm-large-photo" src="${escapeHtml(chat.other.photoUrl)}" alt="">` : ""}
       ${chat.description ? `<p class="mc-community-about">${escapeHtml(chat.description)}</p>` : ""}
-      <p class="tc-muted">${escapeHtml(count)}. ${chat.isAdmin ? "You are an admin of this community. You can post, pin messages and delete any message." : chat.canSend ? "Everyone here can send messages." : "Only admins can send messages."} The member list is not shown.</p>
-      <div class="mc-modal-actions"><button type="button" class="ep-button ep-button-primary" data-mc-action="close-modal">Close</button></div></div>`;
+      <p class="tc-muted">${escapeHtml(count)}. ${chat.isAdmin ? `You are an admin of this ${place}. You can post, pin messages and delete any message.` : chat.canSend ? "Everyone here can send messages." : "Only admins can send messages."} The member list is not shown.</p>
+      ${infoActions(chat)}
+      <div class="mc-modal-actions">${chat.canLeave ? `<button type="button" class="ep-button ep-button-danger" data-ck-action="leave">Leave ${place}</button>` : ""}<button type="button" class="ep-button ep-button-primary" data-mc-action="close-modal">Close</button></div></div>`;
   }
-  return `<form data-cm-form="save" class="mc-modal-form"><h2>${icon("megaphone")}Community info</h2>
-      ${photoField(chat.other.photoUrl)}
+  return `<form data-cm-form="save" class="mc-modal-form"><h2>${heading}${chat.parentId ? "Group" : "Community"} info</h2>
+      ${photoField(chat.other.photoUrl, chat)}
       <p class="tc-muted">${escapeHtml(chat.audienceLabel)} · ${escapeHtml(count)} · Created ${escapeHtml(new Date(chat.createdAt).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }))}</p>
+      ${infoActions(chat)}
       ${settingsFields({ ...chat, name: chat.other.name })}
       <p class="mock-feedback" role="status"></p>
       <div class="mc-modal-actions"><button type="button" class="ep-button ep-button-secondary" data-mc-action="close-modal">Close</button><button type="submit" class="ep-button ep-button-primary">Save</button></div>
-      <div class="cm-members-head"><h3 class="mc-members-title">Members</h3><button type="button" class="ep-button ep-button-secondary" data-cm-action="add">Add people</button></div>
+      <div class="cm-members-head"><h3 class="mc-members-title">Members</h3>${chat.isGeneral ? "" : '<button type="button" class="ep-button ep-button-secondary" data-cm-action="add">Add people</button>'}</div>
       <label class="mc-search"><span class="sr-only">Search members</span>${icon("search")}<input type="search" data-cm-member-search placeholder="Search by name or email" maxlength="80" value="${escapeHtml(page.getModal().q)}"></label>
       <div id="mc-members">${memberRows()}</div>
-      <div class="mc-modal-actions"><button type="button" class="ep-button ep-button-danger" data-cm-action="delete">Delete community</button></div></form>`;
+      <div class="mc-modal-actions">${chat.parentId && !chat.isGeneral ? '<button type="button" class="ep-button ep-button-secondary" data-ck-action="unlink">Take out of community</button>' : ""}<button type="button" class="ep-button ep-button-danger" data-cm-action="delete">Delete ${place}</button></div></form>`;
 }
 
 export function communityModal(modal) {
@@ -178,11 +191,11 @@ export async function openCommunityInfo() {
 
 function showPhoto(url) {
   const field = document.querySelector("#cm-photo");
-  if (field) field.outerHTML = photoField(url);
+  if (field) field.outerHTML = photoField(url, page.getModal().type === "new-community" ? null : page.getChat());
 }
 
 function uploadPhoto(id, file) {
-  return page.api(`/api/communities/${encodeURIComponent(id)}/photo`, {
+  return page.api(`/api/chats/${encodeURIComponent(id)}/photo`, {
     method: "POST", body: file, headers: { "Content-Type": "application/octet-stream", "x-original-name": encodeURIComponent(file.name) },
   });
 }
@@ -229,14 +242,14 @@ const actions = {
       showPhoto("");
       return;
     }
-    page.toast((await send(communityPath("/photo"), "DELETE")).message);
+    page.toast((await send(`/api/chats/${encodeURIComponent(page.getChat().id)}/photo`, "DELETE")).message);
     showPhoto("");
     await page.refreshChat();
     page.refreshList();
   },
   async delete() {
     const chat = page.getChat();
-    if (!window.confirm(`Delete "${chat.other.name}" for all ${plural(chat.memberCount, "member", "members")}? Its messages disappear for everyone. This can't be undone.`)) return;
+    if (!window.confirm(`Delete "${chat.other.name}" for all ${plural(chat.memberCount, "member", "members")}? Its messages${chat.parentId ? "" : " and groups"} disappear for everyone. This can't be undone.`)) return;
     page.toast((await send(communityPath(), "DELETE")).message);
     page.closeChat();
   },
@@ -247,8 +260,8 @@ async function changeMember(button) {
   const member = modal.members.find((item) => item.id === Number(button.dataset.cmMember));
   const change = button.dataset.cmChange;
   const questions = {
-    remove: `Remove ${member.name} from this community? They won't see its messages.`,
-    admin: `Make ${member.name} a community admin? They can post, pin messages and delete any message here.`,
+    remove: `Remove ${member.name} from this ${page.getChat().parentId ? "group" : "community and its groups"}? They won't see its messages.`,
+    admin: `Make ${member.name} an admin here? They can post, pin messages and delete any message here.`,
   };
   if (questions[change] && !window.confirm(questions[change])) return;
   button.disabled = true;

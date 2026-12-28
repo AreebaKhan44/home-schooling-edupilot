@@ -2,6 +2,8 @@
 // Server: class-group-routes.js. The Messages page (client/pages/messages.js) owns the window and the chat.
 import { icon, escapeHtml, hasWords } from "../utils.js";
 import { epAvatar } from "./ui-kit.js";
+import { photoField } from "./community-admin.js";
+import { infoActions } from "./chat-options.js";
 
 const types = [
   ["class", "Class group", "Students and their parents together", "teacher"],
@@ -88,7 +90,7 @@ function memberRows() {
       const detail = student.note || (parentsOnly ? `${student.parents.length === 1 ? "Parent" : "Parents"} of ${student.name}` : `Student · with ${parents}`);
       const label = escapeHtml(student.name);
       let action = "";
-      if (chat.isAdmin && chat.groupType !== "student" && !student.takenOut) action = `<button type="button" class="ep-button ep-button-secondary" data-cg-remove="${student.id}" aria-label="Remove ${label}">Remove</button>`;
+      if (chat.canManage && chat.groupType !== "student" && !student.takenOut) action = `<button type="button" class="ep-button ep-button-secondary" data-cg-remove="${student.id}" aria-label="Remove ${label}">Remove</button>`;
       else if (chat.canLeave && student.mine && student.takenOut) action = `<button type="button" class="ep-button ep-button-secondary" data-cg-rejoin="${escapeHtml(chat.id)}" aria-label="Add ${label} back">Add back</button>`;
       else if (chat.canLeave && student.mine && !student.note) action = `<button type="button" class="ep-button ep-button-secondary" data-cg-remove="${student.id}" aria-label="Take ${label} out">Take out</button>`;
       return `<li class="${student.note ? "is-removed" : ""}"><span class="mc-avatar is-small">${epAvatar(title)}</span>
@@ -105,14 +107,18 @@ function groupInfo() {
       <div class="mc-modal-actions"><button type="button" class="ep-button ep-button-secondary" data-cg-action="info">Back</button><button type="submit" class="ep-button ep-button-primary">Add</button></div></form>`;
   }
   const members = `<h3 class="mc-members-title">Members</h3><div id="mc-members">${memberRows()}</div>`;
-  if (!chat.isAdmin) {
+  if (!chat.canManage) {
     return `<div class="mc-modal-form"><h2>${icon("users")}${escapeHtml(chat.other.name)}</h2>
+      ${chat.other.photoUrl ? `<img class="cm-large-photo" src="${escapeHtml(chat.other.photoUrl)}" alt="">` : ""}
       ${chat.description ? `<p class="mc-community-about">${escapeHtml(chat.description)}</p>` : ""}
-      <p class="tc-muted">Phone numbers and emails are never shown.</p>
+      <p class="tc-muted">${chat.isAdmin ? "You are a group admin. You can post, pin messages and delete any message. " : ""}Phone numbers and emails are never shown.</p>
+      ${infoActions(chat)}
       ${members}
       <div class="mc-modal-actions">${chat.canLeave ? '<button type="button" class="ep-button ep-button-danger" data-cg-action="leave">Leave group</button>' : ""}<button type="button" class="ep-button ep-button-primary" data-mc-action="close-modal">Close</button></div></div>`;
   }
   return `<form data-cg-form="save" class="mc-modal-form"><h2>${icon("users")}Group info</h2>
+      ${photoField(chat.other.photoUrl, chat)}
+      ${infoActions(chat)}
       <label class="ep-field"><span>Name</span><input name="name" minlength="2" maxlength="60" required value="${escapeHtml(chat.other.name)}"></label>
       <label class="ep-field"><span>Description</span><textarea name="description" rows="2" maxlength="500">${escapeHtml(chat.description)}</textarea></label>
       ${postingField(chat.posting)}
@@ -209,7 +215,7 @@ const actions = {
 async function removeStudent(button) {
   const chat = page.getChat();
   const student = page.getModal().people.students.find((item) => item.id === Number(button.dataset.cgRemove));
-  const question = chat.isAdmin ? `Remove ${student.name} and their parents from this group?` : `Take ${student.name} out of this group? The teacher can't add them back; only a parent can.`;
+  const question = chat.canManage ? `Remove ${student.name} and their parents from this group?` : `Take ${student.name} out of this group? The teacher can't add them back; only a parent can.`;
   if (!window.confirm(question)) return;
   button.disabled = true;
   page.toast((await send(groupPath(`/students/${student.id}`), "DELETE")).message);

@@ -32,18 +32,21 @@ test("community: name and description are cleaned and limited", () => {
 });
 
 test("community: settings keep their value when not sent and reject bad ones", () => {
-  const current = { roles: ["parent"], posting: "everyone", reactions: false };
+  const current = { roles: ["parent"], posting: "everyone", reactions: false, joining: "approval", suggestions: false };
   assert.deepEqual(normalizeCommunitySettings({ name: "Families" }, current).value, { name: "Families", description: "", ...current });
-  assert.deepEqual(normalizeCommunitySettings({ name: "New one" }).value, { name: "New one", description: "", roles: [], posting: "admins", reactions: true });
+  assert.deepEqual(normalizeCommunitySettings({ name: "New one" }).value, { name: "New one", description: "", roles: [], posting: "admins", reactions: true, joining: "open", suggestions: true });
   assert.deepEqual(normalizeCommunitySettings({ name: "Mixed", roles: ["tutor", "student", "tutor"] }).value.roles, ["student", "tutor"]);
   assert.match(normalizeCommunitySettings({ name: "Families", roles: ["admin"] }).error, /who joins/);
   assert.match(normalizeCommunitySettings({ name: "Families", posting: "nobody" }).error, /send messages/);
   assert.match(normalizeCommunitySettings({ name: "Families", reactions: "yes" }).error, /react/);
+  assert.match(normalizeCommunitySettings({ name: "Families", joining: "closed" }).error, /join/);
+  assert.match(normalizeCommunitySettings({ name: "Families", suggestions: 1 }).error, /suggest/);
 });
 
 test("community: opening posting or closing reactions changes what members can do, never admins", () => {
-  assert.deepEqual(communitySendState(false, { posting: "everyone", reactions: false }), { canSend: true, canReact: false, reason: "" });
-  assert.deepEqual(communitySendState(true, { posting: "admins", reactions: false }), { canSend: true, canReact: true, reason: "" });
+  assert.deepEqual(communitySendState(false, { posting: "everyone", reactions: false }), { canSend: true, canReply: true, canReact: false, reason: "" });
+  assert.deepEqual(communitySendState(true, { posting: "admins", reactions: false }), { canSend: true, canReply: true, canReact: true, reason: "" });
+  assert.deepEqual([communitySendState(false, { replies: true }).canSend, communitySendState(false, { replies: true }).canReply, communitySendState(false).canReply], [false, true, false]);
 });
 
 test("community: chosen people are unique valid ids", () => {

@@ -39,10 +39,10 @@ function normalizeNewGroup(body = {}) {
   return { value: { ...details.value, type: body.type, studentIds } };
 }
 
-function classGroupSendState(isOwner, posting) {
-  return isOwner || posting === "everyone"
-    ? { canSend: true, canReact: true, reason: "" }
-    : { canSend: false, canReact: true, reason: "Only the teacher can send messages" };
+function classGroupSendState(isAdmin, posting, replies = false) {
+  return isAdmin || posting === "everyone"
+    ? { canSend: true, canReply: true, canReact: true, reason: "" }
+    : { canSend: false, canReply: replies, canReact: true, reason: replies ? "Only the teacher can send messages. To answer one, choose Reply on it" : "Only the teacher can send messages" };
 }
 
 module.exports = {

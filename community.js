@@ -10,6 +10,10 @@ const MAX_PEOPLE_PER_REQUEST = 200;
 const communityRoles = ["student", "parent", "teacher", "tutor"];
 const roleNames = { student: "Students", parent: "Parents", teacher: "Teachers", tutor: "Tutors" };
 const postingChoices = ["admins", "everyone"];
+// How a member of the community gets into one of its groups.
+const joiningChoices = ["open", "approval"];
+const MAX_GROUPS_PER_COMMUNITY = 50;
+const defaultSettings = { roles: [], posting: "admins", reactions: true, joining: "open", suggestions: true };
 
 const communityGroups = [
   { scope: "global", roles: communityRoles, name: "EduPilot community", description: "News and updates for everyone on EduPilot." },
@@ -38,14 +42,16 @@ function normalizeCommunity(body = {}) {
 }
 
 // Everything an admin can set. Settings that are not sent keep their current value.
-function normalizeCommunitySettings(body = {}, current = { roles: [], posting: "admins", reactions: true }) {
+function normalizeCommunitySettings(body = {}, current = defaultSettings) {
   const { value, error } = normalizeCommunity(body);
   if (error) return { error };
-  const { roles = current.roles, posting = current.posting, reactions = current.reactions } = body;
+  const { roles = current.roles, posting = current.posting, reactions = current.reactions, joining = current.joining, suggestions = current.suggestions } = body;
   if (!Array.isArray(roles) || !roles.every((role) => communityRoles.includes(role))) return { error: "Choose who joins from students, parents, teachers and tutors." };
   if (!postingChoices.includes(posting)) return { error: "Choose who can send messages." };
   if (typeof reactions !== "boolean") return { error: "Choose whether members can react." };
-  return { value: { ...value, roles: communityRoles.filter((role) => roles.includes(role)), posting, reactions } };
+  if (!joiningChoices.includes(joining)) return { error: "Choose how people join this group." };
+  if (typeof suggestions !== "boolean") return { error: "Choose whether members can suggest groups." };
+  return { value: { ...value, roles: communityRoles.filter((role) => roles.includes(role)), posting, reactions, joining, suggestions } };
 }
 
 // Unique account ids; an empty list is fine. Null when the list is not valid.
@@ -55,11 +61,12 @@ function normalizePeople(value = []) {
   return ids.length <= MAX_PEOPLE_PER_REQUEST && ids.every((id) => Number.isSafeInteger(id) && id > 0) ? ids : null;
 }
 
-function communitySendState(isAdmin, { posting = "admins", reactions = true } = {}) {
+// canReply: members may answer a message even though only admins start new ones.
+function communitySendState(isAdmin, { posting = "admins", reactions = true, replies = false } = {}) {
   const canSend = isAdmin || posting === "everyone";
-  return { canSend, canReact: isAdmin || reactions, reason: canSend ? "" : "Only admins can send messages" };
+  return { canSend, canReply: canSend || replies, canReact: isAdmin || reactions, reason: canSend ? "" : replies ? "Only admins can send messages. To answer one, choose Reply on it" : "Only admins can send messages" };
 }
 
 module.exports = {
-  communityGroups, communityRoles, audienceLabel, isCommunityAdmin, normalizeCommunity, normalizeCommunitySettings, normalizePeople, communitySendState,
+  MAX_GROUPS_PER_COMMUNITY, defaultSettings, communityGroups, communityRoles, audienceLabel, isCommunityAdmin, normalizeCommunity, normalizeCommunitySettings, normalizePeople, communitySendState,
 };
