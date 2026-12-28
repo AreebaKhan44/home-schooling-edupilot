@@ -3654,7 +3654,12 @@ function chatBroadcast(conversation, event, except = null) {
 }
 
 async function chatSendState(chat, user) {
-  if (chat.group) return chat.send;
+  if (chat.group) {
+    if (chat.send.canSend && chat.role !== "admin" && !chat.classGroup && await isLimitedUser(user.id)) {
+      return { ...chat.send, canSend: false, reason: "You can't post here while our safety team reviews reports about your account." };
+    }
+    return chat.send;
+  }
   const { conversation, role } = chat;
   if (chat.readOnly) return { canSend: false, reason: "You are viewing your child's chat. Only your child and the teacher can write here." };
   const block = await chatBlockState(conversation, user.id);
@@ -3776,7 +3781,7 @@ async function insertChatMessage(chat, user, { kind = "text", body = "", uploadI
 
 // Admins (or the group's teacher) can delete any message; members can delete their own for an hour.
 function canDeleteInGroup(chat, message, userId) {
-  return chat.role === "admin" ? !message.deletedAt : Boolean(chat.classGroup) && canDeleteForEveryone(message, userId);
+  return chat.role === "admin" ? !message.deletedAt : canDeleteForEveryone(message, userId);
 }
 
 async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
@@ -3832,7 +3837,7 @@ async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
 
 async function chatHeader(chat, user) {
   if (chat.classGroup) return classGroupHeader(pool, chat, user, chatPreview, chatReportReasons);
-  if (chat.group) return communityHeader(pool, chat, user, chatPreview);
+  if (chat.group) return communityHeader(pool, chat, user, chatPreview, chatReportReasons);
   const { conversation } = chat;
   const settings = await chatSettingsFor([user.id, chat.otherId]);
   const send = await chatSendState(chat, user);
@@ -3977,7 +3982,7 @@ app.get("/api/chats/starred", authenticate, requireRole("parent", "student", "te
      JOIN conversations c ON c.id=m.conversation_id JOIN users s ON s.id=m.sender_id
      LEFT JOIN users t ON t.id=c.teacher_id LEFT JOIN users f ON f.id=c.family_id
      JOIN conversation_members me ON me.conversation_id=c.id AND me.user_id=$1 AND me.removed_at IS NULL
-     WHERE st.user_id=$1 AND m.deleted_at IS NULL
+     WHERE st.user_id=$1 AND m.deleted_at IS NULL AND c.closed_at IS NULL
        AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$1)
      ORDER BY st.created_at DESC LIMIT 200`,
     [req.user.id],
@@ -4305,7 +4310,7 @@ app.post("/api/chats/:conversationId/block", authenticate, requireRole("parent",
 
 app.post("/api/chats/:conversationId/report", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
   const chat = await loadChat(req.user, req.params.conversationId);
-  if (!chat || (chat.group && !chat.classGroup)) return res.status(404).json({ error: "This chat is not available." });
+  if (!chat) return res.status(404).json({ error: "This chat is not available." });
   const reason = String(req.body?.reason || "");
   const details = String(req.body?.details || "").trim();
   const messageIds = Array.isArray(req.body?.messageIds) ? req.body.messageIds.filter(isUuid) : [];
@@ -4316,13 +4321,13 @@ app.post("/api/chats/:conversationId/report", authenticate, requireRole("parent"
   const { conversation } = chat;
   let target = chat.role === "teacher" ? conversation.family_id : conversation.teacher_id;
   let targetName = chat.role === "teacher" ? conversation.family_name : conversation.teacher_name;
-  if (chat.classGroup) {
-    // Reporting a message reports whoever sent it; reporting the group reports its teacher.
+  if (chat.group) {
+    // Reporting a message reports whoever sent it; reporting a teacher's group reports the teacher.
     const senders = messageIds.length ? (await pool.query(
       `SELECT DISTINCT s.id,s.name FROM conversation_messages m JOIN users s ON s.id=m.sender_id
        WHERE m.conversation_id=$1 AND m.id=ANY($2::uuid[])`,
       [conversation.id, messageIds],
-    )).rows : [{ id: conversation.owner_id, name: conversation.owner_name }];
+    )).rows : chat.classGroup ? [{ id: conversation.owner_id, name: conversation.owner_name }] : [];
     if (senders.length !== 1 || senders[0].id === req.user.id) return res.status(400).json({ error: "Choose a message from the person you want to report." });
     target = senders[0].id;
     targetName = senders[0].name;
@@ -4331,7 +4336,8 @@ app.post("/api/chats/:conversationId/report", authenticate, requireRole("parent"
     `INSERT INTO safety_cases(tenant_id,reporter_id,category,details,people_involved,priority,reported_user_id)
      VALUES ($1,$2,'Chat report',$3,$4,$5,$6) RETURNING id`,
     [req.user.tenant_id, req.user.id, `${reason}${details ? `: ${details}` : ""}`,
-      chat.classGroup ? `Reported: #${target} ${targetName}. Group "${conversation.name}" by teacher ${conversation.owner_name}; reported by ${req.user.name}.` : `Reported: #${target} ${targetName}. Chat between ${conversation.teacher_name} (teacher) and ${conversation.family_name} (${conversation.family_role})${chat.role === "guardian" ? `; reported by ${req.user.name}, parent` : ""}.`,
+      chat.group && !chat.classGroup ? `Reported: #${target} ${targetName}. Community "${conversation.name}"; reported by ${req.user.name}.`
+        : chat.classGroup ? `Reported: #${target} ${targetName}. Group "${conversation.name}" by teacher ${conversation.owner_name}; reported by ${req.user.name}.` : `Reported: #${target} ${targetName}. Chat between ${conversation.teacher_name} (teacher) and ${conversation.family_name} (${conversation.family_role})${chat.role === "guardian" ? `; reported by ${req.user.name}, parent` : ""}.`,
       reason === "Harassment or unsafe behaviour" ? "urgent" : "standard", target],
   );
   await snapshotCaseMessages(created.rows[0].id, conversation.id, messageIds, 10);
@@ -12831,7 +12837,7 @@ registerMaterialRoutes(app, { pool, authenticate, requireRole, audit, broadcast,
 registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerExamPathwayRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerClassGroupRoutes(app, { pool, authenticate, requireRole, audit, broadcast, communityBroadcast, isLimitedUser, limitedMessage });
-registerCommunityRoutes(app, { pool, authenticate, requireRole, audit, broadcast, communityBroadcast, chatPreview });
+registerCommunityRoutes(app, { pool, authenticate, requireRole, audit, broadcast, communityBroadcast, chatPreview, receiveChatFile, detectChatMedia, normalizeAttachmentName, sendChatFile, deleteUnusedUpload });
 registerAcademyCourseRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerDocumentExportRoutes(app, { authenticate, rateLimit });
 registerPortalSearchRoutes(app, { pool, authenticate, searchTeachers });

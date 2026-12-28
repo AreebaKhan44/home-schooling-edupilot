@@ -1,26 +1,29 @@
 "use strict";
 
-// Community groups: rules kept free of the database so they can be unit-tested.
-// One group for everyone plus one per role. Only admins post; members read and react.
+// Communities: rules kept free of the database so they can be unit-tested.
+// Admins create, edit and delete them. Five are made for every new installation.
+// roles = account types that join automatically; people can also be added one by one.
 
 const MAX_COMMUNITY_NAME = 60;
 const MAX_COMMUNITY_DESCRIPTION = 500;
+const MAX_PEOPLE_PER_REQUEST = 200;
+const communityRoles = ["student", "parent", "teacher", "tutor"];
+const roleNames = { student: "Students", parent: "Parents", teacher: "Teachers", tutor: "Tutors" };
+const postingChoices = ["admins", "everyone"];
 
 const communityGroups = [
-  { scope: "global", name: "EduPilot community", description: "News and updates for everyone on EduPilot." },
-  { scope: "role:student", name: "Students community", description: "News and updates for students." },
-  { scope: "role:parent", name: "Parents community", description: "News and updates for parents." },
-  { scope: "role:teacher", name: "Teachers community", description: "News and updates for teachers." },
-  { scope: "role:tutor", name: "Tutors community", description: "News and updates for tutors." },
+  { scope: "global", roles: communityRoles, name: "EduPilot community", description: "News and updates for everyone on EduPilot." },
+  { scope: "role:student", roles: ["student"], name: "Students community", description: "News and updates for students." },
+  { scope: "role:parent", roles: ["parent"], name: "Parents community", description: "News and updates for parents." },
+  { scope: "role:teacher", roles: ["teacher"], name: "Teachers community", description: "News and updates for teachers." },
+  { scope: "role:tutor", roles: ["tutor"], name: "Tutors community", description: "News and updates for tutors." },
 ];
 
-const audienceLabels = {
-  global: "Everyone",
-  "role:student": "Students",
-  "role:parent": "Parents",
-  "role:teacher": "Teachers",
-  "role:tutor": "Tutors",
-};
+function audienceLabel(roles) {
+  const chosen = communityRoles.filter((role) => roles?.includes(role));
+  if (!chosen.length) return "Chosen people";
+  return chosen.length === communityRoles.length ? "Everyone" : chosen.map((role) => roleNames[role]).join(", ");
+}
 
 function isCommunityAdmin(role) {
   return role === "admin" || role === "system";
@@ -34,10 +37,29 @@ function normalizeCommunity(body = {}) {
   return { value: { name, description } };
 }
 
-function communitySendState(isAdmin) {
-  return isAdmin
-    ? { canSend: true, canReact: true, reason: "" }
-    : { canSend: false, canReact: true, reason: "Only admins can send messages" };
+// Everything an admin can set. Settings that are not sent keep their current value.
+function normalizeCommunitySettings(body = {}, current = { roles: [], posting: "admins", reactions: true }) {
+  const { value, error } = normalizeCommunity(body);
+  if (error) return { error };
+  const { roles = current.roles, posting = current.posting, reactions = current.reactions } = body;
+  if (!Array.isArray(roles) || !roles.every((role) => communityRoles.includes(role))) return { error: "Choose who joins from students, parents, teachers and tutors." };
+  if (!postingChoices.includes(posting)) return { error: "Choose who can send messages." };
+  if (typeof reactions !== "boolean") return { error: "Choose whether members can react." };
+  return { value: { ...value, roles: communityRoles.filter((role) => roles.includes(role)), posting, reactions } };
 }
 
-module.exports = { communityGroups, audienceLabels, isCommunityAdmin, normalizeCommunity, communitySendState };
+// Unique account ids; an empty list is fine. Null when the list is not valid.
+function normalizePeople(value = []) {
+  if (!Array.isArray(value)) return null;
+  const ids = [...new Set(value.map(Number))];
+  return ids.length <= MAX_PEOPLE_PER_REQUEST && ids.every((id) => Number.isSafeInteger(id) && id > 0) ? ids : null;
+}
+
+function communitySendState(isAdmin, { posting = "admins", reactions = true } = {}) {
+  const canSend = isAdmin || posting === "everyone";
+  return { canSend, canReact: isAdmin || reactions, reason: canSend ? "" : "Only admins can send messages" };
+}
+
+module.exports = {
+  communityGroups, communityRoles, audienceLabel, isCommunityAdmin, normalizeCommunity, normalizeCommunitySettings, normalizePeople, communitySendState,
+};

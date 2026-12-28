@@ -6,6 +6,7 @@ import { icon, escapeHtml, hasWords } from "../utils.js";
 import { currentApiUser } from "../session.js";
 import { epAvatar, epLoadingState } from "../components/ui-kit.js";
 import { refreshCommunityCard } from "../components/community-card.js";
+import { communityModal, connectCommunities, emptyCommunities, newCommunityButton, openCommunityInfo } from "../components/community-admin.js";
 import { classGroupModal, connectClassGroups, emptyGroups, leftGroupRows, newGroupButton, openGroupInfo } from "../components/class-groups.js";
 
 export const messagesRoutes = new Set(["messages"]);
@@ -77,7 +78,7 @@ function isTeacher() {
   return ["teacher", "tutor"].includes(currentApiUser()?.role);
 }
 function avatar(person, size = "") {
-  if (person.group) return `<span class="mc-avatar mc-avatar-group ${person.role === "class" ? "is-class" : ""} ${size}">${icon(person.role === "class" ? "users" : "megaphone")}</span>`;
+  if (person.group && !person.photoUrl) return `<span class="mc-avatar mc-avatar-group ${person.role === "class" ? "is-class" : ""} ${size}">${icon(person.role === "class" ? "users" : "megaphone")}</span>`;
   return person.photoUrl
     ? `<img class="mc-avatar ${size}" src="${escapeHtml(person.photoUrl)}" alt="">`
     : `<span class="mc-avatar ${size}">${epAvatar(person.name)}</span>`;
@@ -108,7 +109,7 @@ function chatRow(chat) {
     <span class="mc-row-avatar">${avatar(chat.other)}${chat.other.online ? '<i class="mc-online" aria-label="online"></i>' : ""}</span>
     <span class="mc-row-body">
       <span class="mc-row-top"><strong>${escapeHtml(chat.other.name)}</strong><time>${escapeHtml(listTime(chat.lastMessageAt))}</time></span>
-      <span class="mc-row-bottom"><span class="mc-row-text">${last?.mine ? "You: " : chat.group && last ? `${escapeHtml(last.senderName || "Admin")}: ` : ""}${escapeHtml(last?.text || "No messages yet")}</span>
+      <span class="mc-row-bottom"><span class="mc-row-text">${last?.mine ? "You: " : chat.group && last ? `${escapeHtml(last.senderName || "Admin")}: ` : ""}${escapeHtml(last?.text || (chat.memberCount ? `${chat.audienceLabel} · ${chat.memberCount} ${chat.memberCount === 1 ? "member" : "members"}` : "No messages yet"))}</span>
         ${status}${chat.muted ? `<span class="mc-row-icon" title="Muted">${icon("bell")}</span>` : ""}${chat.pinned ? '<span class="mc-row-icon" title="Pinned">📌</span>' : ""}${chat.unread ? `<span class="mc-unread" aria-label="${chat.unread} unread">${chat.unread}</span>` : ""}</span>
     </span>
   </button></li>`;
@@ -133,7 +134,8 @@ function renderList() {
   const classGroups = visibleChats(state.list.groups);
   const left = state.filter === "archived" ? (state.list.leftGroups || []).filter((group) => hasWords(`${group.name} ${group.teacherName}`, state.q)) : [];
   const groups = [
-    communities.length ? `<h3 class="mc-list-heading">${icon("megaphone")}Communities</h3><ul class="mc-rows">${communities.map(chatRow).join("")}</ul>` : "",
+    communities.length ? `<h3 class="mc-list-heading">${icon("megaphone")}Communities</h3><ul class="mc-rows">${communities.map(chatRow).join("")}</ul>`
+      : isAdmin() && state.filter === "all" && !state.q ? emptyCommunities() : "",
     classGroups.length ? `<h3 class="mc-list-heading">${icon("users")}Groups</h3><ul class="mc-rows">${classGroups.map(chatRow).join("")}</ul>`
       : isTeacher() && state.filter === "all" && !state.q ? `<h3 class="mc-list-heading">${icon("users")}Groups</h3>${emptyGroups()}` : "",
     left.length ? `<h3 class="mc-list-heading">${icon("users")}Groups you left</h3>${leftGroupRows(left)}` : "",
@@ -152,7 +154,7 @@ function renderSidebar() {
   const filters = [["all", "All"], ["unread", "Unread"], ["archived", "Archived"], ["starred", "Starred"]];
   const unread = [...(state.list?.chats || []), ...(state.list?.communities || []), ...(state.list?.groups || [])].filter((chat) => chat.unread && !chat.archived).length;
   return `<div class="mc-side-head"><h2>Chats</h2>
-      <span class="mc-side-actions">${isTeacher() ? newGroupButton() : ""}<button type="button" class="mc-icon-button" data-mc-action="settings" aria-label="Privacy settings" title="Privacy settings">${icon("settings")}</button></span></div>
+      <span class="mc-side-actions">${isTeacher() ? newGroupButton() : isAdmin() ? newCommunityButton() : ""}<button type="button" class="mc-icon-button" data-mc-action="settings" aria-label="Privacy settings" title="Privacy settings">${icon("settings")}</button></span></div>
     <label class="mc-search"><span class="sr-only">Search chats</span>${icon("search")}<input type="search" data-mc-search value="${escapeHtml(state.q)}" placeholder="Search chats" maxlength="80"></label>
     <div class="mc-filters" role="tablist" aria-label="Chat filters">${filters.map(([key, label]) => `<button type="button" role="tab" aria-selected="${state.filter === key}" class="${state.filter === key ? "is-active" : ""}" data-mc-filter="${key}">${label}${key === "unread" && unread ? ` <span>${unread}</span>` : ""}</button>`).join("")}</div>
     <div class="mc-list" id="mc-list">${renderList()}</div>`;
@@ -232,7 +234,7 @@ function renderMessageMenu(message) {
     items.push(`<button type="button" data-mc-msg-action="delete-me">${icon("close")}Delete for me</button>`);
     if (message.canDeleteForEveryone) items.push(`<button type="button" data-mc-msg-action="delete-everyone" class="is-danger">${icon("close")}Delete for everyone</button>`);
   }
-  if (message.senderId !== me() && (!chat.group || chat.classGroup)) items.push(`<button type="button" data-mc-msg-action="report" class="is-danger">${icon("flag")}Report</button>`);
+  if (message.senderId !== me() && (!chat.group || chat.classGroup || (chat.posting === "everyone" && !chat.canManage))) items.push(`<button type="button" data-mc-msg-action="report" class="is-danger">${icon("flag")}Report</button>`);
   return `<div class="mc-menu mc-msg-menu" role="menu" data-message-id="${escapeHtml(message.id)}">${items.join("")}</div>`;
 }
 
@@ -317,7 +319,7 @@ function renderChatMenu() {
 
 function renderMain() {
   if (!state.chat && isAdmin()) {
-    return `<div class="mc-placeholder">${icon("megaphone")}<h2>Communities</h2><p>Choose a community to post a message. Everyone in it sees the message on their dashboard and in Messages.</p><p class="mc-placeholder-note">${icon("lock")}Only admins can post. Members can read and react.</p></div>`;
+    return `<div class="mc-placeholder">${icon("megaphone")}<h2>Communities</h2><p>Choose a community to post a message, or press + to create one. Everyone in it sees the message on their dashboard and in Messages.</p><p class="mc-placeholder-note">${icon("info")}Open a community and press its name to change its photo, members and settings.</p></div>`;
   }
   if (!state.chat) {
     return `<div class="mc-placeholder">${icon("message")}<h2>Your messages</h2><p>Choose a chat to start. Messages between families and teachers stay inside EduPilot.</p><p class="mc-placeholder-note">${icon("shield")}Phone numbers and emails are never shared.</p></div>`;
@@ -339,55 +341,6 @@ function renderMain() {
     <footer class="mc-composer" id="mc-composer">${renderComposer()}</footer>`;
 }
 
-function renderMembers() {
-  const { members, hasMore } = state.modal;
-  if (!members) return '<p class="tc-muted">Loading members…</p>';
-  if (!members.length) return '<p class="tc-muted">No members found.</p>';
-  const roles = { student: "Student", parent: "Parent", teacher: "Teacher", tutor: "Tutor" };
-  return `<ul class="mc-member-list">${members.map((member) => `<li class="${member.removed ? "is-removed" : ""}">
-      <span class="mc-avatar is-small">${epAvatar(member.name)}</span>
-      <span class="mc-member-copy"><strong>${escapeHtml(member.name)}</strong><small>${member.isAdmin ? "Admin" : [member.role, member.secondaryRole].filter(Boolean).map((role) => roles[role] || role).join(" and ")} · ${escapeHtml(member.email)}</small></span>
-      ${member.isAdmin ? "" : `<button type="button" class="ep-button ep-button-secondary" data-mc-member="${member.id}" data-removed="${!member.removed}">${member.removed ? "Add back" : "Remove"}</button>`}
-    </li>`).join("")}</ul>
-    ${hasMore ? '<button type="button" class="ep-button ep-button-secondary" data-mc-action="more-members">Show more</button>' : ""}`;
-}
-
-function updateMembers() {
-  const list = document.querySelector("#mc-members");
-  if (list && state.modal?.type === "community") list.innerHTML = renderMembers();
-}
-
-let membersRequest = 0;
-async function loadMembers({ more = false } = {}) {
-  const modal = state.modal;
-  const request = ++membersRequest;
-  const offset = more ? modal.members.length : 0;
-  const data = await api(`/api/communities/${encodeURIComponent(modal.id)}/members?q=${encodeURIComponent(modal.q)}&offset=${offset}`);
-  if (state.modal !== modal || request !== membersRequest) return;
-  modal.members = more ? [...modal.members, ...data.members] : data.members;
-  modal.hasMore = data.hasMore;
-  updateMembers();
-}
-
-function communityInfo() {
-  const chat = state.chat;
-  const count = `${chat.memberCount} ${chat.memberCount === 1 ? "member" : "members"}`;
-  if (!chat.isAdmin) {
-    return `<div class="mc-modal-form"><h2>${icon("megaphone")}${escapeHtml(chat.other.name)}</h2>
-      ${chat.description ? `<p class="mc-community-about">${escapeHtml(chat.description)}</p>` : ""}
-      <p class="tc-muted">${escapeHtml(count)}. Only admins can send messages and see who is in this community.</p>
-      <div class="mc-modal-actions"><button type="button" class="ep-button ep-button-primary" data-mc-action="close-modal">Close</button></div></div>`;
-  }
-  return `<form data-mc-form="community" class="mc-modal-form"><h2>${icon("megaphone")}Community info</h2>
-      <label class="ep-field"><span>Name</span><input name="name" maxlength="60" required value="${escapeHtml(chat.other.name)}"></label>
-      <label class="ep-field"><span>Description</span><textarea name="description" rows="2" maxlength="500">${escapeHtml(chat.description)}</textarea></label>
-      <p class="mock-feedback" role="status"></p>
-      <div class="mc-modal-actions"><button type="button" class="ep-button ep-button-secondary" data-mc-action="close-modal">Close</button><button type="submit" class="ep-button ep-button-primary">Save</button></div>
-      <h3 class="mc-members-title">Members</h3>
-      <label class="mc-search"><span class="sr-only">Search members</span>${icon("search")}<input type="search" data-mc-member-search placeholder="Search by name or email" maxlength="80" value="${escapeHtml(state.modal.q)}"></label>
-      <div id="mc-members">${renderMembers()}</div></form>`;
-}
-
 function renderModal() {
   const modal = state.modal;
   if (!modal) return "";
@@ -407,8 +360,8 @@ function renderModal() {
       ${state.chat.group ? "" : `<label class="ft-toggle"><input type="checkbox" name="block" value="1" ${state.chat.blockedByMe ? "disabled" : ""}><span>Also block</span></label>`}
       <p class="mock-feedback" role="status"></p>
       <div class="mc-modal-actions"><button type="button" class="ep-button ep-button-secondary" data-mc-action="close-modal">Cancel</button><button type="submit" class="ep-button ep-button-danger">Send report</button></div></form>`;
-  } else if (modal.type === "community") {
-    content = communityInfo();
+  } else if (modal.type === "community" || modal.type === "new-community") {
+    content = communityModal(modal);
   } else if (modal.type === "new-group" || modal.type === "group-info") {
     content = classGroupModal(modal);
   } else if (modal.type === "image") {
@@ -463,6 +416,10 @@ function updateMain({ keepComposer = false, keepScroll = false } = {}) {
     else if (banner) banner.remove();
     else if (freshBanner) main.querySelector(".mc-thread").before(freshBanner);
     main.querySelector("#mc-thread").innerHTML = renderThread();
+    // Keep what is being typed, unless this person has just gained or lost the right to send.
+    if (Boolean(main.querySelector(".mc-cannot")) !== Boolean(fresh.querySelector(".mc-cannot"))) {
+      main.querySelector("#mc-composer").innerHTML = renderComposer();
+    }
   } else {
     main.innerHTML = renderMain();
   }
@@ -947,7 +904,7 @@ export function handleMessagesRealtime(message) {
   }
 }
 
-connectClassGroups({
+const windowContext = {
   api,
   toast,
   openChat,
@@ -967,7 +924,9 @@ connectClassGroups({
     updateModal();
     refreshListSoon();
   },
-});
+};
+connectClassGroups(windowContext);
+connectCommunities(windowContext);
 
 /* ---------- Events ---------- */
 
@@ -1123,24 +1082,6 @@ document.addEventListener("click", async (event) => {
     }
     return;
   }
-  const member = event.target.closest("[data-mc-member]");
-  if (member) {
-    const removed = member.dataset.removed === "true";
-    const person = state.modal.members.find((item) => item.id === Number(member.dataset.mcMember));
-    if (removed && !window.confirm(`Remove ${person.name} from this community? They won't see its messages.`)) return;
-    member.disabled = true;
-    try {
-      const result = await api(`/api/communities/${encodeURIComponent(state.modal.id)}/members/${person.id}`, { method: "PATCH", body: JSON.stringify({ removed }) });
-      person.removed = removed;
-      toast(result.message);
-      updateMembers();
-      await refreshChat();
-    } catch (error) {
-      toast(error.message);
-      member.disabled = false;
-    }
-    return;
-  }
   const callButton = event.target.closest("[data-mc-call]");
   if (callButton) {
     await startCall(callButton.dataset.mcCall === "video");
@@ -1198,12 +1139,8 @@ document.addEventListener("click", async (event) => {
         await openGroupInfo();
         return;
       }
-      state.modal = { type: "community", id: chatId, q: "", members: null, hasMore: false };
       updateMain({ keepComposer: true, keepScroll: true });
-      updateModal();
-      if (state.chat.isAdmin) await loadMembers();
-    } else if (action === "more-members") {
-      await loadMembers({ more: true });
+      await openCommunityInfo();
     } else if (action === "view-profile") {
       sessionStorage.setItem("edupilotViewTeacher", String(state.chat.other.teacherId));
       window.location.hash = "teacher-view";
@@ -1258,18 +1195,11 @@ document.addEventListener("change", (event) => {
   }
 });
 
-let memberSearchTimer = null;
 document.addEventListener("input", (event) => {
   if (event.target.matches("[data-mc-search]")) {
     state.q = event.target.value;
     const list = document.querySelector("#mc-list");
     if (list) list.innerHTML = renderList();
-    return;
-  }
-  if (event.target.matches("[data-mc-member-search]")) {
-    state.modal.q = event.target.value.trim();
-    clearTimeout(memberSearchTimer);
-    memberSearchTimer = setTimeout(() => void loadMembers().catch((error) => toast(error.message)), 250);
     return;
   }
   if (event.target.matches("#mc-input")) {
@@ -1316,13 +1246,6 @@ document.addEventListener("submit", async (event) => {
       state.modal = null;
       updateModal();
       if (state.chat) await refreshChat();
-    } else if (kind === "community") {
-      const result = await api(`/api/communities/${encodeURIComponent(state.modal.id)}`, { method: "PATCH", body: JSON.stringify({ name: form.name.value, description: form.description.value }) });
-      toast(result.message);
-      state.modal = null;
-      updateModal();
-      await refreshChat();
-      refreshListSoon();
     } else if (kind === "report") {
       const result = await api(`/api/chats/${encodeURIComponent(state.chat.id)}/report`, {
         method: "POST",
