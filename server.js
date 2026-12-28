@@ -41,7 +41,9 @@ const { registerExamPathwayRoutes, setupExamPathways, startExamPathwayReminders 
 const {
   setupCommunities, registerCommunityRoutes, loadCommunityChat, communityHeader, listCommunityChats, notifyOfflineMembers,
 } = require("./community-routes");
-const { communitySendState } = require("./community");
+const {
+  setupClassGroups, registerClassGroupRoutes, loadClassGroupChat, classGroupHeader, listClassGroupChats, listLeftGroups, syncGroupsOf,
+} = require("./class-group-routes");
 const { registerAcademyCourseRoutes, setupAcademyCourses } = require("./academy-course-routes");
 const { registerDocumentExportRoutes } = require("./document-export");
 const { normalizeAdminApplicationInput } = require("./admin-application-validation");
@@ -3595,6 +3597,8 @@ async function loadChat(user, conversationId) {
   if (!isUuid(conversationId)) return null;
   const community = await loadCommunityChat(pool, user, conversationId);
   if (community) return community;
+  const classGroup = await loadClassGroupChat(pool, user, conversationId);
+  if (classGroup) return classGroup;
   const result = await pool.query(
     `SELECT c.*,t.name teacher_name,t.role teacher_role,f.name family_name,f.role family_role,
             (t.profile_photo_upload_id IS NOT NULL AND COALESCE(tp.is_published,false)) teacher_has_photo,
@@ -3650,7 +3654,7 @@ function chatBroadcast(conversation, event, except = null) {
 }
 
 async function chatSendState(chat, user) {
-  if (chat.group) return communitySendState(chat.role === "admin");
+  if (chat.group) return chat.send;
   const { conversation, role } = chat;
   if (chat.readOnly) return { canSend: false, reason: "You are viewing your child's chat. Only your child and the teacher can write here." };
   const block = await chatBlockState(conversation, user.id);
@@ -3770,6 +3774,11 @@ async function insertChatMessage(chat, user, { kind = "text", body = "", uploadI
   return message;
 }
 
+// Admins (or the group's teacher) can delete any message; members can delete their own for an hour.
+function canDeleteInGroup(chat, message, userId) {
+  return chat.role === "admin" ? !message.deletedAt : Boolean(chat.classGroup) && canDeleteForEveryone(message, userId);
+}
+
 async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
   const member = chat.readOnly ? null
     : (await pool.query("SELECT cleared_at FROM conversation_members WHERE conversation_id=$1 AND user_id=$2", [chat.conversation.id, user.id])).rows[0];
@@ -3804,7 +3813,7 @@ async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
   const hasMore = result.rows.length > limit;
   const messages = result.rows.slice(0, limit).reverse();
   if (chat.group) {
-    for (const message of messages) message.canDeleteForEveryone = chat.role === "admin" && !message.deletedAt;
+    for (const message of messages) message.canDeleteForEveryone = canDeleteInGroup(chat, message, user.id);
   } else if (!chat.readOnly) {
     const states = await pool.query(
       `SELECT user_id,last_read_at "lastReadAt",last_delivered_at "lastDeliveredAt" FROM conversation_members WHERE conversation_id=$1 AND user_id=$2`,
@@ -3822,6 +3831,7 @@ async function chatMessagesFor(chat, user, { before = null, limit = 50 } = {}) {
 }
 
 async function chatHeader(chat, user) {
+  if (chat.classGroup) return classGroupHeader(pool, chat, user, chatPreview, chatReportReasons);
   if (chat.group) return communityHeader(pool, chat, user, chatPreview);
   const { conversation } = chat;
   const settings = await chatSettingsFor([user.id, chat.otherId]);
@@ -3944,6 +3954,8 @@ app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", 
       };
     }),
     communities: await listCommunityChats(pool, req.user, chatPreview),
+    groups: await listClassGroupChats(pool, req.user, chatPreview),
+    leftGroups: await listLeftGroups(pool, req.user),
     childChats: childChats.rows.map((row) => ({
       id: row.id,
       readOnly: true,
@@ -3957,9 +3969,10 @@ app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", 
 });
 
 app.get("/api/chats/starred", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin"), async (req, res) => {
+  await syncGroupsOf(pool, req.user.id);
   const result = await pool.query(
     `SELECT m.id,m.conversation_id "conversationId",m.kind,m.body,m.created_at "createdAt",s.name "senderName",
-            CASE WHEN c.kind='group' THEN c.name WHEN c.teacher_id=$1 THEN f.name ELSE t.name END "chatName"
+            CASE WHEN c.kind IN ('group','class') THEN c.name WHEN c.teacher_id=$1 THEN f.name ELSE t.name END "chatName"
      FROM message_stars st JOIN conversation_messages m ON m.id=st.message_id
      JOIN conversations c ON c.id=m.conversation_id JOIN users s ON s.id=m.sender_id
      LEFT JOIN users t ON t.id=c.teacher_id LEFT JOIN users f ON f.id=c.family_id
@@ -4146,7 +4159,7 @@ app.post("/api/chat-messages/:messageId/react", authenticate, requireRole("paren
     );
   }
   // Members see new counts when they open the chat; telling everyone about every reaction would flood a large community.
-  if (found.chat.group) await communityBroadcast(found.chat.conversation, { type: "chat-updated" }, { adminsOnly: true });
+  if (found.chat.group) await communityBroadcast(found.chat.conversation, { type: "chat-updated" }, { adminsOnly: !found.chat.classGroup });
   else chatBroadcast(found.chat.conversation, { type: "chat-updated" });
   res.json({ ok: true });
 });
@@ -4165,7 +4178,7 @@ app.post("/api/chat-messages/:messageId/delete", authenticate, requireRole("pare
   const { message, chat } = found;
   if (req.body?.scope === "everyone") {
     const shape = { senderId: message.sender_id, kind: message.kind, createdAt: message.created_at, deletedAt: message.deleted_at };
-    const allowed = chat.group ? chat.role === "admin" && !message.deleted_at : canDeleteForEveryone(shape, req.user.id);
+    const allowed = chat.group ? canDeleteInGroup(chat, shape, req.user.id) : canDeleteForEveryone(shape, req.user.id);
     if (!allowed) {
       return res.status(403).json({ error: "You can delete your own messages for everyone within 1 hour of sending them." });
     }
@@ -4292,7 +4305,7 @@ app.post("/api/chats/:conversationId/block", authenticate, requireRole("parent",
 
 app.post("/api/chats/:conversationId/report", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
   const chat = await loadChat(req.user, req.params.conversationId);
-  if (!chat || chat.group) return res.status(404).json({ error: "This chat is not available." });
+  if (!chat || (chat.group && !chat.classGroup)) return res.status(404).json({ error: "This chat is not available." });
   const reason = String(req.body?.reason || "");
   const details = String(req.body?.details || "").trim();
   const messageIds = Array.isArray(req.body?.messageIds) ? req.body.messageIds.filter(isUuid) : [];
@@ -4301,13 +4314,24 @@ app.post("/api/chats/:conversationId/report", authenticate, requireRole("parent"
   }
   if (await reportLimitReached(req.user.id)) return res.status(429).json({ error: reportLimitMessage });
   const { conversation } = chat;
-  const target = chat.role === "teacher" ? conversation.family_id : conversation.teacher_id;
-  const targetName = chat.role === "teacher" ? conversation.family_name : conversation.teacher_name;
+  let target = chat.role === "teacher" ? conversation.family_id : conversation.teacher_id;
+  let targetName = chat.role === "teacher" ? conversation.family_name : conversation.teacher_name;
+  if (chat.classGroup) {
+    // Reporting a message reports whoever sent it; reporting the group reports its teacher.
+    const senders = messageIds.length ? (await pool.query(
+      `SELECT DISTINCT s.id,s.name FROM conversation_messages m JOIN users s ON s.id=m.sender_id
+       WHERE m.conversation_id=$1 AND m.id=ANY($2::uuid[])`,
+      [conversation.id, messageIds],
+    )).rows : [{ id: conversation.owner_id, name: conversation.owner_name }];
+    if (senders.length !== 1 || senders[0].id === req.user.id) return res.status(400).json({ error: "Choose a message from the person you want to report." });
+    target = senders[0].id;
+    targetName = senders[0].name;
+  }
   const created = await pool.query(
     `INSERT INTO safety_cases(tenant_id,reporter_id,category,details,people_involved,priority,reported_user_id)
      VALUES ($1,$2,'Chat report',$3,$4,$5,$6) RETURNING id`,
     [req.user.tenant_id, req.user.id, `${reason}${details ? `: ${details}` : ""}`,
-      `Reported: #${target} ${targetName}. Chat between ${conversation.teacher_name} (teacher) and ${conversation.family_name} (${conversation.family_role})${chat.role === "guardian" ? `; reported by ${req.user.name}, parent` : ""}.`,
+      chat.classGroup ? `Reported: #${target} ${targetName}. Group "${conversation.name}" by teacher ${conversation.owner_name}; reported by ${req.user.name}.` : `Reported: #${target} ${targetName}. Chat between ${conversation.teacher_name} (teacher) and ${conversation.family_name} (${conversation.family_role})${chat.role === "guardian" ? `; reported by ${req.user.name}, parent` : ""}.`,
       reason === "Harassment or unsafe behaviour" ? "urgent" : "standard", target],
   );
   await snapshotCaseMessages(created.rows[0].id, conversation.id, messageIds, 10);
@@ -4319,7 +4343,7 @@ app.post("/api/chats/:conversationId/report", authenticate, requireRole("parent"
     );
     broadcast({ type: "notification", userId: reviewer.id, notification: notification.rows[0] });
   }
-  if (req.body?.block === true) {
+  if (req.body?.block === true && !chat.group) {
     if (chat.role === "teacher") await teacherBlockUser(req.user.id, target);
     else {
       await pool.query("INSERT INTO user_blocks(blocker_id,blocked_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [req.user.id, target]);
@@ -12806,6 +12830,7 @@ registerLearningRoutes(app, {
 registerMaterialRoutes(app, { pool, authenticate, requireRole, audit, broadcast, rateLimit, uploadDirectory });
 registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerExamPathwayRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
+registerClassGroupRoutes(app, { pool, authenticate, requireRole, audit, broadcast, communityBroadcast, isLimitedUser, limitedMessage });
 registerCommunityRoutes(app, { pool, authenticate, requireRole, audit, broadcast, communityBroadcast, chatPreview });
 registerAcademyCourseRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerDocumentExportRoutes(app, { authenticate, rateLimit });
@@ -18831,6 +18856,7 @@ async function start() {
   await setupHomeTeaching(pool);
   await setupExamPathways(pool);
   await setupCommunities(pool);
+  await setupClassGroups(pool);
   await setupAcademyCourses(pool);
   startExamPathwayReminders(pool, broadcast);
   const host = process.env.HOST || (isProduction ? "0.0.0.0" : "127.0.0.1");

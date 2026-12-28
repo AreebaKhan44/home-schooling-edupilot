@@ -23,7 +23,8 @@ const communitySchemaSql = `
   ALTER TABLE conversations DROP CONSTRAINT IF EXISTS conversations_kind_check;
   ALTER TABLE conversations ADD CONSTRAINT conversations_kind_check CHECK (
     (kind='direct' AND teacher_id IS NOT NULL AND family_id IS NOT NULL AND started_by IS NOT NULL)
-    OR (kind='group' AND scope IS NOT NULL AND name IS NOT NULL));
+    OR (kind='group' AND scope IS NOT NULL AND name IS NOT NULL)
+    OR (kind='class' AND name IS NOT NULL));
   CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_scope ON conversations(scope) WHERE scope IS NOT NULL;
   ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS removed_at TIMESTAMPTZ;
 
@@ -81,6 +82,7 @@ async function loadCommunityChat(pool, user, conversationId) {
     otherName: conversation.name,
     otherRole: "community",
     readOnly: false,
+    send: communitySendState(isCommunityAdmin(user.role)),
   };
 }
 
@@ -118,7 +120,8 @@ async function communityHeader(pool, chat, user, preview) {
   };
 }
 
-async function listCommunityChats(pool, user, preview) {
+// Teacher groups (class-group-routes.js) reuse this list with kind 'class' and their own extra condition.
+async function listCommunityChats(pool, user, preview, { kind = "group", where = "" } = {}) {
   const rows = (await pool.query(
     `SELECT c.id,c.name,c.scope,c.last_message_at,me.pinned_at,me.archived_at,me.muted_until,
             (SELECT COUNT(*)::int FROM conversation_messages m
@@ -126,16 +129,16 @@ async function listCommunityChats(pool, user, preview) {
                 AND m.created_at > GREATEST(COALESCE(me.last_read_at,'-infinity'),COALESCE(me.cleared_at,'-infinity'))
                 AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$1)) unread,
             lm.id lm_id,lm.kind lm_kind,lm.body lm_body,lm.sender_id lm_sender,lm.created_at lm_at,lm.deleted_at lm_deleted,s.name lm_name
-     FROM conversation_members me JOIN conversations c ON c.id=me.conversation_id AND c.kind='group'
+     FROM conversation_members me JOIN conversations c ON c.id=me.conversation_id AND c.kind=$2
      LEFT JOIN LATERAL (
        SELECT m.* FROM conversation_messages m
        WHERE m.conversation_id=c.id AND m.created_at > COALESCE(me.cleared_at,'-infinity')
          AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=$1)
        ORDER BY m.created_at DESC,m.id DESC LIMIT 1) lm ON true
      LEFT JOIN users s ON s.id=lm.sender_id
-     WHERE me.user_id=$1 AND me.removed_at IS NULL
-     ORDER BY me.pinned_at DESC NULLS LAST,(c.scope='global') DESC,c.name`,
-    [user.id],
+     WHERE me.user_id=$1 AND me.removed_at IS NULL ${where}
+     ORDER BY me.pinned_at DESC NULLS LAST,(c.scope='global') DESC,CASE WHEN c.kind='class' THEN c.last_message_at END DESC,c.name`,
+    [user.id, kind],
   )).rows;
   return rows.map((row) => ({
     id: row.id,
@@ -267,5 +270,6 @@ function registerCommunityRoutes(app, { pool, authenticate, requireRole, audit, 
 }
 
 module.exports = {
+  activeAccount,
   setupCommunities, registerCommunityRoutes, loadCommunityChat, communityHeader, listCommunityChats, notifyOfflineMembers,
 };

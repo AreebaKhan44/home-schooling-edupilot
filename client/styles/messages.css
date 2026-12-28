@@ -244,6 +244,23 @@
 .mc-member-copy strong, .mc-member-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mc-member-copy small { color: #5b6b82; }
 
+/* ---- Teacher groups ---- */
+.mc-side-actions { display: inline-flex; }
+.mc-avatar-group.is-class { background: #257de0; }
+.cg-types { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; }
+.cg-type { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid #dfe9fa; border-radius: 12px; cursor: pointer; }
+.cg-type:has(input:checked) { border-color: #8fb4f7; background: #eaf2ff; }
+.cg-type span { display: grid; }
+.cg-type small { color: #5b6b82; }
+.cg-type input, .cg-pick input { width: 18px; height: 18px; min-height: 0; flex: none; margin: 0; accent-color: #257de0; }
+.cg-picker { display: grid; gap: 10px; }
+.cg-list { max-height: 220px; overflow-y: auto; }
+.cg-pick { display: flex; flex: 1; min-width: 0; align-items: center; gap: 10px; cursor: pointer; }
+.cg-pick.is-off { opacity: .6; cursor: not-allowed; }
+#mc-app .cg-wrap :is(strong, small) { white-space: normal; overflow-wrap: anywhere; }
+.cg-first { margin-top: 10px; }
+.cg-left { padding: 0 14px; }
+
 /* ---- Dashboard card ---- */
 .community-slot:empty { display: none; }
 .community-card { display: grid; gap: 8px; }
