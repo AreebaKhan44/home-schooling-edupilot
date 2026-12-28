@@ -34,6 +34,8 @@ const { learnerImportSystemPrompt, normalizeImportedLearner } = require("./learn
 const { teacherCvOptions, teacherCvSystemPrompt, normalizeImportedTeacherCv } = require("./teacher-cv-import");
 const { registerLearningRoutes, setupLearning } = require("./curriculum-learning-routes");
 const { registerMaterialRoutes, setupMaterials } = require("./materials-routes");
+const { registerPortalSearchRoutes } = require("./portal-search");
+const { searchPatterns, matchesSearch, sameSubject } = require("./search-text");
 const { registerHomeTeachingRoutes, setupHomeTeaching, homePermissionAllows } = require("./home-teaching-routes");
 const { registerExamPathwayRoutes, setupExamPathways, startExamPathwayReminders } = require("./exam-pathway-routes");
 const { registerAcademyCourseRoutes, setupAcademyCourses } = require("./academy-course-routes");
@@ -2715,6 +2717,24 @@ const teacherSorts = {
   fee_high: (a, b) => (b.hourlyRate ?? -1) - (a.hourlyRate ?? -1),
 };
 
+// What a family can type to find a teacher: name, headline, subjects, classes, boards, languages, place, way of teaching.
+function teacherSearchText(row) {
+  const { name, profile } = publicTeacherView(row);
+  return [name, profile.headline, ...(profile.subjects || []), ...(profile.grades || []), ...(profile.boards || []),
+    ...(profile.languages || []), ...(profile.modes || []), profile.city, profile.area].filter(Boolean).join(" ");
+}
+
+// Teachers for the "Search anything" bar.
+async function searchTeachers(user, patterns, limit) {
+  return (await publishedTeacherRows(user.id))
+    .filter((row) => !row.blocked_by_me && matchesSearch(teacherSearchText(row), patterns))
+    .slice(0, limit)
+    .map((row) => {
+      const { id, name, profile } = publicTeacherView(row);
+      return { id, title: name, detail: [(profile.subjects || []).slice(0, 3).join(", "), profile.city].filter(Boolean).join(" · ") };
+    });
+}
+
 app.get("/api/teachers", authenticate, requireRole("parent", "student"), async (req, res) => {
   const learners = await teacherSearchLearners(req.user);
   const selected = learners.find((learner) => String(learner.id) === String(req.query.learnerId)) || learners[0] || null;
@@ -2728,13 +2748,13 @@ app.get("/api/teachers", authenticate, requireRole("parent", "student"), async (
       : { rows: [] },
   ]);
   const statusByTeacher = new Map(connections.rows.map((row) => [row.teacher_id, row.status]));
-  const q = String(req.query.q || "").trim().toLowerCase().slice(0, 100);
+  const patterns = searchPatterns(req.query.q);
   const filter = (name) => String(req.query[name] || "").trim().toLowerCase();
   const [subject, grade, board, mode, city, language] = ["subject", "grade", "board", "mode", "city", "language"].map(filter);
   const maxRate = Number(req.query.maxRate) > 0 ? Number(req.query.maxRate) : null;
   const includes = (list, value) => (list || []).some((item) => String(item).toLowerCase() === value);
   let cards = rows
-    .filter((row) => !row.blocked_by_me)
+    .filter((row) => !row.blocked_by_me && matchesSearch(teacherSearchText(row), patterns))
     .map((row) => {
       const view = publicTeacherView(row);
       const scoring = scoreTeacher(view.profile, context, {
@@ -2742,8 +2762,7 @@ app.get("/api/teachers", authenticate, requireRole("parent", "student"), async (
       });
       return teacherCard(row, scoring, statusByTeacher.get(row.id));
     })
-    .filter((card) => !q || [card.name, card.headline, ...card.subjects, card.city].join(" ").toLowerCase().includes(q))
-    .filter((card) => !subject || includes(card.subjects, subject))
+    .filter((card) => !subject || card.subjects.some((item) => sameSubject(item, subject)))
     .filter((card) => !grade || card.grades.some((item) => gradeKey(item) === gradeKey(grade)))
     .filter((card) => !mode || card.modes.includes(mode))
     .filter((card) => !city || String(card.city || "").toLowerCase() === city)
@@ -12750,6 +12769,7 @@ registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audit, broadc
 registerExamPathwayRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerAcademyCourseRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerDocumentExportRoutes(app, { authenticate, rateLimit });
+registerPortalSearchRoutes(app, { pool, authenticate, searchTeachers });
 
 // Teach → Permissions: a parent can turn off the AI tutor for their child.
 async function requireHomeAiAllowed(req, res, next) {
@@ -15069,7 +15089,29 @@ app.post("/api/ai/agents", authenticate, requireHomeAiAllowed, async (req, res) 
   res.status(201).json({ interaction, provider: getAiConfiguration().provider });
 });
 
-app.post("/api/recommendations", authenticate, rateLimit({
+const recommendationSubjects = [
+  "Mathematics", "General Science", "English", "Urdu", "Sindhi", "Islamiat", "Pakistan Studies", "Social Studies",
+  "Physics", "Chemistry", "Biology", "Computer Science", "Coding", "Life skills", "General learning",
+];
+
+// The learner's own subjects (a parent's children's subjects) first, then the common ones.
+async function recommendationSubjectsFor(user) {
+  const own = ["parent", "student"].includes(user.role)
+    ? (await teacherSearchLearners(user)).flatMap((learner) => learnerSummary(learner).subjects) : [];
+  const names = [];
+  for (const value of [...own, ...recommendationSubjects]) {
+    const name = learningText(value, 80);
+    if (name && !names.some((item) => item.toLowerCase() === name.toLowerCase() || subjectKey(item) === subjectKey(name))) names.push(name);
+  }
+  return names;
+}
+
+app.get("/api/recommendations/subjects", authenticate, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json({ subjects: await recommendationSubjectsFor(req.user) });
+});
+
+app.post("/api/recommendations", authenticate, requireHomeAiAllowed, rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 30,
   standardHeaders: "draft-7",
@@ -15080,20 +15122,21 @@ app.post("/api/recommendations", authenticate, rateLimit({
   const goal = learningText(req.body.goal, 500);
   const pace = learningText(req.body.pace, 50);
   if (!topic || !goal) return res.status(400).json({ error: "A topic and learner goal are required." });
-  if (!["Mathematics", "General Science", "English", "Computer Science", "Coding", "Life skills", "General learning"].includes(subject)) {
+  if (!recommendationSubjects.includes(subject) && !(await recommendationSubjectsFor(req.user)).includes(subject)) {
     return res.status(400).json({ error: "Choose a supported subject." });
   }
-  const evidence = await pool.query(
-    `SELECT oe.objective,oe.score,oe.question_count,oe.correct_count,c.title AS course_title
+  const reviewed = await pool.query(
+    `SELECT oe.objective,oe.score,oe.question_count,oe.correct_count,c.title AS course_title,c.subject
      FROM learning_objective_evidence oe
      JOIN learning_assessment_attempts a
        ON a.id=oe.assessment_attempt_id AND a.status='teacher_reviewed'
      JOIN learning_courses c ON c.id=oe.course_id AND c.tenant_id=oe.tenant_id
      WHERE oe.tenant_id=$1 AND oe.learner_id=$2
-       AND (c.subject=$3 OR $3='General learning')
-     ORDER BY oe.created_at DESC LIMIT 20`,
-    [req.user.tenant_id, req.user.id, subject],
+     ORDER BY oe.created_at DESC LIMIT 200`,
+    [req.user.tenant_id, req.user.id],
   );
+  // Courses name subjects in their own way ("Science", "General Science").
+  const evidence = { rows: reviewed.rows.filter((item) => subject === "General learning" || sameSubject(item.subject, subject)).slice(0, 20) };
   const evidenceSummary = evidence.rows.length
     ? evidence.rows.map((item) => ({
       objective: item.objective,

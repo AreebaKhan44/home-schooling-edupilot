@@ -1348,13 +1348,14 @@ export async function renderAIServicePage(route) {
         </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit" ${status.configured ? "" : "disabled"}>Ask specialist assistant ${icon("arrow")}</button></div></form></div></section>
         <section class="ep-panel">${window.appShared.panelHeader("Private assistant history")}<div class="ep-card ep-panel-body">${history.interactions.map((item) => aiAnswer(item, `${(aiAssistantOptions.find(([value]) => value === item.agent) || ["", item.agent])[1]} · ${item.subject}`)).join("") || '<p class="ep-empty-line">No assistant sessions yet.</p>'}</div></section>`;
     } else {
-      const [history, learningPreferences] = await Promise.all([
+      const [history, { subjects }, learningPreferences] = await Promise.all([
         window.edupilotApi.request("/api/ai/interactions?feature=recommendation"),
+        window.edupilotApi.request("/api/recommendations/subjects"),
         Promise.resolve(readLearningDemoState().learningPreferences),
       ]);
       content += `<section class="ep-panel">${window.appShared.panelHeader("Generate a learning recommendation")}<div class="ep-card ep-panel-body"><p class="ep-caption">Suggestions use your stated goal and, when available, teacher-reviewed assessment evidence from your account. Evidence you enter yourself is not treated as verified. Review suggestions with a teacher or guardian before changing a plan.</p>
         <form class="ep-form" data-form="ai-recommendation"><div class="ep-fields">
-          <label class="ep-field"><span>Subject</span><select name="subject">${["Mathematics", "General Science", "English", "Computer Science", "General learning"].map((subject) => `<option ${learningPreferences.focusSubject === subject ? "selected" : ""}>${subject}</option>`).join("")}</select></label>
+          <label class="ep-field"><span>Subject</span><select name="subject">${subjects.map((subject) => `<option ${learningPreferences.focusSubject === subject ? "selected" : ""}>${escapeHtml(subject)}</option>`).join("")}</select></label>
           <label class="ep-field"><span>Topic</span><input name="topic" maxlength="120" placeholder="What are you working on?" required></label>
           <label class="ep-field"><span>Your learning goal</span><textarea name="goal" rows="3" maxlength="500" placeholder="What would you like to be able to do?" required></textarea></label>
           <label class="ep-field"><span>Preferred pace</span><select name="pace">${["Step by step", "Balanced", "Challenge me", "No preference"].map((pace) => `<option ${learningPreferences.pace === pace ? "selected" : ""}>${pace}</option>`).join("")}</select></label>

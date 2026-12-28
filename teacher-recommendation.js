@@ -2,6 +2,7 @@
 // so the ranking can be tested and tuned without a database.
 
 const { normalizeGradeCode, gradeLabel, boardSlugFor } = require("./curriculum-library");
+const { sameSubject } = require("./search-text");
 
 const norm = (value) => String(value ?? "").trim().toLowerCase();
 
@@ -44,7 +45,7 @@ function scoreTeacher(profile = {}, context = {}, extras = {}) {
   let score = 0;
   const reasons = [];
   const teacherSubjects = (profile.subjects || []).map(norm);
-  const matchedSubjects = (profile.subjects || []).filter((subject) => context.subjects?.includes(norm(subject)));
+  const matchedSubjects = (profile.subjects || []).filter((subject) => context.subjects?.some((item) => sameSubject(item, subject)));
   if (matchedSubjects.length) {
     score += 30 + Math.min(matchedSubjects.length - 1, 3) * 5;
     reasons.push(`Teaches ${matchedSubjects.slice(0, 3).join(", ")}`);

@@ -17,6 +17,7 @@ const { Transform } = require("stream");
 const { pipeline } = require("stream/promises");
 const { normalizeAttachmentName, formatAttachmentLimit } = require("./upload-validation");
 const { gradeLabel } = require("./curriculum-library");
+const { searchPatterns, searchSql } = require("./search-text");
 const {
   materialTypes, materialHeaderBytes, materialQuotaBytes, materialAccept,
   detectMaterialFile, normalizeMaterialDetails, normalizeComment,
@@ -489,8 +490,7 @@ function registerMaterialRoutes(app, deps) {
       filters.push(`m.subject_id=$${params.length}`);
     }
     if (req.query.q) {
-      params.push(`%${String(req.query.q).replace(/[\\%_]/g, "\\$&").slice(0, 80)}%`);
-      filters.push(`(m.title ILIKE $${params.length} OR m.subject ILIKE $${params.length} OR up.original_name ILIKE $${params.length} OR COALESCE(cs.name,'') ILIKE $${params.length})`);
+      filters.push(searchSql("concat_ws(' ',m.title,m.subject,up.original_name,cs.name)", searchPatterns(req.query.q), params));
     }
     const extra = filters.length ? ` AND ${filters.join(" AND ")}` : "";
     let rows = [];

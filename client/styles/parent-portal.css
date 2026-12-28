@@ -613,3 +613,60 @@ body.demo-reduced-motion .app-shell .ep-portal .ep-empty-line::before { backgrou
 .app-shell .ep-portal .ep-panel-head-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
 .app-shell .ep-portal .ep-button.ep-button-quiet { border-color: transparent; background: transparent; color: #5d6f86; box-shadow: none; }
 .app-shell .ep-portal .ep-button.ep-button-quiet:hover { border-color: #f1c9c9; background: #fff5f5; color: #b42318; }
+
+/* The search box draws its own focus ring. */
+.app-shell .topbar .search-box input:is(:focus, :focus-visible) { outline: 0; box-shadow: none; }
+
+@media (max-width: 760px) {
+  /* Room for the search button: only the page name stays in the breadcrumb. */
+  .app-shell .topbar .breadcrumb { min-width: 0; flex: 1 1 0; }
+  .app-shell .topbar .breadcrumb > span { display: none; }
+  .app-shell .topbar .topbar-actions { flex: none; }
+
+  /* Phones: a search button that opens over the header while in use. */
+  .app-shell .topbar .topbar-actions .search-box {
+    width: 42px;
+    min-width: 42px;
+    height: 42px;
+    flex: none;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .app-shell .topbar .topbar-actions .search-box input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+  }
+
+  .app-shell .topbar .topbar-actions .search-box:is(:focus-within, :has(input:not(:placeholder-shown))) {
+    position: absolute;
+    z-index: 21;
+    top: 9px;
+    right: 12px;
+    left: 12px;
+    width: auto;
+    height: 44px;
+    cursor: text;
+  }
+
+  .app-shell .topbar .topbar-actions .search-box:is(:focus-within, :has(input:not(:placeholder-shown))) input {
+    position: static;
+    width: 100%;
+    height: auto;
+    opacity: 1;
+    font-size: 16px;
+  }
+
+  /* Only the open search box shows in the header. */
+  .app-shell .topbar .topbar-actions:has(.search-box :focus, .search-box input:not(:placeholder-shown)) > :not(.search-box) {
+    visibility: hidden;
+  }
+
+  .app-shell .workspace-search-results:not([hidden]) {
+    right: 12px;
+    left: 12px;
+    width: auto;
+  }
+}

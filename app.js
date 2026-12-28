@@ -1,9 +1,10 @@
-import { icon, escapeHtml, classText, localCodeNote } from "./client/utils.js";
+import { icon, escapeHtml, classText, localCodeNote, hasWords } from "./client/utils.js";
 import {
   epAvatar, epBadge, epIconBadge, epMetaChips, epNotice, epEmptyState, epLoadingState, epPage, epRecord, epStat,
 } from "./client/components/ui-kit.js";
 import { publicPageLinks } from "./client/components/site-shell.js";
 import { renderPortalTopbar } from "./client/components/portal-header.js";
+import { setupPortalSearch } from "./client/components/portal-search.js";
 import {
   renderAuth, loadAdminOnboardingMode, renderFamilyAccountEmailVerifiedStep,
   renderAdminApplicationVerificationStep, renderSuperAdminBootstrapVerificationStep,
@@ -7302,14 +7303,10 @@ function applyCourseCatalogFilters() {
   const form = document.querySelector("[data-course-filters]");
   if (!form) return;
   const values = Object.fromEntries(new FormData(form).entries());
-  const query = [values.query, document.querySelector('.search-box input[type="search"]')?.value]
-    .filter(Boolean)
-    .join(" ")
-    .trim()
-    .toLowerCase();
+  const query = [values.query, document.querySelector('.search-box input[type="search"]')?.value].filter(Boolean).join(" ");
   let visible = 0;
   document.querySelectorAll(".course-card-option").forEach((card) => {
-    const matches = (!query || card.textContent.toLowerCase().includes(query))
+    const matches = hasWords(card.textContent, query)
       && (!values.board || card.dataset.courseBoard === values.board)
       && (!values.grade || card.dataset.courseGrade === values.grade)
       && (!values.subject || card.dataset.courseSubject === values.subject)
@@ -7327,12 +7324,12 @@ function applySpecRecordFilters(form) {
   const query = [
     form.querySelector('input[type="search"]')?.value,
     document.querySelector('.search-box input[type="search"]')?.value,
-  ].filter(Boolean).join(" ").trim().toLowerCase();
+  ].filter(Boolean).join(" ");
   const selectedFilters = [...form.querySelectorAll("select")]
     .map((select) => ({ value: select.value.trim(), label: select.closest("label")?.textContent.toLowerCase() ?? "" }))
     .filter(({ value }) => value && !/^choose an option$/i.test(value) && !/^all(?: statuses)?$/i.test(value));
   form.closest(".spec-main-column")?.querySelectorAll(".spec-record").forEach((record) => {
-    const textMatches = !query || record.textContent.toLowerCase().includes(query);
+    const textMatches = hasWords(record.textContent, query);
     const status = record.querySelector(".status-chip")?.textContent.trim() ?? "";
     const filtersMatch = selectedFilters.every(({ value, label }) => {
       const haystack = label.includes("status") ? status : record.textContent;
@@ -9237,36 +9234,10 @@ document.addEventListener("submit", async (event) => {
 document.addEventListener("input", (event) => {
   const target = event.target;
   if (target.matches('.search-box input[type="search"]')) {
-    const query = target.value.trim().toLowerCase();
-    document.querySelectorAll(".screen-index-card, .spec-record, .ep-record, .subject-row, .assessment-row").forEach((item) => {
-      item.hidden = query.length > 0 && !item.textContent.toLowerCase().includes(query);
+    // The results panel is client/components/portal-search.js; this filters the records already on the page.
+    document.querySelectorAll(".screen-index-card, .spec-record, .ep-record, .subject-row, .assessment-row, .ep-course-card").forEach((item) => {
+      item.hidden = !hasWords(item.textContent, target.value);
     });
-    const resultPanel = document.querySelector("#workspace-search-results");
-    if (resultPanel) {
-      const matchingRoutes = [...document.querySelectorAll(".side-nav .nav-link")]
-        .map((link) => {
-          const route = link.getAttribute("href")?.slice(1) ?? "";
-          const screen = specScreenByRoute[route];
-          const data = specPageData[route];
-          const searchable = [
-            link.textContent,
-            screen?.area,
-            screen?.title,
-            data?.description,
-            ...(data?.items ?? []).flat(),
-            ...(data?.fields ?? []).flat(),
-          ].join(" ").toLowerCase();
-          return { route, label: link.textContent.trim(), area: screen?.area ?? "Workspace", matches: searchable.includes(query) };
-        })
-        .filter((result) => query && result.route && result.matches)
-        .slice(0, 8);
-      resultPanel.hidden = !query;
-      resultPanel.innerHTML = query
-        ? `<strong>Search this portal</strong>${matchingRoutes.length
-          ? matchingRoutes.map((result) => `<a role="option" href="#${escapeHtml(result.route)}"><span>${escapeHtml(result.label)}</span><small>${escapeHtml(result.area)}</small></a>`).join("")
-          : '<p>No matching portal screens. Visible records on this page are filtered below.</p>'}`
-        : "";
-    }
     if (document.querySelector("[data-course-filters]")) applyCourseCatalogFilters();
   }
   if (target.matches("[data-course-filters] input, [data-course-filters] select")) applyCourseCatalogFilters();
@@ -9488,6 +9459,19 @@ window.addEventListener("resize", () => {
     : !document.body.classList.contains("sidebar-collapsed");
   menuButton.setAttribute("aria-expanded", String(expanded));
 });
+setupPortalSearch({
+  openLiveClass: setActiveLiveClass,
+  menuPages: () => {
+    const seen = new Set();
+    return [...document.querySelectorAll(".side-nav .nav-link")].flatMap((link) => {
+      const route = link.getAttribute("href")?.slice(1) ?? "";
+      if (!route || seen.has(route)) return [];
+      seen.add(route);
+      return [{ route, label: link.textContent.trim(), keywords: [specScreenByRoute[route]?.title, specPageData[route]?.description].join(" ") }];
+    });
+  },
+});
+
 window.appShared = {
   cardHeader, panelHeader, renderSchoolworkReport, renderShell, renderLoadingPanel, renderHomeOperationsRecord, demoStatusClass,
   readAdvancedFeatureState, writeAdvancedFeatureState, persistAdvancedFeatureRecord,

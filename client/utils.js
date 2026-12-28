@@ -139,3 +139,11 @@ export function localCodeNote(channel = "email") {
     ? `<p class="ep-caption dev-note"><strong>Developer note:</strong> ${channel === "phone" ? "SMS" : "Email"} isn't set up on this server, so the code is printed in the server terminal. Real users don't see this note.</p>`
     : "";
 }
+
+// Word-by-word search inside a page.
+export const searchWords = (query) => String(query || "").toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean);
+// True when every word is somewhere in the text, in any order.
+export const hasWords = (text, query) => {
+  const haystack = String(text || "").toLowerCase();
+  return searchWords(query).every((word) => haystack.includes(word));
+};

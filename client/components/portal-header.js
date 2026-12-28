@@ -1,4 +1,5 @@
 import { icon, escapeHtml } from "../utils.js";
+import { restorePortalSearch } from "./portal-search.js";
 
 /*
  * Signed-in portal header (mockup layout): top navigation pills (Parent portal),
@@ -90,13 +91,14 @@ export function renderPortalTopbar({
 }) {
   const showBell = role !== "admin";
   if (showBell) setTimeout(() => refreshUnreadNotifications(activeRoute === "notifications"), 0);
+  setTimeout(restorePortalSearch, 0);
   const topNav = renderTopNav(navArea, activeRoute, screenNavigation);
   return `<header class="topbar ${topNav ? "has-topnav" : ""}">
       <button class="icon-button menu-button" type="button" data-action="toggle-sidebar" aria-label="Toggle navigation" aria-expanded="${sidebarExpanded}">${icon("menu")}</button>
       <div class="breadcrumb"><span>Academy</span><span class="breadcrumb-slash">/</span><strong>${activeTitle}</strong></div>
       ${topNav}
       <div class="topbar-actions">
-        <label class="search-box">${icon("search")}<input type="search" placeholder="Search anything..." aria-label="Search this portal" aria-keyshortcuts="Control+K Meta+K"><kbd>${shortcutLabel()}</kbd></label>
+        <label class="search-box">${icon("search")}<input type="search" placeholder="Search anything..." aria-label="Search this portal" role="combobox" aria-expanded="false" aria-controls="workspace-search-results" aria-autocomplete="list" autocomplete="off" maxlength="100" aria-keyshortcuts="Control+K Meta+K"><kbd>${shortcutLabel()}</kbd></label>
         ${showBell ? `<a class="icon-button notification-button" href="#notifications" aria-label="Notifications">${icon("bell")}<span class="notification-dot" ${unreadNotifications.count ? "" : "hidden"}></span></a>` : ""}
         <div class="topbar-divider"></div>
         ${renderProfileMenu({ role, actor, avatarCosmeticClass })}

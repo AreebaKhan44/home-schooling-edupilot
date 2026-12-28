@@ -2,7 +2,7 @@
 // Chat list, conversation, photos / videos / documents, voice messages,
 // replies, reactions, stars, delete for me / everyone, typing, presence,
 // read ticks, privacy settings, block / report, and LiveKit voice & video calls.
-import { icon, escapeHtml } from "../utils.js";
+import { icon, escapeHtml, hasWords } from "../utils.js";
 import { currentApiUser } from "../session.js";
 import { epAvatar, epLoadingState } from "../components/ui-kit.js";
 
@@ -86,11 +86,10 @@ function tickMark(tick) {
 /* ---------- Chat list ---------- */
 
 function visibleChats() {
-  const q = state.q.trim().toLowerCase();
   return (state.list?.chats || [])
     .filter((chat) => (state.filter === "archived" ? chat.archived : !chat.archived))
     .filter((chat) => state.filter !== "unread" || chat.unread > 0)
-    .filter((chat) => !q || `${chat.other.name} ${chat.lastMessage?.text || ""}`.toLowerCase().includes(q));
+    .filter((chat) => hasWords(`${chat.other.name} ${chat.lastMessage?.text || ""}`, state.q));
 }
 
 function chatRow(chat) {
@@ -117,10 +116,11 @@ function renderList() {
       : '<p class="mc-empty-list">No starred messages. Use ★ Star on any message to keep it here.</p>';
   }
   const chats = visibleChats();
-  const children = state.filter === "all" && !state.q ? state.list.childChats || [] : [];
+  const children = state.filter === "all"
+    ? (state.list.childChats || []).filter((chat) => hasWords(`${chat.child} ${chat.other.name} ${chat.lastMessage?.text || ""}`, state.q)) : [];
   const empty = state.filter === "archived" ? "No archived chats." : state.filter === "unread" ? "No unread chats." : state.q ? "No chats match your search."
     : "No chats yet. Message a teacher from their profile in Find teachers.";
-  return `${chats.length ? `<ul class="mc-rows">${chats.map(chatRow).join("")}</ul>` : `<p class="mc-empty-list">${escapeHtml(empty)}</p>`}
+  return `${chats.length ? `<ul class="mc-rows">${chats.map(chatRow).join("")}</ul>` : children.length && state.q ? "" : `<p class="mc-empty-list">${escapeHtml(empty)}</p>`}
     ${children.length ? `<h3 class="mc-list-heading">${icon("shield")}Your children's chats <span>read only</span></h3>
       <ul class="mc-rows">${children.map((chat) => `<li><button type="button" class="mc-row ${chat.id === activeId() ? "is-active" : ""}" data-mc-open="${escapeHtml(chat.id)}">
         <span class="mc-row-avatar">${avatar(chat.other)}</span>

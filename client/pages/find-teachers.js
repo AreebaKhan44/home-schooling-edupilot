@@ -92,7 +92,7 @@ function renderFilters(data) {
   const f = state.filters;
   const subjects = [...new Set([...data.facets.subjects, ...teacherOptions.subjects])].sort();
   return `<form class="ep-card ft-toolbar" data-ft-form="filters" role="search">
-    <label class="ep-field ft-search"><span>Search</span><input type="search" name="q" value="${escapeHtml(f.q)}" maxlength="100" placeholder="Name, subject or city"></label>
+    <label class="ep-field ft-search"><span>Search</span><input type="search" name="q" value="${escapeHtml(f.q)}" maxlength="100" placeholder="Name, subject, class, board or city"></label>
     <label class="ep-field"><span>Subject</span><select name="subject" data-ft-auto>${option("", "Any subject", f.subject)}${subjects.map((item) => option(item, item, f.subject)).join("")}</select></label>
     <label class="ep-field"><span>Class</span><select name="grade" data-ft-auto>${option("", "Any class", f.grade)}${teacherOptions.grades.map((item) => option(item, item, f.grade)).join("")}</select></label>
     <label class="ep-field"><span>Board</span><select name="board" data-ft-auto>${option("", "Any board", f.board)}${teacherOptions.boards.map((item) => option(item, item, f.board)).join("")}</select></label>

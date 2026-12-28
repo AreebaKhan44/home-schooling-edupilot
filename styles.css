@@ -757,13 +757,42 @@ textarea:focus-visible {
 
 .workspace-search-results > a {
   display: flex;
+  min-width: 0;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
   padding: 9px 8px;
   border-radius: 8px;
 }
 
+.workspace-search-results > a .icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: var(--muted);
+}
+
+.workspace-search-results > a > span {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.workspace-search-results > a b,
+.workspace-search-results > a small {
+  overflow-wrap: anywhere;
+}
+
+.workspace-search-results > a b {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.workspace-search-results > p {
+  margin: 0;
+  padding: 6px 8px;
+}
+
+.workspace-search-results > a[aria-selected="true"],
 .workspace-search-results > a:hover,
 .workspace-search-results > a:focus-visible {
   background: var(--canvas);
@@ -6753,7 +6782,7 @@ button.support-option {
     gap: 6px;
   }
 
-  .search-box,
+  .search-box kbd,
   .topbar-divider,
   .profile-copy,
   .profile-chevron {
