@@ -3,7 +3,7 @@ import { currentApiUser, currentApiUserId } from "../session.js";
 import { communityCardSlot } from "../components/community-card.js";
 import { learningServiceError, renderLearningStudyPlan } from "./student.js";
 import { studyPlanLessons } from "./lesson-plans.js";
-import { formatPublicPlanPrice, formatInvoiceStatus, invoiceStatusClass, publicPageData, editablePublicPageRoutes } from "./public.js";
+import { pilotPhase, formatPublicPlanPrice, formatInvoiceStatus, invoiceStatusClass, publicPageData, editablePublicPageRoutes } from "./public.js";
 import { publicPageLinks } from "../components/site-shell.js";
 import { registerDownload, downloadButton, block, chart } from "../components/document-download.js";
 import {
@@ -398,13 +398,13 @@ export function renderParentPortalPage(route) {
   const activeSubscription = billing.subscriptions.find((subscription) => subscription.status === "active");
   const planOfferCards = billing.offers.map((offer, index) => {
     const [iconName, tone] = planLooks[index % planLooks.length];
-    const onSale = offer.saleAmountPaisa != null && offer.effectiveAmountPaisa < offer.amountPaisa;
-    const price = escapeHtml(formatPublicPlanPrice(onSale ? offer.effectiveAmountPaisa : offer.amountPaisa, offer.currency));
+    const onSale = !pilotPhase && offer.saleAmountPaisa != null && offer.effectiveAmountPaisa < offer.amountPaisa;
+    const price = pilotPhase ? "Free now" : escapeHtml(formatPublicPlanPrice(onSale ? offer.effectiveAmountPaisa : offer.amountPaisa, offer.currency));
     const current = activeSubscription && [offer.name, offer.code].includes(activeSubscription.plan);
     return `<article class="ep-card ep-card-wave ep-plan-card ep-tone-${tone} ${current ? "ep-plan-current" : ""}">
-      <div class="ep-card-top">${epIconBadge(iconName, tone)}<span class="ep-plan-badges">${current ? epBadge("Current plan", "green", "circle-check") : ""}${onSale ? epBadge("Sale", "orange") : current ? "" : epBadge("Monthly", tone)}</span></div>
+      <div class="ep-card-top">${epIconBadge(iconName, tone)}<span class="ep-plan-badges">${current ? epBadge("Current plan", "green", "circle-check") : ""}${onSale ? epBadge("Sale", "orange") : current ? "" : epBadge(pilotPhase ? "Pilot" : "Monthly", tone)}</span></div>
       <h3>${escapeHtml(offer.name)}</h3>
-      <p class="ep-price">${price}<span> / month</span>${onSale ? ` <s>${escapeHtml(formatPublicPlanPrice(offer.amountPaisa, offer.currency))}</s>` : ""}</p>
+      <p class="ep-price">${price}<span>${pilotPhase ? " during the pilot" : " / month"}</span>${onSale ? ` <s>${escapeHtml(formatPublicPlanPrice(offer.amountPaisa, offer.currency))}</s>` : ""}</p>
       <p>${escapeHtml(offer.description)}</p>
       ${offer.features.length ? `<ul class="ep-plan-features">${offer.features.map((feature) => `<li>${icon("circle-check")}${escapeHtml(feature)}</li>`).join("")}</ul>` : ""}
       ${epWave()}
@@ -426,7 +426,7 @@ export function renderParentPortalPage(route) {
       <p>${activeSubscription ? `Active from ${escapeHtml(new Date(activeSubscription.startsAt).toLocaleDateString())} to ${escapeHtml(new Date(activeSubscription.endsAt).toLocaleDateString())}.` : "Plans are optional. You can use EduPilot without one."}</p></div>
       <a class="ep-button ep-button-secondary" href="#invoices">${icon("file-text")} View invoices</a>
     </section>`;
-  const plans = `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Plans are optional: every feature works without an active plan. Plan payments are not available at the moment.</span></div>${billingError}${planHero}<section class="ep-panel">${window.appShared.panelHeader("Monthly plans", "", "pricing")}<div class="ep-card ep-panel-body">${planOfferCards ? `<div class="ep-grid ep-grid-3">${planOfferContent}</div>` : planOfferContent}</div></section><section class="ep-panel">${window.appShared.panelHeader("Your active and past plans", "", "study plan")}<div class="ep-card ep-panel-body"><div class="ep-record-list">${subscriptionRows || '<p class="ep-empty-line">No plan has been activated on this account.</p>'}</div></div></section><div class="ep-actions"><a class="ep-button ep-button-secondary" href="#invoices">View invoices ${icon("arrow")}</a></div>`;
+  const plans = `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>${pilotPhase ? "EduPilot is in its pilot phase. We do not charge anyone, and every feature works with or without a plan." : "Plans are optional: every feature works without an active plan. Plan payments are not available at the moment."}</span></div>${billingError}${planHero}<section class="ep-panel">${window.appShared.panelHeader(pilotPhase ? "Plans" : "Monthly plans", "", "pricing")}<div class="ep-card ep-panel-body">${planOfferCards ? `<div class="ep-grid ep-grid-3">${planOfferContent}</div>` : planOfferContent}</div></section><section class="ep-panel">${window.appShared.panelHeader("Your active and past plans", "", "study plan")}<div class="ep-card ep-panel-body"><div class="ep-record-list">${subscriptionRows || '<p class="ep-empty-line">No plan has been activated on this account.</p>'}</div></div></section><div class="ep-actions"><a class="ep-button ep-button-secondary" href="#invoices">View invoices ${icon("arrow")}</a></div>`;
   const invoiceRows = billing.invoices.map((invoice) => {
     const refundRequests = billing.refundRequests.filter((refund) => Number(refund.invoice_id) === Number(invoice.id));
     const pendingRefund = refundRequests.some((refund) => refund.status === "pending");
@@ -458,7 +458,7 @@ export function renderParentPortalPage(route) {
     </div>` : "";
   const invoices = `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>This is a record of invoices already on your account. No new plan invoices are being issued at the moment.</span></div>${billingError}${invoiceSummary}<section class="ep-panel">${window.appShared.panelHeader("Invoice history", '<span class="ep-panel-note">ACCOUNT RECORDS</span>')}<div class="ep-card ep-panel-body"><div class="ep-record-list">${invoiceRows || '<p class="ep-empty-line">No plan invoices yet.</p>'}</div></div></section><div class="ep-actions"><a class="ep-button ep-button-primary" href="#plan-subscription">Review plans ${icon("arrow")}</a></div>`;
   const pages = {
-    "plan-subscription": { title: "Plans", subtitle: "OPTIONAL MONTHLY PLANS", content: epPage(plans) },
+    "plan-subscription": { title: "Plans", subtitle: pilotPhase ? "FREE DURING THE PILOT" : "OPTIONAL MONTHLY PLANS", content: epPage(plans) },
     invoices: { title: "Invoices", subtitle: "INVOICE HISTORY", content: epPage(invoices) },
   };
   return pages[route];

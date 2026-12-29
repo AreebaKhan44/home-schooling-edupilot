@@ -1,8 +1,10 @@
 // Motion and sign-up helpers for every public (signed-out) screen.
-// - Page entrance, scroll reveal, card tilt and number count-up (all off for reduced motion).
+// - Page entrance, scroll reveal and card tilt (all off for reduced motion).
+// - The paper plane: along the header as the page scrolls, then across the footer.
 // - Sign up: role cards, password strength, match and email checks, a step tracker and a
 //   picture whose ring fills as the form is completed.
 import { icon, escapeHtml } from "../utils.js";
+import { flightHeight } from "./site-shell.js";
 
 const signupRoles = {
   parent: {
@@ -46,7 +48,6 @@ let lastRoute = "";
 let revealObserver = null;
 let revealScroll = null;
 let stepObserver = null;
-let countObserver = null;
 let listenersReady = false;
 
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches
@@ -58,7 +59,6 @@ export function enhancePublicPage(route) {
   if (revealScroll) window.removeEventListener("scroll", revealScroll);
   revealScroll = null;
   stepObserver?.disconnect();
-  countObserver?.disconnect();
   const site = document.querySelector("#app .ep-site");
   if (!site) {
     lastRoute = route;
@@ -69,11 +69,60 @@ export function enhancePublicPage(route) {
   site.classList.add("ep-motion");
   if (!sameRoute) site.classList.add("ep-motion-enter");
   setupListeners();
-  if (!reducedMotion()) {
-    setupReveal(site, sameRoute);
-    if (route === "splash") setupCountUp(site);
-  }
+  if (!reducedMotion()) setupReveal(site, sameRoute);
   if (route === "signup") setupSignup(site);
+  moveFlight();
+}
+
+/* ---------- The paper plane, header and footer ---------- */
+
+let flightQueued = false;
+
+function queueFlight() {
+  if (flightQueued) return;
+  flightQueued = true;
+  requestAnimationFrame(() => {
+    flightQueued = false;
+    moveFlight();
+  });
+}
+
+function moveFlight() {
+  const header = document.querySelector("#app .ep-site .ep-header");
+  if (!header) return;
+  const left = Math.max(0, document.documentElement.scrollHeight - window.innerHeight - window.scrollY);
+  const whole = left + window.scrollY;
+  header.classList.toggle("is-scrolled", window.scrollY > 12);
+  header.style.setProperty("--journey", whole > 0 ? (window.scrollY / whole).toFixed(4) : "0");
+  const flight = document.querySelector("#app [data-flight]");
+  if (!flight || reducedMotion()) return;
+  // Takes off when the sky comes into view and lands before the page ends, on any window height.
+  const top = flight.getBoundingClientRect().top;
+  const start = window.innerHeight * 0.7;
+  const end = Math.max(window.innerHeight * 0.2, top - left + 30);
+  const way = Math.min(1, Math.max(0, (start - top) / Math.max(1, start - end)));
+  const sky = flight.querySelector(".ps-flight-sky");
+  // The slope between two near points tells the plane where to point.
+  const before = Math.max(0, way - 0.01);
+  const after = Math.min(1, way + 0.01);
+  const angle = Math.atan2((flightHeight(after) - flightHeight(before)) * sky.clientHeight, (after - before) * sky.clientWidth);
+  sky.style.setProperty("--fly", way.toFixed(4));
+  sky.style.setProperty("--fly-height", flightHeight(way).toFixed(4));
+  sky.style.setProperty("--fly-angle", `${angle.toFixed(3)}rad`);
+  for (const stop of sky.querySelectorAll("li")) stop.classList.toggle("is-reached", way >= Number(stop.dataset.way) - 0.02);
+}
+
+/* The soft pill that slides from one menu link to the next under the pointer. */
+function slideNavPill(link) {
+  const nav = link.parentElement;
+  const shown = nav.classList.contains("is-pointed");
+  if (!shown) nav.classList.add("is-placing");
+  nav.style.setProperty("--pill-x", `${link.offsetLeft}px`);
+  nav.style.setProperty("--pill-width", `${link.offsetWidth}px`);
+  if (shown) return;
+  void nav.offsetWidth;
+  nav.classList.remove("is-placing");
+  nav.classList.add("is-pointed");
 }
 
 /* ---------- Scroll reveal ---------- */
@@ -84,10 +133,10 @@ function setupReveal(site, sameRoute) {
   ];
   const targets = [];
   for (const group of groups) {
-    const cards = [...group.querySelectorAll(":scope > .ep-grid > *, :scope .ep-grid > .ep-card, :scope > .ep-section-label, :scope > .ep-notice, :scope > p")];
+    const cards = [...group.querySelectorAll(":scope > .ep-grid > *, :scope .ep-grid > .ep-card, :scope > .ep-section-label, :scope > .ep-notice, :scope > p, :scope .ps-rise")];
     if (cards.length) {
       cards.forEach((card, index) => targets.push([card, Math.min(index, 6)]));
-    } else if (!group.matches(".ep-hero, .ep-signin")) {
+    } else if (!group.matches(".ep-hero, .ep-signin, .ps-hero")) {
       targets.push([group, 0]);
     }
   }
@@ -122,34 +171,6 @@ function setupReveal(site, sameRoute) {
   }
 }
 
-/* ---------- Count-up for real numbers loaded into the home hero card ---------- */
-
-function setupCountUp(site) {
-  const meta = site.querySelector("[data-public-home-meta]");
-  if (!meta) return;
-  countObserver = new MutationObserver(() => {
-    if (meta.querySelector(".ep-count")) return;
-    const match = meta.textContent.match(/\d+/);
-    if (!match) return;
-    const target = Number(match[0]);
-    if (!target || target > 100000) return;
-    const text = meta.textContent;
-    const before = escapeHtml(text.slice(0, match.index));
-    const after = escapeHtml(text.slice(match.index + match[0].length));
-    meta.innerHTML = `${before}<span class="ep-count">0</span>${after}`;
-    const counter = meta.querySelector(".ep-count");
-    const started = performance.now();
-    const duration = 900;
-    const step = (now) => {
-      const progress = Math.min(1, (now - started) / duration);
-      counter.textContent = String(Math.round(target * (1 - (1 - progress) ** 3)));
-      if (progress < 1) requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
-  });
-  countObserver.observe(meta, { childList: true, characterData: true, subtree: true });
-}
-
 /* ---------- Shared listeners (tilt and sign-up), added once ---------- */
 
 function setupListeners() {
@@ -169,7 +190,39 @@ function setupListeners() {
     card.style.setProperty("--glow-x", `${((x + 0.5) * 100).toFixed(0)}%`);
     card.style.setProperty("--glow-y", `${((y + 0.5) * 100).toFixed(0)}%`);
   });
+  window.addEventListener("scroll", queueFlight, { passive: true });
+  window.addEventListener("resize", queueFlight, { passive: true });
+  document.addEventListener("pointerover", (event) => {
+    const link = finePointer.matches && event.target.closest?.(".ep-site .ep-nav a");
+    if (link) slideNavPill(link);
+    else document.querySelector(".ep-site .ep-nav.is-pointed")?.classList.remove("is-pointed");
+  });
+  // The large name at the end of the page lights up around the pointer.
+  document.addEventListener("pointermove", (event) => {
+    const word = finePointer.matches && event.target.closest?.(".ps-wordmark");
+    if (!word) return;
+    const box = word.getBoundingClientRect();
+    word.classList.add("is-lit");
+    word.style.setProperty("--light-x", `${event.clientX - box.left}px`);
+    word.style.setProperty("--light-y", `${event.clientY - box.top}px`);
+  });
+  document.addEventListener("click", (event) => {
+    if (event.target.closest?.("[data-to-top]")) {
+      window.scrollTo({ top: 0, behavior: reducedMotion() ? "auto" : "smooth" });
+      document.querySelector("#app .ep-header .ep-brand")?.focus({ preventScroll: true });
+    }
+    const menu = document.querySelector(".ep-site .ep-menu[open]");
+    if (menu && !menu.contains(event.target)) menu.open = false;
+  });
+  document.addEventListener("keydown", (event) => {
+    const menu = event.key === "Escape" && document.querySelector(".ep-site .ep-menu[open]");
+    if (!menu) return;
+    menu.open = false;
+    menu.querySelector("summary").focus();
+  });
   document.addEventListener("pointerout", (event) => {
+    const word = event.target.closest?.(".ps-wordmark");
+    if (word && !word.contains(event.relatedTarget)) word.classList.remove("is-lit");
     const card = event.target.closest?.(tiltSelector);
     if (!card || card.contains(event.relatedTarget)) return;
     card.style.removeProperty("--tilt-x");

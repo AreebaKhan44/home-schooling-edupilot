@@ -12190,7 +12190,7 @@ app.get("/api/learning/courses", authenticate, async (req, res) => {
 
 app.get("/api/public/catalog", async (req, res) => {
   res.set("Cache-Control", "no-store");
-  const [courses, curricula] = await Promise.all([
+  const [courses, curricula, boards] = await Promise.all([
     pool.query(
       `SELECT id,title,subject,grade,curriculum,description,alignment_status,updated_at
        FROM learning_courses
@@ -12203,8 +12203,14 @@ app.get("/api/public/catalog", async (req, res) => {
        FROM public_curriculum_references
        ORDER BY sort_order,name`,
     ),
+    // Visitors see what new families can choose: they join the first academy.
+    offeredLibrary(pool, 1),
   ]);
-  res.json({ courses: courses.rows, curricula: curricula.rows });
+  const programs = boards.map(({ slug, name, grades }) => ({
+    slug, name,
+    grades: grades.map((grade) => ({ ...grade, subjects: grade.subjects.map((subject) => ({ name: subject.name, groups: subject.groups })) })),
+  }));
+  res.json({ courses: courses.rows, curricula: curricula.rows, programs });
 });
 
 app.post("/api/learning/courses", authenticate, requireRole("content", "teacher", "tutor", "admin"), async (req, res) => {
