@@ -5071,9 +5071,10 @@ app.get("/api/educator-roster", authenticate, requireRole("teacher", "tutor"), a
 async function teacherLearners(tenantId, teacherId) {
   const [connected, enrolled] = await Promise.all([
     pool.query(
-      `SELECT r.learner_id,r.accepted_at FROM educator_connection_requests r
+      // The connection carries the family's organization, which is usually not the teacher's own.
+      `SELECT r.learner_id,r.accepted_at,(r.tenant_id=$1) same_tenant FROM educator_connection_requests r
        JOIN users u ON u.id=r.learner_id AND u.role='student' AND u.is_demo=false
-       WHERE r.tenant_id=$1 AND r.teacher_id=$2 AND r.status='accepted'`,
+       WHERE r.teacher_id=$2 AND r.status='accepted'`,
       [tenantId, teacherId],
     ),
     pool.query(
@@ -5119,6 +5120,7 @@ async function teacherLearners(tenantId, teacherId) {
       guardians: row.guardians,
       connected: Boolean(connection),
       connectedAt: connection?.accepted_at || null,
+      sameOrganization: connection?.same_tenant ?? true,
       courses: enrolled.rows.filter((item) => item.learner_id === row.id).map((item) => ({
         id: item.course_id, title: item.title, subject: item.subject, grade: item.grade, status: item.status, enrolledAt: item.enrolled_at,
       })),
@@ -14415,7 +14417,8 @@ app.get("/api/schoolwork", authenticate, async (req, res) => {
 async function schoolworkConnectedLearners(req) {
   if (!["teacher", "tutor"].includes(req.user.role)) return [];
   return (await teacherLearners(req.user.tenant_id, req.user.id))
-    .filter((learner) => learner.connected && learner.mySubjects.length)
+    // Schoolwork is saved per organization, so it can't be set for a family in another one yet.
+    .filter((learner) => learner.connected && learner.sameOrganization && learner.mySubjects.length)
     .map((learner) => ({ id: learner.id, name: learner.name, grade: learner.grade, subjects: learner.mySubjects }));
 }
 

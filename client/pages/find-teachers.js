@@ -337,17 +337,35 @@ function renderDetail(detail) {
 
 /* ---------- My teachers ---------- */
 
-function personRow(row, { meta = "", badge = "", actions = "" }) {
+function personRow(row, { meta = "", badge = "", actions = "", extra = "" }) {
   return `<li class="ft-person">
     ${photo(row.photoUrl, row.teacherName, "ft-person-photo")}
     <div class="ft-person-copy"><strong>${escapeHtml(row.teacherName)}</strong>${row.headline ? `<span>${escapeHtml(row.headline)}</span>` : ""}${meta ? `<span class="tc-muted">${meta}</span>` : ""}</div>
     ${badge}
-    <div class="ft-person-actions">${row.isPublished ? `<button class="ep-button ep-button-secondary" type="button" data-ft-action="open" data-teacher-id="${row.teacherId}">View profile</button>` : ""}${actions}</div>
+    <div class="ft-person-actions">${row.isPublished ? `<button class="ep-button ep-button-secondary" type="button" data-ft-action="open" data-teacher-id="${row.teacherId}">View profile</button>` : ""}${actions}</div>${extra}
   </li>`;
 }
 
 function mineSection(title, iconName, rows, empty) {
   return `<section class="ep-card tc-block"><h3>${icon(iconName)}<span>${escapeHtml(title)}</span><span class="ft-count">${rows.length}</span></h3>${rows.length ? `<ul class="ft-people">${rows.join("")}</ul>` : `<p class="tc-muted">${escapeHtml(empty)}</p>`}</section>`;
+}
+
+// The subjects this connected teacher teaches the child, and the form where the parent chooses them.
+function teacherSubjects(row, childSubjects) {
+  const key = `subjects-${row.id}`;
+  const taught = childSubjects.filter((subject) => subject.teacherId === row.teacherId);
+  if (state.panel !== key) {
+    return `<p class="ft-subjects">${taught.length ? taught.map((subject) => epBadge(subject.name, "blue", "book-open")).join("") : '<span class="tc-muted">No subjects chosen yet.</span>'}</p>`;
+  }
+  return `<form class="ft-form ft-subject-form" data-ft-form="subjects" data-learner-id="${row.learnerId}" data-teacher-id="${row.teacherId}">
+    <fieldset><legend>What does ${escapeHtml(row.teacherName)} teach ${escapeHtml(row.learnerName)}?</legend>
+      ${childSubjects.map((subject) => `<label class="ft-toggle"><input type="checkbox" name="subject" value="${escapeHtml(subject.name)}" ${subject.teacherId === row.teacherId ? "checked" : ""}><span>${escapeHtml(subject.name)}${subject.teacherId === row.teacherId ? "" : ` <em>taught by ${escapeHtml(subject.by)} now</em>`}</span></label>`).join("")}
+    </fieldset>
+    <label class="ep-field"><span>${childSubjects.length ? "Another subject <em>(optional)</em>" : "Subjects, separated by commas"}</span><input name="other" maxlength="120" placeholder="For example: Quran, Coding"></label>
+    <p class="tc-muted">The teacher plans these subjects in Learner plans. Untick a subject to take it back.</p>
+    <div class="ft-form-actions"><button class="ep-button ep-button-primary" type="submit">Save</button><button class="ep-button ep-button-secondary" type="button" data-ft-action="panel" data-panel="">Cancel</button></div>
+    <p class="mock-feedback" role="status"></p>
+  </form>`;
 }
 
 function renderMine(data) {
@@ -356,6 +374,10 @@ function renderMine(data) {
   const connected = data.connected.map((row) => personRow(row, {
     meta: [forWho(row), row.subject ? escapeHtml(row.subject) : "", row.acceptedAt ? `since ${escapeHtml(dateLabel(row.acceptedAt))}` : ""].filter(Boolean).join(" · "),
     badge: epBadge("Connected", "green", "circle-check"),
+    ...(student ? {} : {
+      actions: state.panel === `subjects-${row.id}` ? "" : `<button class="ep-button ep-button-primary" type="button" data-ft-action="panel" data-panel="subjects-${escapeHtml(row.id)}">${icon("book-open")}Choose subjects</button>`,
+      extra: teacherSubjects(row, data.subjects.find((child) => child.id === row.learnerId)?.subjects || []),
+    }),
   }));
   const requests = data.requests.map((row) => {
     const badge = statusBadge[row.status] || [row.status, "slate", "info"];
@@ -431,7 +453,8 @@ export async function renderFindTeachersPage(route, { keepScroll = false } = {})
       ]);
       content = renderDetail(state.detail);
     } else {
-      state.mine = await api("/api/my-teachers");
+      const [mine, subjects] = await Promise.all([api("/api/my-teachers"), isStudent() ? { learners: [] } : api("/api/teach/subject-teachers")]);
+      state.mine = { ...mine, subjects: subjects.learners };
       content = renderMine(state.mine);
     }
     if (window.location.hash.slice(1) !== route) return;
@@ -504,6 +527,7 @@ document.addEventListener("click", async (event) => {
     state.panel = button.dataset.panel || "";
     await rerender();
     if (state.panel === "message") document.querySelector("#ft-chat-text")?.focus();
+    else if (state.panel.startsWith("subjects-")) document.querySelector('[data-ft-form="subjects"] input')?.focus();
     else document.querySelector(state.panel === "report" ? '[data-ft-form="report"]' : '[data-ft-form="trial"]')?.querySelector("select, input")?.focus();
   } else if (action === "save" || action === "block" || action === "dismiss-suggestion" || action === "delete-review") {
     if (action === "block" && button.dataset.blocked === "true"
@@ -549,6 +573,21 @@ document.addEventListener("submit", async (event) => {
   const feedback = form.querySelector(".mock-feedback");
   const submit = form.querySelector('button[type="submit"]');
   const data = new FormData(form);
+  if (kind === "subjects") {
+    const { learnerId, teacherId: chosen } = form.dataset;
+    const subjects = [...data.getAll("subject"), ...String(data.get("other") || "").split(",")].map((item) => String(item).trim()).filter(Boolean);
+    submit.disabled = true;
+    try {
+      const result = await api(`/api/teach/learners/${learnerId}/teachers/${chosen}/subjects`, { method: "PUT", body: JSON.stringify({ subjects }) });
+      toast(result.message);
+      state.panel = "";
+      await rerender();
+    } catch (error) {
+      feedback.textContent = error.message;
+      submit.disabled = false;
+    }
+    return;
+  }
   const teacherId = state.detail?.teacher.id;
   const requests = {
     request: () => ["/api/educator-connections", "POST", {

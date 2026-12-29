@@ -11,7 +11,7 @@ How to read this file: `[ ]` not started, `[~]` in progress, `[x]` built and tes
 | Phase | Screen | Who uses it | Depends on | Status |
 |---|---|---|---|---|
 | 1 | Academic year | Parent, child | Nothing | Done |
-| 2 | Tutoring requests | Parent, teacher | Nothing | Not started |
+| 2 | Teacher's subjects (was Tutoring requests) | Parent, teacher | Nothing | Built and tested |
 | 3 | Rewards & milestones | Parent, child | Phase 1 (attendance streaks skip holidays) | Not started |
 | 4 | Digital library | Child, parent | Nothing | Not started |
 | 5 | Project studio | Child, teacher, parent | Nothing | Not started |
@@ -55,20 +55,24 @@ How it works:
 - School days are the same ones as in Home-school setup.
 - The old form is gone for parents and teachers. Teachers who open the old link go to Learner plans. Plans already sent stay readable at the bottom of the parent's screen.
 
-## Phase 2: Tutoring requests (Parent and Teacher)
-**Goal:** a parent asks a connected teacher to teach one subject, and the teacher accepts or declines.
+## Phase 2: Teacher's subjects (Parent and Teacher), replaces Tutoring requests
+**Goal:** the parent chooses which subjects a connected teacher teaches. No request, and nothing for the teacher to accept: they already accepted the family when they connected.
 
-Reuses: teacher connections, the teacher's Requests screen, Home-school setup (who teaches each subject), live classes.
+Changed on 2026-12-29: the first plan had a second request with Accept and Decline. You said request functionality is not needed any more.
 
-- [ ] 2.1 Save the request: child, subject, hours per week, preferred times, start date, note, status
-- [ ] 2.2 Parent: "Ask to teach a subject" for a connected teacher, in My teachers
-- [ ] 2.3 Teacher: tutoring requests appear in Requests, with Accept and Decline
-- [ ] 2.4 On accept, the teacher becomes that subject's teacher in Home-school setup and can schedule classes
-- [ ] 2.5 The parent can cancel a waiting request or end the tutoring at any time
-- [ ] 2.6 Both sides are notified at each step
-- [ ] 2.7 The old Tutoring requests page opens Requests
+Reuses: teacher connections, My teachers, Home-school setup (who teaches each subject), Learner plans.
 
-**Check:** send a request and accept it. The teacher shows beside that subject. End it, and the subject goes back to the parent.
+- [x] 2.1 Parent: "Choose subjects" beside each connected teacher in My teachers, for each child
+- [x] 2.2 The same choice shows in Home-school setup, whichever screen it is made in
+- [x] 2.3 Teacher: the subjects show in My learners and Learner plans straight away
+- [x] 2.4 Untick a subject and it goes back to the parent
+- [x] 2.5 The teacher is notified when a subject is given or taken back
+- [x] 2.6 The old Tutoring requests page is gone: parents go to My teachers, teachers to My learners
+- [x] 2.7 Fixed: My learners was empty for a teacher from another organization (on the live site every teacher has their own)
+
+**Check:** choose Maths for a teacher. It shows beside them at once. Untick it, and Maths goes back to the parent. (Tested on 2026-12-29: works.)
+
+**Not fixed, found on the way:** homework, live classes and class batches still work only when the teacher and the family are in the same organization.
 
 ## Phase 3: Rewards & milestones (Parent and Child)
 **Goal:** the parent promises a family reward for real progress, and progress counts by itself.
@@ -140,7 +144,7 @@ Reuses: the parent's leaderboard permission, file uploads, Rewards.
 ## Choices I made (tell me if you want something different)
 - **Competitions:** teachers and admins create them, and the parent's leaderboard permission is needed to enter.
 - **Rewards:** these are family rewards given by the parent. No money goes through the app.
-- **Tutoring requests:** only for teachers already connected. Fees are not handled here.
+- **Teacher's subjects:** only for teachers already connected. Fees are not handled here.
 - **Project studio:** a child can start their own project without waiting for an adult.
 - **Old records:** none existed on this computer's database on 2026-12-29, so there is nothing to move. Check the live site before removing the old forms; if it has records, keep them readable.
 
@@ -149,3 +153,4 @@ Reuses: the parent's leaderboard permission, file uploads, Rewards.
 |---|---|
 | 2026-12-29 | Plan created. Nothing built yet. |
 | 2026-12-29 | Phase 1 built and tested. The date problem in 1.1 was already fixed on 2026-12-21; checked again and correct. Approved the same day. |
+| 2026-12-29 | Phase 2 built and tested, without a second request step. |

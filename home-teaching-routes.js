@@ -15,7 +15,7 @@ const {
   isUuid, dayValue, addDaysTo, daysBetween, mondayOf, normalizeProfile, permissionColumns, permissionLabels,
   normalizePermissionChange, normalizePlan, normalizeGoal, suggestPace, normalizeLog, normalizeWork,
   normalizePortfolio, levelFromPercent, normalizeOfflineCheck, pickQuestions, normalizeHelp, helpTopics,
-  reportPeriods, reportRange,
+  reportPeriods, reportRange, setTeacherSubjects, teacherSubjectChanges,
 } = require("./home-teaching");
 const { markPractice, practiceForLearner } = require("./curriculum-learning");
 const { subjectKey: librarySubjectKey } = require("./curriculum-library");
@@ -411,6 +411,7 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
     for (const row of value.subjectTeachers.filter((item) => item.who === "teacher")) {
       if (!await teacherConnected(row.teacherId, learner.id)) return bad(res, `The teacher chosen for ${row.subject} isn't connected to ${learner.name}.`);
     }
+    const before = await subjectTeachersOf(learner.id);
     await pool.query(
       `INSERT INTO home_school_profiles(learner_id,tenant_id,teaching_on,start_date,school_days,hours_per_day,subject_levels,learning_style,
          needs,accommodations,other_support,subject_teachers,updated_by)
@@ -424,7 +425,75 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
     );
     await audit(req, "home_teaching.profile.save", "user", String(learner.id), { teachingOn: value.teachingOn });
     changed([req.user.id]);
+    await tellTeachers(req, learner, before, value.subjectTeachers);
     res.json({ message: `${learner.name}'s home-school profile is saved.` });
+  });
+
+  /* ---------- who teaches each subject (My teachers) ---------- */
+  // The parent gives a subject to a connected teacher directly. The teacher already accepted the family
+  // when they connected, so there is no second request to answer.
+
+  async function subjectTeachersOf(learnerId, db = pool, lock = "") {
+    const row = (await db.query(`SELECT subject_teachers FROM home_school_profiles WHERE learner_id=$1 ${lock}`, [learnerId])).rows[0];
+    return Array.isArray(row?.subject_teachers) ? row.subject_teachers : [];
+  }
+
+  async function tellTeachers(req, learner, before, after) {
+    const changes = teacherSubjectChanges(before, after, subjectKey);
+    for (const { teacherId, added, ended } of changes) {
+      if (added.length) await notify(teacherId, `You teach ${learner.name} now`, `${req.user.name} chose you for ${added.join(", ")}. Plan it in Learner plans.`);
+      if (ended.length) await notify(teacherId, "A subject was changed", `You no longer teach ${learner.name} ${ended.join(", ")}. ${req.user.name} changed who teaches it.`);
+    }
+    changed(changes.map((item) => item.teacherId));
+  }
+
+  app.get("/api/teach/subject-teachers", ...parentOnly, async (req, res) => {
+    const learners = await myLearners(req);
+    const lists = await Promise.all(learners.map((learner) => subjectTeachersOf(learner.id)));
+    const teacherIds = [...new Set(lists.flat().filter((row) => row.who === "teacher").map((row) => Number(row.teacherId)))];
+    const names = teacherIds.length ? (await pool.query("SELECT id,name FROM users WHERE id=ANY($1::int[])", [teacherIds])).rows : [];
+    noStore(res);
+    res.json({
+      learners: learners.map((learner, index) => {
+        const subjects = new Map(learner.subjects.map((name) => [subjectKey(name), { name, teacherId: null, by: "you" }]));
+        for (const row of lists[index]) {
+          const teacherId = row.who === "teacher" ? Number(row.teacherId) : null;
+          const by = teacherId ? names.find((item) => item.id === teacherId)?.name || "a teacher" : row.who === "family" ? row.name || "a family member" : "you";
+          subjects.set(subjectKey(row.subject), { name: subjects.get(subjectKey(row.subject))?.name || row.subject, teacherId, by });
+        }
+        return { id: learner.id, name: learner.name, subjects: [...subjects.values()] };
+      }),
+    });
+  });
+
+  app.put("/api/teach/learners/:learnerId/teachers/:teacherId/subjects", ...parentOnly, async (req, res) => {
+    const learner = await myLearner(req, req.params.learnerId);
+    if (!learner) return bad(res, "That child isn't linked to your account.", 404);
+    const teacherId = Number(req.params.teacherId);
+    if (!Number.isSafeInteger(teacherId) || !await teacherConnected(teacherId, learner.id)) return bad(res, `This teacher isn't connected to ${learner.name}.`, 404);
+    const client = await pool.connect();
+    let before;
+    let checked;
+    try {
+      await client.query("BEGIN");
+      await client.query("INSERT INTO home_school_profiles(learner_id,tenant_id,updated_by) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", [learner.id, req.user.tenant_id, req.user.id]);
+      before = await subjectTeachersOf(learner.id, client, "FOR UPDATE");
+      checked = setTeacherSubjects(before, teacherId, req.body?.subjects, subjectKey);
+      if (checked.value) await client.query("UPDATE home_school_profiles SET subject_teachers=$2::jsonb,updated_by=$3,updated_at=NOW() WHERE learner_id=$1", [learner.id, JSON.stringify(checked.value), req.user.id]);
+      await client.query(checked.value ? "COMMIT" : "ROLLBACK");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    if (checked.error) return bad(res, checked.error);
+    await audit(req, "home_teaching.subject_teacher.save", "user", String(learner.id), { teacherId });
+    changed(await guardiansOf(learner.id));
+    await tellTeachers(req, learner, before, checked.value);
+    const taught = checked.value.filter((row) => row.who === "teacher" && Number(row.teacherId) === teacherId).map((row) => row.subject);
+    const teacher = (await pool.query("SELECT name FROM users WHERE id=$1", [teacherId])).rows[0].name;
+    res.json({ message: taught.length ? `${teacher} teaches ${learner.name} ${taught.join(", ")}.` : `${teacher} has no subjects for ${learner.name} now. You teach them.` });
   });
 
   // One permission at a time, so every change goes into the history.

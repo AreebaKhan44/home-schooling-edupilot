@@ -450,7 +450,45 @@ function reportRange(period, day, plan = null) {
   return { start: addDaysTo(day, -364), end: day, label: "Last 12 months" };
 }
 
+// Gives a connected teacher exactly these subjects of a child ("who teaches each subject" in the home-school
+// profile). A subject they no longer teach goes back to the parent. keyOf matches different spellings of a subject.
+function setTeacherSubjects(current, teacherId, subjects, keyOf = (name) => String(name).toLowerCase()) {
+  const wanted = new Map();
+  for (const raw of list(subjects)) {
+    const subject = text(raw, 120);
+    if (subject === null) return { error: "A subject name is too long." };
+    if (subject && !wanted.has(keyOf(subject))) wanted.set(keyOf(subject), subject);
+  }
+  const rows = list(current).map((row) => {
+    if (wanted.delete(keyOf(row.subject))) return { subject: row.subject, who: "teacher", name: "", teacherId };
+    const theirs = row.who === "teacher" && Number(row.teacherId) === teacherId;
+    return theirs ? { subject: row.subject, who: "parent", name: "", teacherId: null } : row;
+  });
+  for (const subject of wanted.values()) rows.push({ subject, who: "teacher", name: "", teacherId });
+  if (rows.length > 30) return { error: "Add up to 30 subjects." };
+  return { value: rows };
+}
+
+// Which teachers gained or lost subjects between two "who teaches" lists: [{ teacherId, added, ended }].
+function teacherSubjectChanges(before, after, keyOf = (name) => String(name).toLowerCase()) {
+  const byTeacher = (rows) => {
+    const found = new Map();
+    for (const row of list(rows).filter((item) => item.who === "teacher")) {
+      const id = Number(row.teacherId);
+      if (!found.has(id)) found.set(id, new Map());
+      found.get(id).set(keyOf(row.subject), row.subject);
+    }
+    return found;
+  };
+  const [old, now] = [byTeacher(before), byTeacher(after)];
+  const missing = (from, other) => [...(from || new Map())].filter(([key]) => !other?.has(key)).map(([, subject]) => subject);
+  return [...new Set([...old.keys(), ...now.keys()])]
+    .map((teacherId) => ({ teacherId, added: missing(now.get(teacherId), old.get(teacherId)), ended: missing(old.get(teacherId), now.get(teacherId)) }))
+    .filter((item) => item.added.length || item.ended.length);
+}
+
 module.exports = {
+  setTeacherSubjects, teacherSubjectChanges,
   isUuid,
   dayValue,
   addDaysTo,

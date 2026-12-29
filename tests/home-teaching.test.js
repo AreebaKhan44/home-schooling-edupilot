@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const {
   dayValue, addDaysTo, daysBetween, mondayOf, normalizeProfile, normalizePermissionChange, normalizePlan, normalizeGoal,
   suggestPace, normalizeLog, normalizeWork, normalizePortfolio, levelFromPercent, normalizeOfflineCheck, pickQuestions,
-  normalizeHelp, reportRange,
+  normalizeHelp, reportRange, setTeacherSubjects, teacherSubjectChanges,
 } = require("../home-teaching");
 
 const uuid = "3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b";
@@ -123,6 +123,16 @@ test("help requests: topic, details and target", () => {
   assert.ok(normalizeHelp({ topic: "plan_review", details: "short" }).error);
   assert.ok(normalizeHelp({ topic: "nope", details: "Please look at my plan." }).error);
   assert.ok(normalizeHelp({ topic: "other", details: "Please look at my plan.", target: "teacher" }).error);
+});
+
+test("a parent chooses a teacher's subjects; unticked ones go back to the parent", () => {
+  const before = [{ subject: "Maths", who: "teacher", name: "", teacherId: 7 }, { subject: "Urdu", who: "family", name: "Dada", teacherId: null }, { subject: "Science", who: "teacher", name: "", teacherId: 9 }];
+  const { value } = setTeacherSubjects(before, 7, ["science", "Coding", " coding ", ""]);
+  assert.deepEqual(value.map((row) => [row.subject, row.who, row.teacherId]), [["Maths", "parent", null], ["Urdu", "family", null], ["Science", "teacher", 7], ["Coding", "teacher", 7]]);
+  assert.deepEqual(teacherSubjectChanges(before, value), [{ teacherId: 7, added: ["Science", "Coding"], ended: ["Maths"] }, { teacherId: 9, added: [], ended: ["Science"] }]);
+  assert.deepEqual(teacherSubjectChanges(value, value), []);
+  assert.deepEqual(setTeacherSubjects(null, 7, null).value, []);
+  assert.ok(setTeacherSubjects([], 7, Array.from({ length: 31 }, (_, index) => `S${index}`)).error);
 });
 
 test("report ranges", () => {

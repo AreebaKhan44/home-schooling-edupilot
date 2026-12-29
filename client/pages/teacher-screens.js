@@ -108,7 +108,7 @@ function learnerSummary(learner) {
 function learnerCard(learner) {
   const subjects = learner.mySubjects.length
     ? `<p class="tp-learner-line">${icon("target")}<span><strong>You teach:</strong> ${escapeHtml(learner.mySubjects.join(", "))}</span></p>`
-    : learner.connected ? `<p class="tp-learner-line is-muted">${icon("info")}<span>No subject given to you yet. The family chooses who teaches each subject in Home-school setup.</span></p>` : "";
+    : learner.connected ? `<p class="tp-learner-line is-muted">${icon("info")}<span>No subject given to you yet. The parent chooses your subjects in My teachers.</span></p>` : "";
   const courses = learner.courses.map((course) => `<p class="tp-learner-line">${icon("book-open")}<span>${escapeHtml(course.title)} · ${escapeHtml(course.subject)} · ${escapeHtml(course.grade)}</span>${statusBadge(course.status)}</p>`).join("");
   const family = learner.guardians.length ? `Parent: ${learner.guardians.join(", ")}` : "";
   return `<article class="ep-card tp-learner">

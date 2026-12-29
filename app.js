@@ -835,7 +835,7 @@ const workspaceExtraRoutes = {
 // AI tutor, A56/A79 are Recommendations. Teachers: A05 is My profile, A23 is Classes.
 const mergedExtraRoutes = {
   "Student learning": new Set(["account-profile", "ai-assistant-lab", "ai-learning-center", "tutor-agent-hub", "adaptive-profile", "learning-intelligence"]),
-  "Tutor portal": new Set(["account-profile", "live-classes"]),
+  "Tutor portal": new Set(["account-profile", "live-classes", "tutor-management"]),
 };
 
 // Old routes of merged screens open the screen that replaced them.
@@ -844,6 +844,9 @@ function mergedRoute(route, role) {
   if (["adaptive-profile", "learning-intelligence"].includes(route)) return "recommendation-center";
   if (["teacher", "tutor"].includes(role) && route === "live-classes") return "tutor-scheduling";
   // The parent sets the academic year; teachers see its holidays in Learning week and plan in Learner plans.
+  // Parents choose a connected teacher's subjects in My teachers; teachers see them in My learners.
+  if (route === "tutor-management" && ["teacher", "tutor"].includes(role)) return "tutor-roster";
+  if (route === "tutor-management" && ["parent", "student"].includes(role)) return "my-teachers";
   if (["teacher", "tutor"].includes(role) && route === "academic-year") return "teach-learner-plans";
   return null;
 }
