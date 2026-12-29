@@ -2753,13 +2753,15 @@ app.get("/api/teachers", authenticate, requireRole("parent", "student"), async (
   const me = await pool.query("SELECT personal_profile FROM users WHERE id=$1", [req.user.id]);
   const family = me.rows[0]?.personal_profile || {};
   const context = learnerContext(selected || {}, family);
-  const [rows, connections] = await Promise.all([
+  const [listed, connections] = await Promise.all([
     publishedTeacherRows(req.user.id),
     selected
       ? pool.query("SELECT teacher_id,status FROM educator_connection_requests WHERE learner_id=$1", [selected.id])
       : { rows: [] },
   ]);
   const statusByTeacher = new Map(connections.rows.map((row) => [row.teacher_id, row.status]));
+  // Teachers already connected to this learner are in My teachers, not here.
+  const rows = listed.filter((row) => statusByTeacher.get(row.id) !== "accepted");
   const patterns = searchPatterns(req.query.q);
   const filter = (name) => String(req.query[name] || "").trim().toLowerCase();
   const [subject, grade, board, mode, city, language] = ["subject", "grade", "board", "mode", "city", "language"].map(filter);
@@ -2802,6 +2804,7 @@ app.get("/api/teachers", authenticate, requireRole("parent", "student"), async (
     selectedLearnerId: selected?.id || null,
     sort,
     total: cards.length,
+    connectedHidden: listed.length - rows.length,
     page,
     pageSize,
     teachers: cards.slice((page - 1) * pageSize, page * pageSize),

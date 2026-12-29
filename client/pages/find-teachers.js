@@ -146,8 +146,9 @@ function renderList(data) {
   const results = data.teachers.length
     ? `<div class="ft-grid">${data.teachers.map(renderCard).join("")}</div>`
     : epEmptyState({
-      title: filtered ? "No teachers match these filters" : "No teachers yet",
-      text: filtered ? "Try fewer filters or a different subject." : "Teachers appear here once their account is approved.",
+      title: filtered ? "No teachers match these filters" : data.connectedHidden ? "No other teachers right now" : "No teachers yet",
+      text: filtered ? "Try fewer filters or a different subject."
+        : data.connectedHidden ? "Teachers you are already connected with are in My teachers." : "Teachers appear here once their account is approved.",
       action: filtered ? '<button class="ep-button ep-button-secondary" type="button" data-ft-action="reset">Clear filters</button>' : "",
     });
   const pager = pages > 1 ? `<nav class="ft-pager" aria-label="Pages">
