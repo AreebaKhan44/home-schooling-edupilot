@@ -10,13 +10,13 @@ import {
   api, toast, currentRoute, role, teachShell, hero, messageCard, errorCard, loading, modalFrame, setModal, closeModal, setStatus,
   loadLearners, chosenLearner, learnerPicker, taughtLearners, noTaughtChildren, goalBadge, goalStatusInfo,
   dayKey, todayKey, parseDay, addDays, mondayOf, formatDay, formatTime, formatWhen, minutesText, localInputValue,
-  formObject, busy, subjectField,
+  formObject, busy, subjectField, dateRange, dayOffTag,
 } from "../components/teach-common.js";
 import { registerDownload, downloadButton, block, chart } from "../components/document-download.js";
 
 export const planRoutes = new Set(["teach-plan", "teach-timetable", "teach-learner-plans"]);
 
-const state = { learners: [], learner: null, plans: null, teachers: [], subjects: [], access: "parent", week: null, log: [], goals: [], weekStart: null, error: null };
+const state = { learners: [], learner: null, plans: null, teachers: [], subjects: [], terms: [], daysOff: [], access: "parent", week: null, log: [], goals: [], weekStart: null, error: null };
 let loadToken = 0;
 let suggestion = [];
 let modalGoals = [];
@@ -41,6 +41,7 @@ export async function renderPlanPage(route, { quiet = false } = {}) {
         state.plans = data.plans;
         state.teachers = data.teachers;
         state.subjects = data.subjects || [];
+        state.terms = data.terms || [];
         state.access = data.access || "parent";
       } else {
         await loadWeek();
@@ -248,11 +249,17 @@ function commentsMarkup(plan) {
     <form class="th-reply" data-th-form="plan-comment" data-id="${plan.id}"><textarea name="body" rows="2" maxlength="1500" required placeholder="${isTeacherView() ? "Write to the family" : "Write to the teacher"}" aria-label="Comment"></textarea><button class="ep-button ep-button-primary" type="submit">${icon("send")}Send</button></form></div>`;
 }
 
+const termName = (term) => `${term.title} ${term.yearTitle}`;
+
+// A new plan starts with the current or next term from the child's Academic year, when there is one.
 function planForm(plan = null) {
-  const start = plan?.startDate || todayKey();
-  const end = plan?.endDate || dayKey(addDays(parseDay(start), 90));
+  const term = plan ? null : state.terms[0];
+  const start = plan?.startDate || term?.startDate || todayKey();
+  const end = plan?.endDate || term?.endDate || dayKey(addDays(parseDay(start), 90));
   return modalFrame(plan ? "Edit plan" : "New learning plan", `TEACH · ${state.learner.name.toUpperCase()}`, `<form class="cl-form" data-th-form="${plan ? "plan-edit" : "plan-new"}">
-    <label class="ep-field"><span>Name</span><input name="title" maxlength="120" required value="${escapeHtml(plan?.title || "")}" placeholder="For example: Term 1 2026–27"></label>
+    ${state.terms.length ? `<label class="ep-field"><span>Term</span><select data-th-term-pick><option value="">Choose my own dates</option>${state.terms.map((item) => `<option value="${item.id}" ${item === term ? "selected" : ""}>${escapeHtml(`${termName(item)} · ${dateRange(item.startDate, item.endDate)}`)}</option>`).join("")}</select></label>`
+      : state.access === "parent" ? '<p class="cl-muted">Add your terms in <a href="#academic-year">Academic year</a>, and you can pick one here.</p>' : ""}
+    <label class="ep-field"><span>Name</span><input name="title" maxlength="120" required value="${escapeHtml(plan?.title || (term ? termName(term) : ""))}" placeholder="For example: Term 1 2026–27"></label>
     <div class="cl-form-fields"><label class="ep-field"><span>Term starts</span><input type="date" name="startDate" required value="${start}"></label>
       <label class="ep-field"><span>Term ends</span><input type="date" name="endDate" required value="${end}"></label></div>
     <div class="cl-form-actions"><button class="ep-button ep-button-primary" type="submit">${icon("check")}${plan ? "Save" : "Make plan"}</button></div>
@@ -341,6 +348,7 @@ async function loadWeek() {
     api(`/api/teach/plans?learnerId=${state.learner.id}`),
   ]);
   state.week = week.items;
+  state.daysOff = week.daysOff;
   state.log = log.entries;
   state.goals = plans.plans.filter((plan) => plan.status === "active").flatMap((plan) => plan.goals.map((goal) => ({ ...goal, planTitle: plan.title })));
 }
@@ -424,9 +432,10 @@ function timetableView() {
     ${dueGoals.length ? `<section class="ep-card th-due"><h4 class="th-subhead">${icon("target")}From your plan this week</h4><ul class="th-list">${dueGoals.map((goal) => `<li><span class="th-grow"><strong>${escapeHtml(goal.title)}</strong><small>${escapeHtml(goal.subjectName)} · by ${escapeHtml(formatDay(goal.targetDate))}</small></span>${goalBadge(goal.status)}<button class="ep-button ep-button-secondary" type="button" data-th-goal-lesson="${goal.id}">${icon("plus")}Add to timetable</button></li>`).join("")}</ul></section>` : ""}
     <div class="lw-grid th-week">${days.map((day) => {
       const own = items.filter((item) => itemDay(item) === day).sort((a, b) => String(a.at || "").localeCompare(String(b.at || "")));
-      return `<section class="lw-day ${day === todayKey() ? "is-today" : ""}" data-th-drop="${day}">
+      const off = state.daysOff.find((item) => item.day === day);
+      return `<section class="lw-day ${day === todayKey() ? "is-today" : ""} ${off ? "is-off" : ""}" data-th-drop="${day}">
         <header><span>${escapeHtml(formatDay(day, { weekday: "short" }))}</span><strong>${parseDay(day).getDate()}</strong></header>
-        ${own.length ? own.map(weekItem).join("") : '<p class="lw-free">Free</p>'}
+        ${dayOffTag(off)}${own.length ? own.map(weekItem).join("") : off ? "" : '<p class="lw-free">Free</p>'}
         <button class="th-day-add" type="button" data-th-add-lesson data-day="${day}" aria-label="Add a lesson on ${escapeHtml(formatDay(day, { weekday: "long" }))}">${icon("plus")}</button>
       </section>`;
     }).join("")}</div>`;
@@ -458,6 +467,24 @@ async function fillGoals(learnerId, selected = "") {
   }
 }
 
+// Says when the day chosen in an open lesson form is a holiday or isn't a school day (Academic year).
+// It doesn't stop the parent: a lesson on a day off is their choice.
+async function showDayOff(form) {
+  const box = form?.querySelector("[data-th-day-off]");
+  if (!box) return;
+  const day = String(form.elements.day?.value || form.elements.when?.value || "").slice(0, 10);
+  const learnerId = form.dataset.learner;
+  box.dataset.thDayOff = day;
+  const off = day ? await api(`/api/teach/day-off?learnerId=${learnerId}&day=${day}`).then((result) => result.off).catch(() => null) : null;
+  if (!box.isConnected || box.dataset.thDayOff !== day) return;
+  box.hidden = !off;
+  box.innerHTML = off ? `${icon("triangle-alert")}<span>${escapeHtml(offWarning(day, off))} You can still save it.</span>` : "";
+}
+const offWarning = (day, off) => (off.kind === "holiday"
+  ? `${formatDay(day, { weekday: "long", day: "numeric", month: "short" })} is a holiday: ${off.title}.`
+  : `${formatDay(day, { weekday: "long", day: "numeric", month: "short" })} is not a school day.`);
+const dayOffBox = '<p class="ay-warning" data-th-day-off="" role="status" hidden></p>';
+
 export function quickLessonModal({ learner, day = todayKey(), goal = null }) {
   const time = "09:00";
   setModal(modalFrame("Add a lesson", `TEACH · ${learner.name.toUpperCase()}`, `<form class="cl-form" data-th-form="quick-lesson" data-learner="${learner.id}">
@@ -467,11 +494,13 @@ export function quickLessonModal({ learner, day = todayKey(), goal = null }) {
     <div class="cl-form-fields"><label class="ep-field"><span>Day</span><input type="date" name="day" required value="${day}"></label>
       <label class="ep-field"><span>Time</span><input type="time" name="time" required value="${time}"></label>
       <label class="ep-field cl-number"><span>Minutes</span><input type="number" name="minutes" min="5" max="240" required value="40"></label></div>
+    ${dayOffBox}
     <label class="ep-field"><span>Notes for you (optional)</span><textarea name="notes" rows="2" maxlength="3000" placeholder="What you'll use or do"></textarea></label>
     <p class="cl-muted">It's saved as a lesson plan, so you can add steps and homework later in Lesson plans.</p>
     <div class="cl-form-actions"><button class="ep-button ep-button-primary" type="submit">${icon("plus")}Add lesson</button></div>
   </form>`));
   void fillGoals(learner.id, goal?.id || "");
+  void showDayOff(document.querySelector('[data-th-form="quick-lesson"]'));
 }
 
 export function lessonDoneModal({ learnerId, lesson }) {
@@ -498,8 +527,9 @@ export function logActivityModal({ learner, day = todayKey() }) {
 }
 
 function moveModal(lesson) {
-  setModal(modalFrame("Move lesson", lesson.title.toUpperCase(), `<form class="cl-form" data-th-form="lesson-move" data-lesson="${lesson.id}">
+  setModal(modalFrame("Move lesson", lesson.title.toUpperCase(), `<form class="cl-form" data-th-form="lesson-move" data-lesson="${lesson.id}" data-learner="${state.learner.id}">
     <label class="ep-field"><span>New day and time</span><input type="datetime-local" name="when" required value="${localInputValue(lesson.at)}"></label>
+    ${dayOffBox}
     <div class="cl-form-actions"><button class="ep-button ep-button-primary" type="submit">${icon("calendar")}Move</button></div>
   </form>`));
 }
@@ -609,9 +639,23 @@ document.addEventListener("click", async (event) => {
   }
 });
 
+// The Add lesson window also opens from Today, so this one isn't limited to the plan screens.
+document.addEventListener("change", (event) => {
+  if (event.target.matches('[data-th-form="quick-lesson"] [name=day],[data-th-form="lesson-move"] [name=when]')) void showDayOff(event.target.form);
+});
+
 document.addEventListener("change", async (event) => {
   const target = event.target;
   if (!planRoutes.has(currentRoute())) return;
+  if (target.matches("[data-th-term-pick]")) {
+    const term = state.terms.find((item) => item.id === target.value);
+    if (!term) return;
+    const { title, startDate, endDate } = target.form.elements;
+    if (!title.value || state.terms.some((item) => termName(item) === title.value)) title.value = termName(term);
+    startDate.value = term.startDate;
+    endDate.value = term.endDate;
+    return;
+  }
   if (target.matches("[data-th-plan-pick]")) {
     sessionStorage.setItem("edupilotTeachPlan", target.value);
     return refresh();
@@ -654,6 +698,8 @@ document.addEventListener("drop", async (event) => {
   const old = new Date(lesson.at);
   const when = parseDay(day.dataset.thDrop);
   when.setHours(old.getHours(), old.getMinutes(), 0, 0);
+  const off = state.daysOff.find((item) => item.day === day.dataset.thDrop);
+  if (off && !window.confirm(`${offWarning(off.day, off)} Move the lesson there anyway?`)) return;
   try {
     await moveLesson(lesson.id, when);
     refresh();

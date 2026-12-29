@@ -172,6 +172,28 @@ export function localInputValue(iso) {
   return `${dayKey(date)}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+// "21 Dec 2026 – 1 Jan 2027", or one date when both are the same.
+export function dateRange(start, end) {
+  if (start === end) return formatDay(start, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+  return `${formatDay(start, start.slice(0, 4) === end.slice(0, 4) ? { day: "numeric", month: "short" } : undefined)} – ${formatDay(end)}`;
+}
+export const daysAway = (days) => (days === 1 ? "tomorrow" : `in ${days} days`);
+
+/* ---------- days off (Academic year) ---------- */
+
+// The name of a holiday, or "No school", at the top of a timetable day. `off` is one entry of daysOff.
+export function dayOffTag(off) {
+  if (!off) return "";
+  return `<p class="ay-off ${off.kind === "holiday" ? "is-holiday" : ""}">${off.kind === "holiday" ? `${icon("calendar")}${escapeHtml(off.title)}` : "No school"}</p>`;
+}
+
+// "Term 1" and the next holiday, for the child's Learning week. View only.
+export function schoolYearStrip(year) {
+  if (!year || (!year.term && !year.holiday)) return "";
+  const part = (label, iconName, item) => (item ? `<span class="ay-strip-item">${icon(iconName)}<span><small>${label} · ${item.now ? "now" : daysAway(item.inDays)}</small><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(dateRange(item.startDate, item.endDate))}</small></span></span>` : "");
+  return `<section class="ep-card ay-strip" aria-label="School year">${part(year.term?.now ? "Term" : "Next term", "book-open", year.term)}${part(year.holiday?.now ? "Holiday" : "Next holiday", "calendar", year.holiday)}</section>`;
+}
+
 // Subject names for a child: their chosen subjects, plus any extra names already used.
 export function subjectOptions(learner, extra = []) {
   return [...new Set([...(learner?.subjects || []), ...extra].filter(Boolean))];

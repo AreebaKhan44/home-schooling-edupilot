@@ -12,6 +12,7 @@ import {
   chapterBadge, chapterStatusInfo, chapterStatusOrder, objectiveBadge, lessonTypeLabel, planBadge,
   dayKey, weekStart, parseDay, addDays, formatWhen, formatDay, openChapter, openSubject, openPlan, openPlanEditor, errorCard,
 } from "../components/learning-common.js";
+import { dayOffTag, schoolYearStrip } from "../components/teach-common.js";
 import { addMaterialFor } from "./materials.js";
 import { registerDownload, downloadButton, block, chart, tally } from "../components/document-download.js";
 
@@ -143,13 +144,14 @@ function renderWeek(data, learners, learnerId) {
       ${role() !== "student" ? `<div class="lw-actions"><button class="ep-button ep-button-primary" type="button" data-lw-plan>${icon("plus")}Plan a lesson</button></div>` : ""}
     </section>
     ${missed ? epNotice(`${missed} lesson${missed === 1 ? "" : "s"} need${missed === 1 ? "s" : ""} rescheduling`, "These lessons weren't marked as taught. The teacher has been told.", { iconName: "triangle-alert", tone: "orange" }) : ""}
-    ${thisWeek ? todayCards(sorted) : ""}
+    ${thisWeek ? schoolYearStrip(data.schoolYear) + todayCards(sorted) : ""}
     <div class="lw-grid">${days.map((day) => {
       const key = dayKey(day);
       const own = sorted.filter((item) => itemDay(item) === key);
-      return `<section class="lw-day ${key === today ? "is-today" : ""}" aria-label="${escapeHtml(formatDay(day, { weekday: "long", day: "numeric", month: "long" }))}">
+      const off = data.daysOff.find((item) => item.day === key);
+      return `<section class="lw-day ${key === today ? "is-today" : ""} ${off ? "is-off" : ""}" aria-label="${escapeHtml(formatDay(day, { weekday: "long", day: "numeric", month: "long" }))}">
         <header><span>${escapeHtml(formatDay(day, { weekday: "short" }))}</span><strong>${day.getDate()}</strong></header>
-        ${own.length ? own.map(weekItem).join("") : '<p class="lw-free">Free</p>'}
+        ${dayOffTag(off)}${own.length ? own.map(weekItem).join("") : off ? "" : '<p class="lw-free">Free</p>'}
       </section>`;
     }).join("")}</div>
     ${data.undated?.length ? `<section class="lw-undated"><h2 class="lw-heading">${icon("calendar")}No date yet</h2>
@@ -588,9 +590,11 @@ export async function renderLearningPage(route, options = {}) {
 }
 
 export function handleLearningRealtime(message) {
-  if (!["lesson-plans-updated", "learning-progress-updated", "materials-updated"].includes(message.type)) return;
+  if (!["lesson-plans-updated", "learning-progress-updated", "materials-updated", "teach-updated"].includes(message.type)) return;
   const route = currentRoute();
   if (!learningRoutes.has(route)) return;
+  // Holidays and terms (Academic year) show in the week only.
+  if (message.type === "teach-updated" && route !== "learning-week") return;
   if (message.type === "materials-updated" && route !== "learn-chapter") return;
   if (route === "learn-chapter" && state.chapterTab === "practice") return;
   void renderLearningPage(route, { quiet: true });

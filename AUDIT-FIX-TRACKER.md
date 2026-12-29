@@ -108,6 +108,7 @@ Built in `academy-courses.js` (pure logic, tests in `tests/academy-courses.test.
 - [x] Assignments & homework and Exams & report cards also accept **connected learners** for a subject the teacher teaches, without needing a course
 
 ## Phase 6: Replace the generic submission forms with real features (issues 29-35)
+Tracked step by step in [SIX-SCREENS-TRACKER.md](SIX-SCREENS-TRACKER.md).
 Old submissions on these screens stay readable and deletable in an "Archived submissions" panel.
 - [ ] **Academic year (Parent, A66):** per child: year start and end, terms with dates, holidays and breaks, school days per week. It feeds Learning plan term dates, the Timetable (no lessons on holidays) and Attendance (holidays aren't counted as absent)
 - [ ] **Rewards & milestones (Parent, A72):** the parent sets milestones linked to real progress (goals achieved, attendance streak, work checked, lessons done) and a family reward for each. The child sees progress in Student → Rewards; the parent marks the reward as given. The student reward requests already in Monitoring move here

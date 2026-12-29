@@ -19,6 +19,8 @@ const {
 } = require("./home-teaching");
 const { markPractice, practiceForLearner } = require("./curriculum-learning");
 const { subjectKey: librarySubjectKey } = require("./curriculum-library");
+const { dayOff, daysOffBetween } = require("./academic-year");
+const { loadCalendar, todayInPakistan } = require("./academic-year-routes");
 
 const homeTeachingSchemaSql = `
   CREATE TABLE IF NOT EXISTS home_school_profiles (
@@ -710,9 +712,12 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
       `SELECT * FROM home_learning_plans WHERE learner_id=$1 AND ($2::boolean OR $3=ANY(shared_with) OR created_by=$3) ORDER BY status,start_date DESC`,
       [context.learner.id, everyPlan, req.user.id],
     )).rows;
+    // Terms from the child's Academic year that haven't ended: a new plan can take its dates from one.
+    const [calendar, today] = await Promise.all([loadCalendar(pool, context.learner.id), todayInPakistan(pool)]);
     noStore(res);
     res.json({
       learner: context.learner, access: context.access,
+      terms: calendar.years.flatMap((year) => year.terms.map((term) => ({ ...term, yearTitle: year.title }))).filter((term) => term.endDate >= today),
       plans: await plansView(plans, { access: context.access, userId: req.user.id }),
       subjects: subjectList(context),
       teachers: context.access === "parent" ? (await connectedTeachers([context.learner.id])).map(({ id, name }) => ({ id, name })) : [],
@@ -1639,7 +1644,8 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
 
   // One register for a linked child: lessons (attendance marked by the teacher or parent), live classes
   // (present when the child joined), and activities from the Teach log. Works for every linked child.
-  async function attendanceSessions(learnerId, start, end) {
+  // An absence on a holiday or a day that isn't a school day (Academic year) becomes "day_off".
+  async function attendanceSessions(learnerId, start, end, calendar) {
     const [lessons, live, logs, notes] = await Promise.all([
       pool.query(
         `SELECT p.id,p.title,p.status,p.scheduled_at,COALESCE(p.duration_minutes,0) duration_minutes,p.author_id,p.author_role,p.live_class_id,l.attendance,u.name author_name,
@@ -1709,6 +1715,10 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
         status: row.status === "done" ? "present" : "skipped", reason: "",
       });
     }
+    for (const item of sessions.filter((entry) => entry.status === "absent")) {
+      const off = dayOff(calendar, item.day);
+      if (off) Object.assign(item, { status: "day_off", reason: off.title });
+    }
     return sessions.sort((a, b) => a.day.localeCompare(b.day) || String(a.at || "").localeCompare(String(b.at || "")));
   }
 
@@ -1724,8 +1734,8 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
       bySubject.set(item.subjectName, row);
     }
     return {
-      present, absent, excused: count("excused"), notMarked: count("not_marked"), notHeld: count("not_held"), skipped: count("skipped"), upcoming: count("upcoming"),
-      // Excused absences don't lower the rate.
+      present, absent, excused: count("excused"), notMarked: count("not_marked"), notHeld: count("not_held"), skipped: count("skipped"), upcoming: count("upcoming"), dayOff: count("day_off"),
+      // Excused absences and days off don't lower the rate.
       rate: present + absent ? Math.round((present / (present + absent)) * 100) : null,
       learningDays: new Set(sessions.filter((item) => item.status === "present").map((item) => item.day)).size,
       minutes: sessions.reduce((sum, item) => sum + item.minutes, 0),
@@ -1740,9 +1750,10 @@ function registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audi
     const end = dayValue(String(req.query.end || ""));
     if (!start || !end || end < start) return bad(res, "Choose the dates.");
     if (daysBetween(start, end) > 400) return bad(res, "Choose up to about 13 months.");
-    const sessions = await attendanceSessions(learner.id, start, end);
+    const calendar = await loadCalendar(pool, learner.id);
+    const sessions = await attendanceSessions(learner.id, start, end, calendar);
     noStore(res);
-    res.json({ learner, start, end, sessions, summary: attendanceSummary(sessions) });
+    res.json({ learner, start, end, sessions, summary: attendanceSummary(sessions), daysOff: daysOffBetween(calendar, start, end) });
   });
 
   async function absentSession(learnerId, kind, refId) {

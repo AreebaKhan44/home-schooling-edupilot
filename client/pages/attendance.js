@@ -6,7 +6,7 @@ import { epBadge, epEmptyState, epStat } from "../components/ui-kit.js";
 import {
   api, toast, currentRoute, role, teachShell, hero, messageCard, errorCard, loading, modalFrame, setModal, closeModal, setStatus,
   loadLearners, chosenLearner, chooseLearner, learnerPicker, dayKey, todayKey, parseDay, addDays, mondayOf, formatDay, formatTime,
-  minutesText, busy,
+  minutesText, busy, dayOffTag,
 } from "../components/teach-common.js";
 import { registerDownload, downloadButton, block, chart } from "../components/document-download.js";
 
@@ -21,6 +21,7 @@ const statusInfo = {
   present: ["Present", "green", "circle-check"],
   absent: ["Absent", "red", "close"],
   excused: ["Excused", "purple", "info"],
+  day_off: ["Day off", "teal", "calendar"],
   not_marked: ["Not marked", "slate", "circle-dot"],
   not_held: ["Didn't take place", "slate", ""],
   skipped: ["Skipped", "orange", ""],
@@ -100,7 +101,7 @@ function sessionCard(item) {
 function timetableView() {
   const { start, end } = range();
   const days = Array.from({ length: 7 }, (_, index) => dayKey(addDays(parseDay(start), index)));
-  const { sessions, summary } = state.data;
+  const { sessions, summary, daysOff } = state.data;
   const scheduled = sessions.filter((item) => item.kind !== "activity");
   return `<section class="ep-card lw-head">
       <div class="lw-range">
@@ -113,15 +114,16 @@ function timetableView() {
     </section>
     <div class="lw-grid th-week">${days.map((day) => {
       const own = sessions.filter((item) => item.day === day);
-      return `<section class="lw-day ${day === todayKey() ? "is-today" : ""}">
+      const off = daysOff.find((item) => item.day === day);
+      return `<section class="lw-day ${day === todayKey() ? "is-today" : ""} ${off ? "is-off" : ""}">
         <header><span>${escapeHtml(formatDay(day, { weekday: "short" }))}</span><strong>${parseDay(day).getDate()}</strong></header>
-        ${own.length ? own.map(sessionCard).join("") : '<p class="lw-free">Free</p>'}
+        ${dayOffTag(off)}${own.length ? own.map(sessionCard).join("") : off ? "" : '<p class="lw-free">Free</p>'}
       </section>`;
     }).join("")}</div>
     <p class="cl-muted th-note">${icon("info")}To add or move home lessons, use <a href="#teach-timetable">Teach → Timetable</a>. Teachers' lessons and live classes are set by the teacher.</p>`;
 }
 
-function monthGrid(sessions, month) {
+function monthGrid(sessions, month, daysOff) {
   const [year, number] = month.split("-").map(Number);
   const first = new Date(year, number - 1, 1);
   const lead = (first.getDay() + 6) % 7;
@@ -133,8 +135,9 @@ function monthGrid(sessions, month) {
       if (!day) return '<span class="at-day is-blank"></span>';
       const own = sessions.filter((item) => item.day === day);
       const marks = ["present", "absent", "excused"].map((status) => [status, own.filter((item) => item.status === status).length]).filter(([, value]) => value);
-      const label = marks.map(([status, value]) => `${value} ${statusInfo[status][0].toLowerCase()}`).join(", ") || "nothing recorded";
-      return `<span class="at-day ${day === todayKey() ? "is-today" : ""}" role="cell" title="${escapeHtml(formatDay(day))}: ${label}" aria-label="${escapeHtml(formatDay(day))}: ${label}">
+      const off = daysOff.find((item) => item.day === day);
+      const label = [off?.title, marks.map(([status, value]) => `${value} ${statusInfo[status][0].toLowerCase()}`).join(", ") || (off ? "" : "nothing recorded")].filter(Boolean).join(", ");
+      return `<span class="at-day ${day === todayKey() ? "is-today" : ""} ${off ? `is-off ${off.kind === "holiday" ? "is-holiday" : ""}` : ""}" role="cell" title="${escapeHtml(`${formatDay(day)}: ${label}`)}" aria-label="${escapeHtml(`${formatDay(day)}: ${label}`)}">
         <b>${parseDay(day).getDate()}</b><span class="at-dots">${marks.map(([status, value]) => `<i class="at-dot is-${status}">${value > 1 ? value : ""}</i>`).join("")}</span></span>`;
     }).join("")}
   </div>`;
@@ -158,7 +161,7 @@ function registerRow(item) {
 function attendanceView() {
   const month = state.month || todayKey().slice(0, 7);
   const [year, number] = month.split("-").map(Number);
-  const { sessions, summary } = state.data;
+  const { sessions, summary, daysOff } = state.data;
   const past = sessions.filter((item) => item.status !== "upcoming");
   const monthName = new Date(year, number - 1, 1).toLocaleDateString("en-GB", { month: "long", year: "numeric" });
   return `<section class="ep-card lw-head th-no-print">
@@ -180,17 +183,17 @@ function attendanceView() {
       ${epStat({ value: String(summary.excused), label: "Excused", iconName: "info", tone: "purple" })}
     </div>
     <div class="at-grid">
-      <section class="ep-card at-card"><h4 class="th-subhead">${icon("calendar")}By day</h4>${monthGrid(sessions, month)}
-        <p class="at-legend"><span><i class="at-dot is-present"></i>Present</span><span><i class="at-dot is-absent"></i>Absent</span><span><i class="at-dot is-excused"></i>Excused</span></p></section>
+      <section class="ep-card at-card"><h4 class="th-subhead">${icon("calendar")}By day</h4>${monthGrid(sessions, month, daysOff)}
+        <p class="at-legend"><span><i class="at-dot is-present"></i>Present</span><span><i class="at-dot is-absent"></i>Absent</span><span><i class="at-dot is-excused"></i>Excused</span>${daysOff.length ? '<span><i class="at-swatch"></i>Holiday</span><span><i class="at-swatch is-rest"></i>Not a school day</span>' : ""}</p></section>
       <section class="ep-card at-card"><h4 class="th-subhead">${icon("book-open")}By subject</h4>
         ${summary.bySubject.length ? `<ul class="th-bars">${summary.bySubject.map((row) => `<li><span>${escapeHtml(row.subject)}</span><span class="th-bar"><i style="width:${Math.max(4, Math.round((row.present / row.total) * 100))}%"></i></span><strong>${row.present}/${row.total}</strong></li>`).join("")}</ul>` : '<p class="cl-muted">Nothing recorded this month yet.</p>'}
-        <p class="cl-muted th-note">${minutesText(summary.minutes)} learning on ${summary.learningDays} day${summary.learningDays === 1 ? "" : "s"}${summary.notMarked ? ` · ${summary.notMarked} not marked yet` : ""}${summary.notHeld ? ` · ${summary.notHeld} didn't take place` : ""}</p></section>
+        <p class="cl-muted th-note">${minutesText(summary.minutes)} learning on ${summary.learningDays} day${summary.learningDays === 1 ? "" : "s"}${summary.notMarked ? ` · ${summary.notMarked} not marked yet` : ""}${summary.notHeld ? ` · ${summary.notHeld} didn't take place` : ""}${summary.dayOff ? ` · ${summary.dayOff} on days off, not counted as absent` : ""}</p></section>
     </div>
     <section class="ep-card at-card"><h4 class="th-subhead">${icon("clipboard-check")}Register</h4>
       ${past.length ? `<div class="at-table-wrap"><table class="at-table"><thead><tr><th>Date</th><th>Session</th><th>With</th><th>Attendance</th><th class="th-no-print"><span class="sr-only">Actions</span></th></tr></thead>
         <tbody>${[...past].reverse().map(registerRow).join("")}</tbody></table></div>`
         : epEmptyState({ title: "Nothing recorded this month", text: "Lessons and live classes appear here once they have taken place." })}
-      <p class="cl-muted at-foot">Excused absences don't lower the attendance rate. This register comes from the family's and teachers' own records; it is not an official school register.</p>
+      <p class="cl-muted at-foot">Excused absences and days off don't lower the attendance rate. Set holidays in <a href="#academic-year">Academic year</a>. This register comes from the family's and teachers' own records; it is not an official school register.</p>
     </section>`;
 }
 
@@ -221,7 +224,7 @@ registerDownload("attendance", () => {
       ...block.section("Register", block.table(["Date", "Time", "Session", "Type", "Subject", "With", "Attendance", "Minutes", "Reason"], sessions.filter((item) => item.status !== "upcoming").map((item) => [
         item.day, formatTime(item.at), item.title, kindInfo[item.kind][0], item.subjectName || "", item.with || "", statusInfo[item.status]?.[0] || item.status, item.minutes || "", item.reason || ""]), { primary: true })),
     ],
-    footer: "Excused absences don't lower the attendance rate. This register comes from the family's and teachers' own records; it is not an official school register.",
+    footer: "Excused absences and days off don't lower the attendance rate. This register comes from the family's and teachers' own records; it is not an official school register.",
   };
 });
 

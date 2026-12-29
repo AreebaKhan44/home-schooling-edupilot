@@ -44,6 +44,7 @@ import { materialRoutes, renderMaterialsPage, handleMaterialsRealtime } from "./
 import { teachRoutes, legacyTeachRoutes, renderTeachPage, handleTeachRealtime } from "./client/pages/teach.js";
 import { studentPermissions } from "./client/components/teach-common.js";
 import { attendanceRoutes, renderAttendancePage, handleAttendanceRealtime } from "./client/pages/attendance.js";
+import { academicYearRoutes, renderAcademicYearPage, handleAcademicYearRealtime } from "./client/pages/academic-year.js";
 import { enhancePublicPage } from "./client/components/public-motion.js";
 
 // Hidden from a child whose parent turned the AI tutor off.
@@ -328,6 +329,10 @@ function connectRealtime() {
         if (message.type === "teach-updated" || message.type === "schoolwork-updated") {
           handleTeachRealtime(message);
           handleAttendanceRealtime(message);
+          if (message.type === "teach-updated") {
+            handleAcademicYearRealtime(message);
+            handleLearningRealtime(message);
+          }
           // My subjects lists the exams the parent records (Exam pathways).
           if (message.type === "teach-updated" && learningRoute === "my-subjects" && currentApiUser()?.role === "student") void renderMySubjectsPage();
           if (message.type === "teach-updated") return;
@@ -442,7 +447,7 @@ function connectRealtime() {
         if (message.type === "home-family-record-updated"
             && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)) {
           const route = window.location.hash.slice(1);
-          if (familyCollaborationRoutes[route]) void renderFamilyCollaborationPage(route);
+          if (familyCollaborationRoutes[route] && !(academicYearRoutes.has(route) && currentApiUser()?.role === "parent")) void renderFamilyCollaborationPage(route);
           if (route === "family-insights" && currentApiUser()?.role === "parent") void renderFamilyInsightsService();
           return;
         }
@@ -571,7 +576,7 @@ function connectRealtime() {
         if (message.type === "academy-curriculum-catalog-updated"
             && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)) {
           if (learningRoute === "curriculum-catalog") void renderAcademyOperationsPage(learningRoute);
-          if (learningRoute === "academic-year") void renderFamilyCollaborationPage(learningRoute);
+          if (learningRoute === "academic-year" && currentApiUser()?.role !== "parent") void renderFamilyCollaborationPage(learningRoute);
           return;
         }
         if (["learning-progress-updated", "learning-attempt-updated"].includes(message.type)
@@ -819,7 +824,7 @@ const workspaceScreenAreas = {
 const workspaceExtraRoutes = {
   "Student learning": ["assignments-hub", "exams-reports", "family-rewards", "development-library", "recommendation-center", "assessment-intelligence", "experiential-studio", "learning-systems", "analytics-studio", "family-insights", "competition-center"],
   "Parent portal": [],
-  "Tutor portal": ["educator-studio", "assessment-studio", "family-records", "academic-year", "learning-materials", "timetable-attendance", "assignments-hub", "exams-reports", "tutor-management", "tutor-agent-hub", "assessment-intelligence", "experiential-studio", "analytics-studio"],
+  "Tutor portal": ["educator-studio", "assessment-studio", "family-records", "learning-materials", "timetable-attendance", "assignments-hub", "exams-reports", "tutor-management", "tutor-agent-hub", "assessment-intelligence", "experiential-studio", "analytics-studio"],
   "Content operations": ["assessment-blueprint", "academic-studio", "assessment-studio", "academic-year", "learning-materials", "assignments-hub", "exams-reports", "tutor-management", "assessment-intelligence"],
   "Academy operations": ["content-ingestion", "academic-studio", "assessment-studio", "gamification-admin", "analytics-overview", "academic-year", "assignments-hub", "exams-reports", "tutor-management", "assessment-intelligence", "competition-center", "analytics-studio", "interoperability-hub"],
   "Finance operations": ["invoices", "analytics-overview"],
@@ -838,6 +843,8 @@ function mergedRoute(route, role) {
   if (role === "student" && ["ai-assistant-lab", "ai-learning-center", "tutor-agent-hub"].includes(route)) return "tutor";
   if (["adaptive-profile", "learning-intelligence"].includes(route)) return "recommendation-center";
   if (["teacher", "tutor"].includes(role) && route === "live-classes") return "tutor-scheduling";
+  // The parent sets the academic year; teachers see its holidays in Learning week and plan in Learner plans.
+  if (["teacher", "tutor"].includes(role) && route === "academic-year") return "teach-learner-plans";
   return null;
 }
 
@@ -915,7 +922,7 @@ const screenCatalog = [
   ["A63", "System operations", "Platform governance controls", "platform-controls", "System admin"],
   ["A64", "System operations", "Interoperability workspace", "interoperability-hub", "System admin and Academy admin"],
   ["A65", "Parent portal", "Family and learner records", "family-records", "Parent"],
-  ["A66", "Parent portal", "Curriculum and academic year", "academic-year", "Parent and Academy admin"],
+  ["A66", "Parent portal", "Academic year", "academic-year", "Parent and Academy admin"],
   ["A67", "Student learning", "Lessons and learning materials", "learning-materials", "Student"],
   ["A68", "Parent portal", "Timetable and attendance", "timetable-attendance", "Parent"],
   ["A69", "Tutor portal", "Assignments and homework", "assignments-hub", "Teacher and Tutor"],
@@ -5517,7 +5524,7 @@ function render() {
     "home-mentor": "Request mentor support",
     "home-exams": "External exam pathways",
     "family-records": "Family and learner records",
-    "academic-year": "Curriculum and academic year",
+    "academic-year": "Academic year",
     "learning-materials": "Teaching materials",
     "timetable-attendance": "Timetable and attendance",
     "homeschool-admin": "Home School administration",
@@ -5600,6 +5607,11 @@ function render() {
   // A68 for parents: real timetable and attendance register (teachers still see the notice page).
   if (attendanceRoutes.has(route) && account?.role === "parent") {
     void renderAttendancePage();
+    return;
+  }
+  // A66 for parents: school year, terms and holidays for each child.
+  if (academicYearRoutes.has(route) && account?.role === "parent") {
+    void renderAcademicYearPage();
     return;
   }
   if (aiServiceRoutes.has(route)) {

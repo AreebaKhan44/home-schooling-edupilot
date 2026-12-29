@@ -204,7 +204,41 @@ span.th-chip-link { cursor: default; }
 .at-table td:last-child { text-align: right; white-space: nowrap; }
 .at-foot { margin: 0; font-size: 13px; }
 
+/* Academic year (A66) and its days off in the timetables */
+.ay-days { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ay-days > span { padding: 5px 12px; border: 1px solid #e1eaf6; border-radius: 999px; background: #f6f8fc; color: #5b6b82; font-size: 13px; font-weight: 600; }
+.ay-days > span.is-on { border-color: #bcd6fb; background: #eaf2ff; color: #1d4fbf; }
+.ay-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.ay-columns .th-list .th-grow { flex-basis: 120px; }
+.ay-actions { display: inline-flex; flex: none; gap: 6px; }
+.ay-past { opacity: .65; }
+.ay-empty-actions { justify-content: center; margin-top: 12px; }
+.ay-earlier { padding: 14px 20px; }
+.ay-earlier summary { color: #153354; font-weight: 700; cursor: pointer; }
+.ay-earlier article { padding: 12px 0; border-top: 1px solid #edf2fa; }
+.ay-earlier h4, .ay-earlier dl, .ay-earlier dd { margin: 0; }
+.ay-earlier dt { margin-top: 8px; color: #4d6a92; font-size: 13px; font-weight: 600; }
+.ay-warning { display: flex; gap: 8px; margin: 0; padding: 10px 12px; border-radius: 12px; background: #fff8ec; color: #8a4b06; font-size: 14px; }
+.ay-warning[hidden] { display: none; }
+.ay-warning .icon { flex: none; width: 18px; height: 18px; color: #d9730d; }
+.lw-day.is-off { background: #f1f5f9; }
+.lw-day.is-off.is-today { background: #eaf2ff; }
+.lw-day p.ay-off { display: flex; align-items: center; justify-content: center; gap: 5px; margin: 0; color: #5b6b82; font-size: 13px; text-align: center; overflow-wrap: anywhere; }
+.lw-day p.ay-off.is-holiday { padding: 6px 8px; border-radius: 10px; background: #d9f3f1; color: #0b5e5a; font-weight: 700; }
+.ay-off .icon { flex: none; width: 14px; height: 14px; }
+.at-day.is-off { background: #eef2f7; }
+.at-day.is-holiday { border-color: #a5dcd8; background: #d9f3f1; }
+.at-swatch { width: 14px; height: 14px; border: 1px solid #a5dcd8; border-radius: 4px; background: #d9f3f1; }
+.at-swatch.is-rest { border-color: #cbd5e1; background: #eef2f7; }
+.ay-strip { display: flex; flex-wrap: wrap; gap: 14px 40px; padding: 14px 20px; }
+.ay-strip-item { display: flex; align-items: center; gap: 10px; }
+.ay-strip-item > .icon { flex: none; width: 24px; height: 24px; color: #2868eb; }
+.ay-strip-item > span { display: grid; gap: 1px; }
+.ay-strip-item strong { color: #153354; }
+.ay-strip-item small { color: #5b6b82; font-size: 13px; }
+
 @media (max-width: 900px) {
+  .ay-columns { grid-template-columns: 1fr; }
   .th-today-grid { grid-template-columns: 1fr; }
   .th-week.lw-grid { grid-template-columns: 1fr; }
   .th-week .lw-day { min-height: 0; }

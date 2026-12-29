@@ -38,6 +38,7 @@ const { registerPortalSearchRoutes } = require("./portal-search");
 const { searchPatterns, matchesSearch, sameSubject } = require("./search-text");
 const { registerHomeTeachingRoutes, setupHomeTeaching, homePermissionAllows } = require("./home-teaching-routes");
 const { registerExamPathwayRoutes, setupExamPathways, startExamPathwayReminders } = require("./exam-pathway-routes");
+const { registerAcademicYearRoutes, setupAcademicYear } = require("./academic-year-routes");
 const {
   setupCommunities, registerCommunityRoutes, loadCommunityChat, communityHeader, listCommunityChats, notifyOfflineMembers,
 } = require("./community-routes");
@@ -12899,6 +12900,7 @@ registerLearningRoutes(app, {
 registerMaterialRoutes(app, { pool, authenticate, requireRole, audit, broadcast, rateLimit, uploadDirectory });
 registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerExamPathwayRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
+registerAcademicYearRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 const { addClassStudents } = registerClassGroupRoutes(app, { pool, authenticate, requireRole, audit, broadcast, communityBroadcast, isLimitedUser, limitedMessage });
 registerChatExtrasRoutes(app, {
   pool, authenticate, requireRole, audit, broadcast, communityBroadcast, chatBroadcast, loadChat, loadChatMessage, chatSendState, chatRateLimited,
@@ -18942,6 +18944,7 @@ async function start() {
   await setupMaterials(pool);
   await setupHomeTeaching(pool);
   await setupExamPathways(pool);
+  await setupAcademicYear(pool);
   await setupCommunities(pool);
   await setupCommunityGroups(pool);
   await setupChatExtras(pool);

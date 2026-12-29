@@ -11,6 +11,8 @@ const {
   lessonPlanContext, parseAiLessonPlan, planForFamily, reportPeriod,
 } = require("./curriculum-learning");
 const { homePermissionAllows } = require("./home-teaching-routes");
+const { daysOffBetween, calendarNow } = require("./academic-year");
+const { loadCalendar, todayInPakistan } = require("./academic-year-routes");
 
 const learningSchemaSql = `
   CREATE TABLE IF NOT EXISTS chapter_content (
@@ -1365,7 +1367,10 @@ function registerLearningRoutes(app, deps) {
     const end = new Date(start.getTime() + 7 * 86400000);
     const startDate = req.query.start;
     const endDate = new Date(end.getTime() + 5 * 3600000).toISOString().slice(0, 10);
-    const [undated, lessons, family, own, homework, live] = await Promise.all([
+    const lastDate = new Date(end.getTime() - 86400000 + 5 * 3600000).toISOString().slice(0, 10);
+    const [calendar, today, undated, lessons, family, own, homework, live] = await Promise.all([
+      loadCalendar(pool, learner.id),
+      todayInPakistan(pool),
       pool.query(
         `SELECT p.*,u.name author_name FROM lesson_plans p JOIN lesson_plan_learners l ON l.plan_id=p.id AND l.learner_id=$1
          LEFT JOIN users u ON u.id=p.author_id WHERE p.status='scheduled' AND p.scheduled_at IS NULL ORDER BY p.updated_at DESC LIMIT 30`,
@@ -1407,6 +1412,9 @@ function registerLearningRoutes(app, deps) {
     res.json({
       learner: { id: learner.id, name: (await learnerAcademic(learner.id))?.name || "" },
       start: startDate,
+      // From the child's Academic year: the week's days off, and the current or next term and holiday.
+      daysOff: daysOffBetween(calendar, startDate, lastDate),
+      schoolYear: calendarNow(calendar, today),
       undated: await planViews(undated.rows, req),
       items: [
         ...plans.map((plan) => ({ kind: "lesson", id: plan.id, title: plan.title, at: plan.scheduledAt, minutes: plan.durationMinutes, status: plan.status, detail: [plan.chapter ? `${plan.chapter.subject.name} · Ch ${plan.chapter.number}` : plan.subjectName, plan.author.name].filter(Boolean).join(" · "), plan })),
