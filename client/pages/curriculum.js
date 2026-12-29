@@ -1,4 +1,4 @@
-// Curriculum library, phase 1: Super Admin library, import and review
+// Curriculum library, phase 1: library, import and review for admins and the Super Admin
 // screens, and the Admin's curriculum settings. Library items start as
 // drafts; only approved items will reach families and teachers.
 import { icon, escapeHtml } from "../utils.js";
@@ -561,9 +561,8 @@ function renderSettings() {
 
 export async function renderCurriculumPage(route, { quiet = false } = {}) {
   const user = currentApiUser();
-  const allowed = route === "curriculum-settings" ? ["admin", "system"] : ["system"];
-  if (!user || !allowed.includes(user.role)) {
-    shell(route, `<section class="ep-card ep-message"><h2>${route === "curriculum-settings" ? "Admins only" : "Super Admin only"}</h2><p>Sign in with the right account to use this screen.</p></section>`);
+  if (!["admin", "system"].includes(user?.role)) {
+    shell(route, `<section class="ep-card ep-message"><h2>Admins only</h2><p>Sign in with the right account to use this screen.</p></section>`);
     return;
   }
   const scroll = window.scrollY;

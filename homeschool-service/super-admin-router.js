@@ -45,15 +45,15 @@ function normalizeLearnerIds(value) {
   return [...new Set(value)];
 }
 
-function createHomeSchoolSuperAdminRouter({ pool, googleCalendar, broadcast, requireSuperAdmin }) {
+function createHomeSchoolSuperAdminRouter({ pool, googleCalendar, broadcast, requireAdmin }) {
   const router = express.Router();
-  router.use(requireSuperAdmin);
+  router.use(requireAdmin);
 
   async function currentHomeSchoolAdmin(user) {
     const email = String(user.email || "").trim().toLowerCase();
     const name = String(user.name || user.email || "EduPilot Super Admin").trim().slice(0, 120);
     if (!email || email.length > 320) {
-      throw Object.assign(new Error("The signed-in Super Admin account needs a valid email address."), { status: 409 });
+      throw Object.assign(new Error("The signed-in admin account needs a valid email address."), { status: 409 });
     }
     const existing = await pool.query(
       "SELECT id FROM homeschool_admins WHERE lower(email)=$1 LIMIT 1",
@@ -80,7 +80,7 @@ function createHomeSchoolSuperAdminRouter({ pool, googleCalendar, broadcast, req
   }
 
   function notify(event) {
-    broadcast({ ...event, systemAdminsOnly: true });
+    broadcast({ ...event, adminsOnly: true });
   }
 
   async function assertActiveLearners(client, learnerIds) {

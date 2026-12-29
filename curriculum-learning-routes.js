@@ -132,8 +132,8 @@ const languageFor = (medium) => (medium === "Urdu" ? "Urdu" : medium === "Sindhi
 function registerLearningRoutes(app, deps) {
   const { pool, authenticate, requireRole, audit, broadcast, requestAiCompletion, storeAiInteraction, rateLimit, canAccessFamilyLearner } = deps;
 
-  const superAdmin = [authenticate, requireRole("system"), (req, res, next) => {
-    if (req.user.role !== "system" || req.user.is_demo) return res.status(403).json({ error: "Only the Super Admin can do this." });
+  const contentEditor = [authenticate, requireRole("admin", "system"), (req, res, next) => {
+    if (req.user.is_demo) return res.status(403).json({ error: "Only admins can do this." });
     next();
   }];
   const aiLimit = rateLimit({
@@ -142,7 +142,7 @@ function registerLearningRoutes(app, deps) {
   });
   const bad = (res, message) => res.status(400).json({ error: message });
   const noStore = (res) => res.set("Cache-Control", "no-store");
-  const libraryChanged = () => broadcast({ type: "curriculum-library-updated", systemAdminsOnly: true });
+  const libraryChanged = () => broadcast({ type: "curriculum-library-updated", adminsOnly: true });
 
   // Asks for a JSON reply and parses it; one more try if the provider is busy or the reply can't be read.
   // Every call made is logged. The prompt never holds a child's name or details.
@@ -204,7 +204,8 @@ function registerLearningRoutes(app, deps) {
     return result.rows[0] || null;
   }
 
-  const isEditor = (req) => req.user.role === "system";
+  // Admins and the Super Admin manage chapter content, and the lesson plans they make are samples.
+  const isEditor = (req) => ["admin", "system"].includes(req.user.role);
 
   async function chapterRow(chapterId, req) {
     if (!isUuid(chapterId)) return null;
@@ -461,7 +462,7 @@ function registerLearningRoutes(app, deps) {
     res.status(201).json({ id: saved.rows[0].id, message: "Note sent for review. It appears in Learn, with your name, once approved." });
   });
 
-  /* ================= Phase 3: content for the Super Admin ================= */
+  /* ================= Phase 3: content for admins and the Super Admin ================= */
 
   async function generateContent(req, chapterId, kind) {
     const row = (await pool.query(`${CHAPTER_SQL} WHERE c.id=$1`, [chapterId])).rows[0];
@@ -486,7 +487,7 @@ function registerLearningRoutes(app, deps) {
     return { id: saved.rows[0].id };
   }
 
-  app.post("/api/curriculum/chapters/:chapterId/content/ai", ...superAdmin, aiLimit, async (req, res) => {
+  app.post("/api/curriculum/chapters/:chapterId/content/ai", ...contentEditor, aiLimit, async (req, res) => {
     const kind = req.body?.kind;
     if (!["learn", "practice"].includes(kind) || !isUuid(req.params.chapterId)) return bad(res, "Choose Learn or Practice.");
     const made = await generateContent(req, req.params.chapterId, kind);
@@ -497,7 +498,7 @@ function registerLearningRoutes(app, deps) {
   });
 
   // Drafts Learn and Practice for approved chapters that have none yet, a few at a time.
-  app.post("/api/curriculum/content/ai-batch", ...superAdmin, aiLimit, async (req, res) => {
+  app.post("/api/curriculum/content/ai-batch", ...contentEditor, aiLimit, async (req, res) => {
     const board = String(req.body?.board || "");
     const grades = (Array.isArray(req.body?.grades) ? req.body.grades : [req.body?.grade]).map(String).filter(Boolean);
     const subjects = (Array.isArray(req.body?.subjects) ? req.body.subjects : []).map(String);
@@ -541,14 +542,14 @@ function registerLearningRoutes(app, deps) {
     place: { board: row.board_short, boardSlug: row.board_slug, grade: gradeLabel(row.grade_code), gradeCode: row.grade_code, subject: row.subject_name, book: row.book_title, medium: row.medium, chapter: `${row.chapter_number}. ${row.chapter_title}` },
   });
 
-  app.get("/api/curriculum/content", ...superAdmin, async (req, res) => {
+  app.get("/api/curriculum/content", ...contentEditor, async (req, res) => {
     const status = ["draft", "approved", "rejected"].includes(req.query.status) ? req.query.status : "draft";
     const result = await pool.query(`${contentContextSql} WHERE x.status=$1 ORDER BY x.updated_at DESC LIMIT 200`, [status]);
     noStore(res);
     res.json({ items: result.rows.map(contentJson) });
   });
 
-  app.get("/api/curriculum/chapters/:chapterId/content", ...superAdmin, async (req, res) => {
+  app.get("/api/curriculum/chapters/:chapterId/content", ...contentEditor, async (req, res) => {
     if (!isUuid(req.params.chapterId)) return bad(res, "Choose a chapter.");
     const [chapter, result, objectives] = await Promise.all([
       pool.query(`${CHAPTER_SQL} WHERE c.id=$1`, [req.params.chapterId]),
@@ -560,7 +561,7 @@ function registerLearningRoutes(app, deps) {
     res.json({ chapter: chapterSummary(chapter.rows[0]), items: result.rows.map(contentJson), objectives: objectives.rows });
   });
 
-  app.post("/api/curriculum/chapters/:chapterId/content", ...superAdmin, async (req, res) => {
+  app.post("/api/curriculum/chapters/:chapterId/content", ...contentEditor, async (req, res) => {
     const kind = req.body?.kind;
     if (!isUuid(req.params.chapterId) || !["learn", "practice"].includes(kind)) return bad(res, "Choose Learn or Practice.");
     const objectiveIds = (await pool.query("SELECT id FROM curriculum_objectives WHERE chapter_id=$1", [req.params.chapterId])).rows.map((row) => row.id);
@@ -576,7 +577,7 @@ function registerLearningRoutes(app, deps) {
     res.status(201).json({ id: saved.rows[0].id, message: "Saved as a draft." });
   });
 
-  app.patch("/api/curriculum/content/:id", ...superAdmin, async (req, res) => {
+  app.patch("/api/curriculum/content/:id", ...contentEditor, async (req, res) => {
     if (!isUuid(req.params.id)) return bad(res, "Choose an item.");
     const item = (await pool.query("SELECT id,chapter_id,kind,author_id FROM chapter_content WHERE id=$1", [req.params.id])).rows[0];
     if (!item) return res.status(404).json({ error: "Item not found." });
@@ -616,7 +617,7 @@ function registerLearningRoutes(app, deps) {
     res.json({ message: status === "approved" ? "Approved. Learners can see it now." : status === "rejected" ? "Rejected." : "Saved." });
   });
 
-  app.delete("/api/curriculum/content/:id", ...superAdmin, async (req, res) => {
+  app.delete("/api/curriculum/content/:id", ...contentEditor, async (req, res) => {
     if (!isUuid(req.params.id)) return bad(res, "Choose an item.");
     const result = await pool.query("DELETE FROM chapter_content WHERE id=$1 RETURNING kind", [req.params.id]);
     if (!result.rowCount) return res.status(404).json({ error: "Item not found." });
@@ -768,7 +769,7 @@ function registerLearningRoutes(app, deps) {
     };
   };
 
-  const planAuthors = ["teacher", "tutor", "parent", "student", "system"];
+  const planAuthors = ["teacher", "tutor", "parent", "student", "admin", "system"];
 
   // A parent can turn off "Child can create lesson plans" (Home-school setup, Permissions).
   const canCreatePlans = async (req) => planAuthors.includes(req.user.role)
@@ -806,7 +807,7 @@ function registerLearningRoutes(app, deps) {
       batches: batches.rows.map((row) => ({ id: row.id, name: row.name, learnerIds: row.learner_ids })),
       liveClasses: liveClasses.rows.map((row) => ({ id: row.id, title: row.title, subject: row.subject, scheduledAt: row.scheduled_at })),
       lessonTypes,
-      canMakeSamples: req.user.role === "system",
+      canMakeSamples: isEditor(req),
     });
   });
 
@@ -850,7 +851,7 @@ function registerLearningRoutes(app, deps) {
       });
     }
     let learnerIds = plan.learnerIds;
-    if (req.user.role === "system") {
+    if (isEditor(req)) {
       if (learnerIds.length || plan.batchId || plan.liveClassId) return { error: "Sample plans don't have learners." };
     } else {
       if (plan.batchId) {
@@ -1014,7 +1015,7 @@ function registerLearningRoutes(app, deps) {
 
   // draft: true saves an unfinished plan (it saves itself while someone types). Sample plans are public at once, so they never do.
   app.post("/api/lesson-plans", ...planAuthor, async (req, res) => {
-    const sample = req.user.role === "system";
+    const sample = isEditor(req);
     const draft = req.body?.draft === true && !sample;
     const checked = normalizeLessonPlan(req.body, { draft });
     if (checked.error) return bad(res, checked.error);
@@ -1247,11 +1248,11 @@ function registerLearningRoutes(app, deps) {
       checkContentId: plan.checkContentId,
     };
     // The copy is a new draft: it keeps the lesson, not where the author stopped or the file it was made for.
-    const checked = normalizeLessonPlan({ ...copy, resumeSection: "", materialId: null }, { draft: req.user.role !== "system" });
+    const checked = normalizeLessonPlan({ ...copy, resumeSection: "", materialId: null }, { draft: !isEditor(req) });
     if (checked.error) return { error: checked.error };
     const links = await checkPlanLinks(req, checked.plan, { draft: true });
     if (links.error) return { error: links.error };
-    const sample = req.user.role === "system";
+    const sample = isEditor(req);
     const saved = await pool.query(
       `INSERT INTO lesson_plans(tenant_id,author_id,author_role,is_sample,title,lesson_type,duration_minutes,scheduled_at,chapter_id,topic_id,
          subject_name,objective_ids,details,private_notes,check_content_id,batch_id,live_class_id,ai_drafted,copied_from)
@@ -1641,7 +1642,7 @@ function registerLearningRoutes(app, deps) {
     });
   });
 
-  app.get("/api/progress/content-gaps", ...superAdmin, async (req, res) => {
+  app.get("/api/progress/content-gaps", ...contentEditor, async (req, res) => {
     const rows = (await pool.query(
       `SELECT bd.short_name board,bd.slug,s.grade_code,s.name subject,
               COUNT(DISTINCT c.id)::int chapters,

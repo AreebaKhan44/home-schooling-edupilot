@@ -363,9 +363,9 @@ const bodyKeys = { sort_order: "sortOrder", official_url: "officialUrl", topic_i
 function registerCurriculumRoutes(app, deps) {
   const { pool, authenticate, requireRole, audit, broadcast, requestAiCompletion, storeAiInteraction, fetchStbbCurriculumDrafts, rateLimit } = deps;
 
-  // Only the real Super Admin edits the shared library.
-  const libraryEditor = [authenticate, requireRole("system"), (req, res, next) => {
-    if (req.user.role !== "system" || req.user.is_demo) return res.status(403).json({ error: "Only the Super Admin can change the curriculum library." });
+  // Admins and the Super Admin edit the library, which every academy shares.
+  const libraryEditor = [authenticate, requireRole("admin", "system"), (req, res, next) => {
+    if (req.user.is_demo) return res.status(403).json({ error: "Only admins can change the curriculum library." });
     next();
   }];
   const aiLimit = rateLimit({
@@ -373,7 +373,7 @@ function registerCurriculumRoutes(app, deps) {
     message: { error: "You've used the AI reader many times this hour. Try again later." },
   });
 
-  const changed = () => broadcast({ type: "curriculum-library-updated", systemAdminsOnly: true });
+  const changed = () => broadcast({ type: "curriculum-library-updated", adminsOnly: true });
 
   // One more try when the connection to the AI service drops.
   async function askAi(system, conversation, options) {

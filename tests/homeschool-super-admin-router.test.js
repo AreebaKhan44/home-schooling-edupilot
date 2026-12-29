@@ -40,8 +40,8 @@ function createHarness({ schemaReady = true } = {}) {
     pool,
     googleCalendar,
     broadcast() {},
-    requireSuperAdmin(req, res, next) {
-      if (req.user.role !== "system" || req.user.is_demo) return res.status(403).json({ error: "Super Admin required." });
+    requireAdmin(req, res, next) {
+      if (!["admin", "system"].includes(req.user.role) || req.user.is_demo) return res.status(403).json({ error: "Admin required." });
       return next();
     },
   }));
@@ -58,17 +58,21 @@ function createHarness({ schemaReady = true } = {}) {
   };
 }
 
-test("Home School API denies non-Super-Admin and demo accounts", async (t) => {
+test("Home School API denies non-admin and demo accounts", async (t) => {
   const harness = createHarness();
   t.after(() => new Promise((resolve) => harness.server.close(resolve)));
   const response = await fetch(`${await harness.url}/api/homeschool-admin/status`, {
-    headers: { "x-test-role": "admin" },
+    headers: { "x-test-role": "teacher" },
   });
   assert.equal(response.status, 403);
   const demoResponse = await fetch(`${await harness.url}/api/homeschool-admin/status`, {
     headers: { "x-test-role": "system", "x-test-demo": "true" },
   });
   assert.equal(demoResponse.status, 403);
+  const adminResponse = await fetch(`${await harness.url}/api/homeschool-admin/status`, {
+    headers: { "x-test-role": "admin" },
+  });
+  assert.equal(adminResponse.status, 200);
 });
 
 test("Super Admin can read Google status from the initialized Home School database", async (t) => {

@@ -357,7 +357,7 @@ function connectRealtime() {
           return;
         }
         if (["calendar-updated", "learners-updated", "attendance-updated"].includes(message.type)
-            && currentApiUser()?.role === "system"
+            && ["admin", "system"].includes(currentApiUser()?.role)
             && learningRoute === "homeschool-admin") {
           void renderHomeSchoolAdminPage();
           return;
@@ -937,7 +937,7 @@ const screenCatalog = [
   ["A85", "Student learning", "Project studio", "experiential-studio", "Student, parent, teacher and tutor"],
   ["A86", "Student learning", "Advanced learning analytics", "analytics-studio", "Student, parent, teacher, tutor and admin"],
   ["A87", "Student learning", "Digital twin and learning passport", "learning-systems", "Student, parent, teacher and tutor"],
-  ["A88", "System operations", "Home School calendar and attendance", "homeschool-admin", "Super Admin"],
+  ["A88", "System operations", "Home School calendar and attendance", "homeschool-admin", "Admin and Super Admin"],
 ];
 
 const specScreenByRoute = Object.fromEntries(
@@ -2298,7 +2298,7 @@ function renderPlatformArchitecturePage() {
   const domains = [
     ["Browser application and API", "Node.js 22 · Express · static browser UI · authenticated account and tenant APIs", "Application"],
     ["EduPilot database", "PostgreSQL 16 · account, learning, billing, operation, and audit records", "Provision separately"],
-    ["Home School administration", "Super Admin workspace with its own homeschool_service PostgreSQL database", "Integrated app"],
+    ["Home School administration", "Admin and Super Admin workspace with its own homeschool_service PostgreSQL database", "Integrated app"],
     ["User file submissions", "New file submissions are disabled; previously stored files remain access-controlled", "Disabled"],
     ["Encrypted database backups", "pg_dump custom archives · AES-256-GCM · 30-day local retention · CLI restore", "Operator workflow"],
   ];
@@ -2812,8 +2812,13 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Learning analytics", "chart", "analytics-overview"],
       ["Applicants", "users", "applicants"], ["Teachers", "presentation", "people-teachers"],
       ["Tutors", "book-open", "people-tutors"], ["Parents", "people", "people-parents"],
-      ["Students", "graduation-cap", "people-students"], ["Curriculum settings", "settings", "curriculum-settings"],
-      ["Lesson plans", "presentation", "lesson-plans"], ["Curriculum coverage", "chart", "curriculum-coverage"],
+      ["Students", "graduation-cap", "people-students"],
+      ["Curriculum library", "book-open", "curriculum-library"], ["Curriculum import", "upload", "curriculum-import"],
+      ["Curriculum review", "clipboard-check", "curriculum-review"], ["Curriculum settings", "settings", "curriculum-settings"],
+      ["Chapter content", "sparkles", "curriculum-content"], ["Sample lesson plans", "presentation", "lesson-plans"],
+      ["Curriculum coverage", "chart", "curriculum-coverage"],
+      ["Home School calendar and attendance", "calendar", "homeschool-admin"],
+      ["Homeschool administration", "settings", "school-admin-settings"],
       ["My materials", "folder-open", "materials"], ["Family help requests", "help", "teach-help-admin"],
       ["Community", "megaphone", "messages"],
     ],
@@ -3060,7 +3065,7 @@ async function loadPublicSiteAdmin(force = false) {
   const expectedUserId = currentApiUserId();
   try {
     const data = await edupilotApi.request("/api/admin/public-site");
-    if (currentApiUserId() !== expectedUserId || currentApiUser()?.role !== "system") return;
+    if (currentApiUserId() !== expectedUserId || !["admin", "system"].includes(currentApiUser()?.role)) return;
     publicSiteAdminState.pages = data.pages && typeof data.pages === "object" ? data.pages : {};
     publicSiteAdminState.inquiries = Array.isArray(data.inquiries) ? data.inquiries : [];
     publicSiteAdminState.loadedAt = Date.now();
@@ -3842,12 +3847,12 @@ function renderHomeSchoolAdminContent() {
   </section>`;
   if (state.activeTab === "learners") {
     const rows = state.learners.map((learner) => `<div class="home-school-learner-row"><div><strong>${escapeHtml(learner.displayName)}</strong><small>${escapeHtml(learner.grade || "Grade not set")} · Added ${escapeHtml(new Date(learner.createdAt).toLocaleDateString())}</small></div><span class="status-chip ${learner.active ? "status-complete" : "status-progress"}">${learner.active ? "Active" : "Inactive"}</span><button class="secondary-button" type="button" data-hs-action="toggle-learner" data-learner-id="${escapeHtml(learner.id)}" data-active="${String(!learner.active)}">${learner.active ? "Deactivate" : "Activate"}</button></div>`).join("");
-    return `${tabBar}<div class="sample-banner">${icon("shield")}<span>These actions use the existing Home School database. Existing learners and attendance records are retained; only a Super Admin can access this workspace.</span></div>
+    return `${tabBar}<div class="sample-banner">${icon("shield")}<span>These actions use the existing Home School database. Existing learners and attendance records are retained; only admins can access this workspace.</span></div>
       <section class="panel">${cardHeader("Add a learner")}<form class="mock-form" data-form="home-school-learner"><div class="mock-fields"><label class="mock-field"><span>Learner name</span><input name="displayName" maxlength="120" required></label><label class="mock-field"><span>Grade</span><input name="grade" maxlength="80" placeholder="Optional"></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Add learner</button></div></form></section>
       <section class="panel">${cardHeader("Learner roster", `<span class="status-chip status-complete">${activeLearners.length} active</span>`)}<div class="home-school-learner-list">${rows || '<p class="empty-state">No learners have been added yet.</p>'}</div></section>`;
   }
   if (state.activeTab === "activity") {
-    const activityRows = state.audit.map((item) => `<article class="home-school-audit-row"><div><strong>${escapeHtml(item.action.replaceAll(".", " "))}</strong><small>${escapeHtml(item.adminName || "Super Admin")} · ${escapeHtml(item.targetType)} · ${escapeHtml(item.targetId)}</small></div><time datetime="${escapeHtml(item.createdAt)}">${escapeHtml(new Date(item.createdAt).toLocaleString())}</time>${item.details && Object.keys(item.details).length ? `<details><summary>Details</summary><pre>${escapeHtml(JSON.stringify(item.details, null, 2))}</pre></details>` : ""}</article>`).join("");
+    const activityRows = state.audit.map((item) => `<article class="home-school-audit-row"><div><strong>${escapeHtml(item.action.replaceAll(".", " "))}</strong><small>${escapeHtml(item.adminName || "Admin")} · ${escapeHtml(item.targetType)} · ${escapeHtml(item.targetId)}</small></div><time datetime="${escapeHtml(item.createdAt)}">${escapeHtml(new Date(item.createdAt).toLocaleString())}</time>${item.details && Object.keys(item.details).length ? `<details><summary>Details</summary><pre>${escapeHtml(JSON.stringify(item.details, null, 2))}</pre></details>` : ""}</article>`).join("");
     return `${tabBar}<section class="panel">${cardHeader("Home School activity history", '<span class="subtle-label">LATEST 100 EVENTS</span>')}<div class="home-school-audit-list">${activityRows || '<p class="empty-state">No activity has been recorded yet.</p>'}</div></section>`;
   }
   const monthLabel = state.month.toLocaleDateString(undefined, { month: "long", year: "numeric" });
@@ -3863,9 +3868,9 @@ async function renderHomeSchoolAdminPage() {
   const app = document.querySelector("#app");
   const route = window.location.hash.slice(1);
   const title = "Home School administration";
-  const subtitle = "SUPER ADMIN · SHARED HOME SCHOOL RECORDS";
-  if (currentApiUser()?.role !== "system") {
-    app.innerHTML = renderShell(`<section class="panel home-gate">${icon("lock")}<h2>Super Admin access required</h2><p>Sign in with a Super Admin account to manage the Home School learner roster, calendar and attendance.</p><a class="button button-primary" href="#admin-login">Admin sign in ${icon("arrow")}</a></section>`, title, "RESTRICTED SYSTEM OPERATIONS");
+  const subtitle = `${currentApiUser()?.role === "admin" ? "ADMIN" : "SUPER ADMIN"} · SHARED HOME SCHOOL RECORDS`;
+  if (!["admin", "system"].includes(currentApiUser()?.role)) {
+    app.innerHTML = renderShell(`<section class="panel home-gate">${icon("lock")}<h2>Admin access required</h2><p>Sign in with an admin account to manage the Home School learner roster, calendar and attendance.</p><a class="button button-primary" href="#admin-login">Admin sign in ${icon("arrow")}</a></section>`, title, "RESTRICTED SYSTEM OPERATIONS");
     return;
   }
   app.innerHTML = renderShell(renderLoadingPanel("Loading Home School records…"), title, subtitle);
@@ -5469,7 +5474,7 @@ function render() {
     void renderHomeSchoolAdminPage();
     return;
   }
-  if (route === "timetable-attendance" && account?.role === "system") {
+  if (route === "timetable-attendance" && ["admin", "system"].includes(account?.role)) {
     window.location.hash = "homeschool-admin";
     return;
   }
@@ -5639,7 +5644,7 @@ function render() {
     void renderAdminOperationsPage(route);
     return;
   }
-  if (route === "school-admin-settings" && account?.role === "system") void loadPublicSiteAdmin();
+  if (route === "school-admin-settings" && ["admin", "system"].includes(account?.role)) void loadPublicSiteAdmin();
   const homeOperationsPage = renderHomeOperationsPage(route);
   if (homeOperationsPage) {
     app.innerHTML = renderShell(homeOperationsPage.content, homeOperationsPage.title, homeOperationsPage.subtitle);

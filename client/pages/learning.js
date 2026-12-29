@@ -539,7 +539,7 @@ function renderChapter(data) {
         <p>${chapterBadge(data.status)}${data.progress?.bestPercent != null ? ` <span class="lc-best">Best Practice score ${data.progress.bestPercent}%</span>` : ""}</p></div>
       <div class="lc-hero-actions">
         ${data.canPlan ? `<button class="ep-button ep-button-primary" type="button" data-lc-plan>${icon("plus")}Plan this chapter</button>` : ""}
-        ${role() === "system" ? `<button class="ep-button ep-button-secondary" type="button" data-lc-content>${icon("settings")}Manage content</button>` : ""}
+        ${["admin", "system"].includes(role()) ? `<button class="ep-button ep-button-secondary" type="button" data-lc-content>${icon("settings")}Manage content</button>` : ""}
       </div>
     </section>
     <div class="lc-tabs" role="tablist" aria-label="Chapter">${chapterTabs.map(([key, label, iconName]) => `<button type="button" role="tab" aria-selected="${key === tab}" class="${key === tab ? "is-active" : ""}" data-lc-tab="${key}">${icon(iconName)}${label}${key === "teacher" && data.fromTeacher.length + (data.files?.length || 0) ? `<b>${data.fromTeacher.length + (data.files?.length || 0)}</b>` : ""}</button>`).join("")}</div>

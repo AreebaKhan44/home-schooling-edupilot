@@ -48,7 +48,9 @@ function shell(route, content) {
 }
 
 const isStudent = () => role() === "student";
-const canAuthor = () => ["teacher", "tutor", "parent", "student", "system"].includes(role()) && state.canPlan;
+// Plans made by admins and the Super Admin are samples for teachers and parents to copy.
+const makesSamples = () => ["admin", "system"].includes(role());
+const canAuthor = () => ["teacher", "tutor", "parent", "student", "admin", "system"].includes(role()) && state.canPlan;
 
 function defaultSteps(minutes = 40) {
   const total = Math.max(10, Math.min(240, Number(minutes) || 40));
@@ -203,8 +205,7 @@ registerDownload("lesson-plans", () => {
 
 function tabsFor() {
   if (role() === "student") return [["mine", "My lessons", "presentation"]];
-  if (role() === "admin") return [["academy", "Academy plans", "layers"]];
-  if (role() === "system") return [["samples", "Sample plans", "book-open"], ["academy", "All lesson plans", "layers"]];
+  if (makesSamples()) return [["samples", "Sample plans", "book-open"], ["academy", role() === "admin" ? "Academy plans" : "All lesson plans", "layers"]];
   return [["week", "Week", "calendar"], ["list", "All my plans", "clipboard-list"], ["children", isEducator() ? "Learners' own plans" : "Children's own plans", "user-round"], ["samples", "Sample plans", "book-open"]];
 }
 
@@ -223,7 +224,7 @@ function planCard(plan, { compact = false } = {}) {
     <div class="lp-card-actions">
       <button class="ep-button ep-button-secondary cl-small" type="button" data-lp-open="${plan.id}">Open</button>
       ${role() === "student" ? downloadButton("lesson-plan", { id: plan.id, tone: "quiet", small: true }) : ""}
-      ${plan.isSample && role() !== "system" && canAuthor() ? `<button class="ep-button ep-button-primary cl-small" type="button" data-lp-copy="${plan.id}">${icon("plus")}Use this plan</button>` : ""}
+      ${plan.isSample && !makesSamples() && canAuthor() ? `<button class="ep-button ep-button-primary cl-small" type="button" data-lp-copy="${plan.id}">${icon("plus")}Use this plan</button>` : ""}
       ${plan.canEdit && canAuthor() ? `<button class="ep-button ep-button-quiet cl-small" type="button" data-lp-edit="${plan.id}">${icon("pencil")}${plan.status === "draft" && !plan.isSample ? "Continue" : "Edit"}</button>` : ""}
     </div>
   </article>`;
@@ -311,9 +312,9 @@ function childrenView(plans) {
 }
 
 function samplesView(plans) {
-  return `${role() === "system" ? epNotice("Sample plans", "Teachers and parents can copy these and adapt them. Sample plans have no learners or dates.", { iconName: "star", tone: "purple" }) : ""}
+  return `${makesSamples() ? epNotice("Sample plans", "Teachers and parents can copy these and adapt them. Sample plans have no learners or dates.", { iconName: "star", tone: "purple" }) : ""}
     ${plans.length ? `<div class="lp-cards">${plans.map((plan) => planCard(plan)).join("")}</div>`
-      : epEmptyState({ title: "No sample plans yet", text: role() === "system" ? "Create a sample plan for a chapter so teachers and parents can start from it." : "EduPilot will add sample plans you can copy and adapt." })}`;
+      : epEmptyState({ title: "No sample plans yet", text: makesSamples() ? "Create a sample plan for a chapter so teachers and parents can start from it." : "EduPilot will add sample plans you can copy and adapt." })}`;
 }
 
 function renderList() {
@@ -321,7 +322,7 @@ function renderList() {
   const tab = state.tab;
   const plans = state.list.plans;
   const thisWeek = plans.filter((plan) => plan.scheduledAt && plan.status === "scheduled" && new Date(plan.scheduledAt) >= weekStart() && new Date(plan.scheduledAt) < addDays(weekStart(), 7)).length;
-  const stats = ["samples", "children"].includes(tab) || role() === "admin" || role() === "system" ? "" : `<div class="ep-grid ep-stats lh-stats">
+  const stats = ["samples", "children"].includes(tab) || makesSamples() ? "" : `<div class="ep-grid ep-stats lh-stats">
       ${epStat({ value: String(thisWeek), label: "Scheduled this week", iconName: "calendar", tone: "blue" })}
       ${epStat({ value: String(plans.filter((plan) => plan.status === "draft").length), label: "Drafts", iconName: "file-pen-line", tone: "slate" })}
       ${epStat({ value: String(plans.filter((plan) => plan.status === "missed").length), label: "Needs rescheduling", iconName: "triangle-alert", tone: "orange" })}
@@ -331,7 +332,7 @@ function renderList() {
   return `<nav class="lh-bar ep-card" aria-label="Lesson plan views">
       <div class="lh-tabs">${tabs.map(([key, label, iconName]) => `<button class="lh-tab ${key === tab ? "is-active" : ""}" type="button" data-lp-tab="${key}" ${key === tab ? 'aria-current="page"' : ""}>${icon(iconName)}${label}</button>`).join("")}</div>
       <div class="cl-actions">${plans.length ? downloadButton("lesson-plans", { label: "Export plans" }) : ""}
-      ${canAuthor() && !["academy", "children"].includes(tab) ? `<button class="ep-button ep-button-primary" type="button" data-lp-new>${icon("plus")}${role() === "system" ? "New sample plan" : "New lesson plan"}</button>` : ""}</div>
+      ${canAuthor() && !["academy", "children"].includes(tab) ? `<button class="ep-button ep-button-primary" type="button" data-lp-new>${icon("plus")}${makesSamples() ? "New sample plan" : "New lesson plan"}</button>` : ""}</div>
     </nav>
     ${tab === "week" || tab === "list" ? continueDrafts(plans) : ""}
     ${stats}
@@ -772,7 +773,7 @@ function renderEditor() {
   const chapter = chapters.find((item) => item.id === form.chapterId);
   const books = edit.chapters?.books || [];
   const minutes = stepMinutes(form);
-  const isSample = role() === "system";
+  const isSample = makesSamples();
   const student = isStudent();
   let number = 0;
   const numbered = () => `<span class="lp-step-no">${number += 1}</span>`;
@@ -905,11 +906,11 @@ const retryDelay = 15000;
 const unsavedEdits = new Map();
 
 // Sample plans are public at once, a shared lesson is already with families, and a draft in review is read by others: none of them save themselves.
-const autosaves = (edit) => edit.form.status === "draft" && role() !== "system" && !edit.inReview;
+const autosaves = (edit) => edit.form.status === "draft" && !makesSamples() && !edit.inReview;
 
 function startText(edit) {
   if (autosaves(edit)) return edit.form.id ? "Draft. It saves by itself, and only you can see it." : "Saves by itself as a draft that only you can see.";
-  return edit.form.id && role() !== "system" ? "Others can see this plan, so changes are saved only when you press Save." : "";
+  return edit.form.id && !makesSamples() ? "Others can see this plan, so changes are saved only when you press Save." : "";
 }
 
 function saveStatus(edit, message, error = false) {
@@ -1010,7 +1011,7 @@ function planBody(edit = state.edit) {
   const toIso = (value) => (value ? new Date(value).toISOString() : null);
   return {
     title: form.title.trim(), lessonType: form.lessonType || null, durationMinutes: Number(form.durationMinutes) || null,
-    scheduledAt: role() === "system" ? null : toIso(form.scheduledAt),
+    scheduledAt: makesSamples() ? null : toIso(form.scheduledAt),
     learnerIds: form.learnerIds,
     batchId: form.batchId || null, liveClassId: form.lessonType === "live" ? form.liveClassId || null : null,
     chapterId, topicId: chapterId ? form.topicId || null : null, subjectId: form.subjectMode === "typed" ? null : form.subjectId || null,
@@ -1151,7 +1152,7 @@ async function saveEditor(mode) {
   const unfinished = mode === "draft" && autosaves(edit) && !edit.materialId;
   const body = planBody(edit);
   if (!unfinished && !body.title) askFor('[data-lp-field="title"]', "Give the lesson a title.");
-  if ((mode === "schedule" || (form.id && form.status !== "draft")) && !isStudent() && role() !== "system" && !body.learnerIds.length && !body.batchId) {
+  if ((mode === "schedule" || (form.id && form.status !== "draft")) && !isStudent() && !makesSamples() && !body.learnerIds.length && !body.batchId) {
     askFor("[data-lp-learner]", "Choose at least one child.");
   }
   clearTimeout(edit.timer);
@@ -1179,7 +1180,7 @@ async function saveEditor(mode) {
     const shared = await api(`/api/lesson-plans/${id}/schedule`, { method: "POST", body: JSON.stringify({ scheduledAt: body.scheduledAt }) });
     toast(shared.message);
   } else {
-    toast(form.status !== "draft" ? result.message : role() === "system" ? (wasSaved ? "Lesson plan saved." : "Sample plan saved.") : "Saved as a draft.");
+    toast(form.status !== "draft" ? result.message : makesSamples() ? (wasSaved ? "Lesson plan saved." : "Sample plan saved.") : "Saved as a draft.");
   }
   edit.done = true;
   sessionStorage.removeItem("edupilotPlanEdit");

@@ -1199,21 +1199,21 @@ export async function renderFamilyCollaborationPage(route) {
 export function renderHomeOperationsPage(route) {
   const screen = window.appShared.specScreenByRoute[route];
   if (!screen || !["timetable-attendance", "school-admin-settings"].includes(route)) return null;
-  if (route === "school-admin-settings" && currentApiUser()?.role !== "system") {
+  if (route === "school-admin-settings" && !["admin", "system"].includes(currentApiUser()?.role)) {
     return {
       title: screen.title,
-      subtitle: "SYSTEM ADMINISTRATOR ACCESS REQUIRED",
-      content: `<section class="panel"><h2>Access restricted</h2><p>Sign in as a system administrator to manage public website content and inquiries.</p></section>`,
+      subtitle: "ADMIN ACCESS REQUIRED",
+      content: `<section class="panel"><h2>Access restricted</h2><p>Sign in as an admin to manage public website content and inquiries.</p></section>`,
     };
   }
   if (route === "timetable-attendance") {
     return {
       title: screen.title,
       subtitle: "ADMIN-MANAGED CALENDAR · FAMILY PLANNER REMAINS PRIVATE",
-      content: epPage(`<div class="ep-notice ep-notice-line ep-tone-blue">${icon("info")}<span>Shared events, roster management and attendance are handled in the Super Admin workspace. Family learning routines remain available in your private family planner.</span></div><section class="ep-panel">${window.appShared.panelHeader("Where to plan and follow learning time", "", "calendar")}<div class="ep-grid ep-feature-grid ep-feature-grid-3">${parentFeatureCard({ title: "Family planner", text: "Weekly routines, goals, activities and learning expenses for the family.", iconName: "calendar-check", tone: "teal", href: "#family-planner", linkLabel: "Open planner" })}${parentFeatureCard({ title: "Home weekly calendar", text: "The Home School view of the same family routines and activities.", iconName: "calendar", tone: "blue", href: "#home-calendar", linkLabel: "Open calendar" })}${parentFeatureCard({ title: "Live classes", text: "Scheduled and live classes for your linked learners.", iconName: "video", tone: "purple", href: "#live-classes", linkLabel: "View classes" })}</div></section>`),
+      content: epPage(`<div class="ep-notice ep-notice-line ep-tone-blue">${icon("info")}<span>Shared events, roster management and attendance are handled in the admin workspace. Family learning routines remain available in your private family planner.</span></div><section class="ep-panel">${window.appShared.panelHeader("Where to plan and follow learning time", "", "calendar")}<div class="ep-grid ep-feature-grid ep-feature-grid-3">${parentFeatureCard({ title: "Family planner", text: "Weekly routines, goals, activities and learning expenses for the family.", iconName: "calendar-check", tone: "teal", href: "#family-planner", linkLabel: "Open planner" })}${parentFeatureCard({ title: "Home weekly calendar", text: "The Home School view of the same family routines and activities.", iconName: "calendar", tone: "blue", href: "#home-calendar", linkLabel: "Open calendar" })}${parentFeatureCard({ title: "Live classes", text: "Scheduled and live classes for your linked learners.", iconName: "video", tone: "purple", href: "#live-classes", linkLabel: "View classes" })}</div></section>`),
     };
   }
-  // Super Admin: public website content, inquiries and homeschool admin settings.
+  // Admins and the Super Admin: public website content, inquiries and homeschool admin settings.
   const state = readHomeOperationsState();
   const optionList = (values) => values.map((value) => `<option>${escapeHtml(value)}</option>`).join("");
   const settings = state.adminSettings ?? {};

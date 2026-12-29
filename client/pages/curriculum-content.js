@@ -1,4 +1,4 @@
-// Super Admin: chapter content (curriculum Phases 3 and 6).
+// Admins and the Super Admin: chapter content (curriculum Phases 3 and 6).
 // Review AI and hand-written Learn notes and Practice quizzes, review teachers'
 // chapter notes, draft the starting set with AI, and see content gaps.
 // Route #curriculum-content. Server: /api/curriculum/content*, /api/progress/content-gaps.
@@ -299,7 +299,7 @@ async function loadTab() {
 }
 
 export async function renderCurriculumContentPage(route, { quiet = false } = {}) {
-  if (role() !== "system") return shell(epEmptyState({ title: "Super Admin only", text: "Chapter content is managed by the Super Admin." }));
+  if (!["admin", "system"].includes(role())) return shell(epEmptyState({ title: "Admins only", text: "Chapter content is managed by admins." }));
   const focus = sessionStorage.getItem("edupilotContentChapter");
   if (focus && focus !== state.chapter?.id) {
     state.chapter = { id: focus, items: [], objectives: [], info: null };

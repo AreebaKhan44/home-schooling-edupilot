@@ -285,7 +285,7 @@ const homeSchoolPool = String(process.env.HOMESCHOOL_DATABASE_URL || "").trim()
 const homeSchoolGoogleCalendar = homeSchoolPool
   ? new GoogleCalendarSync(homeSchoolPool, (event) => broadcast({
     ...event,
-    systemAdminsOnly: true,
+    adminsOnly: true,
   }))
   : null;
 
@@ -5352,10 +5352,11 @@ function closeUserSockets(userId, tokenHash = null) {
 function broadcast(event) {
   const payload = JSON.stringify(event);
   const tenantId = event.tenantId ?? event.invoice?.tenant_id;
-  if (event.userId == null && tenantId == null && !event.systemAdminsOnly) return;
+  if (event.userId == null && tenantId == null && !event.systemAdminsOnly && !event.adminsOnly) return;
   for (const [client, session] of clients) {
     const { user } = session;
     if (event.systemAdminsOnly && user.role !== "system") continue;
+    if (event.adminsOnly && !["admin", "system"].includes(user.role)) continue;
     if (event.roles && !event.roles.includes(user.role)) continue;
     if (event.userId != null && Number(event.userId) !== user.id) continue;
     if (tenantId != null && Number(tenantId) !== user.tenant_id) continue;
@@ -12081,7 +12082,7 @@ app.post("/api/public/inquiries", publicInquiryLimiter, async (req, res) => {
   res.status(201).json({ inquiry: result.rows[0], emailDelivery });
 });
 
-app.get("/api/admin/public-site", authenticate, requireRole("system"), async (req, res) => {
+app.get("/api/admin/public-site", authenticate, requireRole("admin", "system"), async (req, res) => {
   const [pages, inquiries] = await Promise.all([
     pool.query(
       "SELECT slug,title,intro,cards,updated_at AS \"updatedAt\" FROM public_site_pages",
@@ -12101,7 +12102,7 @@ app.get("/api/admin/public-site", authenticate, requireRole("system"), async (re
   });
 });
 
-app.put("/api/admin/public-site/pages/:slug", authenticate, requireRole("system"), async (req, res) => {
+app.put("/api/admin/public-site/pages/:slug", authenticate, requireRole("admin", "system"), async (req, res) => {
   const { slug } = req.params;
   const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
   const title = typeof body.title === "string" ? body.title.trim() : "";
@@ -12132,7 +12133,7 @@ app.put("/api/admin/public-site/pages/:slug", authenticate, requireRole("system"
   res.json({ page: result.rows[0] });
 });
 
-app.delete("/api/admin/public-site/pages/:slug", authenticate, requireRole("system"), async (req, res) => {
+app.delete("/api/admin/public-site/pages/:slug", authenticate, requireRole("admin", "system"), async (req, res) => {
   const { slug } = req.params;
   if (!editablePublicPageSlugs.has(slug)) return res.status(400).json({ error: "This public page cannot be reset." });
   await pool.query("DELETE FROM public_site_pages WHERE slug=$1", [slug]);
@@ -12140,7 +12141,7 @@ app.delete("/api/admin/public-site/pages/:slug", authenticate, requireRole("syst
   res.json({ reset: true, slug });
 });
 
-app.patch("/api/admin/public-site/inquiries/:inquiryId", authenticate, requireRole("system"), async (req, res) => {
+app.patch("/api/admin/public-site/inquiries/:inquiryId", authenticate, requireRole("admin", "system"), async (req, res) => {
   const { inquiryId } = req.params;
   const status = typeof req.body?.status === "string" ? req.body.status : "";
   if (!isLearningUuid(inquiryId) || !["new", "reviewed", "archived"].includes(status)) {
@@ -18522,9 +18523,9 @@ const homeSchoolSuperAdminRouter = homeSchoolPool
     pool: homeSchoolPool,
     googleCalendar: homeSchoolGoogleCalendar,
     broadcast,
-    requireSuperAdmin: (req, res, next) => {
-      if (req.user.role !== "system" || req.user.is_demo) {
-        return res.status(403).json({ error: "Only a verified Super Admin can manage Home School operations." });
+    requireAdmin: (req, res, next) => {
+      if (!["admin", "system"].includes(req.user.role) || req.user.is_demo) {
+        return res.status(403).json({ error: "Only a verified admin can manage Home School operations." });
       }
       return next();
     },
@@ -18532,8 +18533,8 @@ const homeSchoolSuperAdminRouter = homeSchoolPool
   : null;
 
 app.use("/api/homeschool-admin", authenticate, (req, res, next) => {
-  if (req.user.role !== "system" || req.user.is_demo) {
-    return res.status(403).json({ error: "Only a verified Super Admin can manage Home School operations." });
+  if (!["admin", "system"].includes(req.user.role) || req.user.is_demo) {
+    return res.status(403).json({ error: "Only a verified admin can manage Home School operations." });
   }
   if (!homeSchoolSuperAdminRouter) {
     return res.status(503).json({ error: "Set HOMESCHOOL_DATABASE_URL to enable Home School operations." });
