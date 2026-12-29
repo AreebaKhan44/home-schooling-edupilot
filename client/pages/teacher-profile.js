@@ -160,8 +160,7 @@ export function renderTeacherPublicView(view, { actions = "", note = "" } = {}) 
 
 const cvAccept = ".pdf,.docx,.jpg,.jpeg,.png,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/jpeg,image/png";
 const cvExtensions = [".pdf", ".docx", ".jpg", ".jpeg", ".png"];
-const cvListLimits = { subjects: 12, grades: 15, boards: 10, languages: 8, modes: 3, skills: 20, achievements: 10 };
-const cvRowLimits = { education: 8, experience: 10, certifications: 10 };
+const cvListKeys = ["subjects", "grades", "boards", "languages", "modes", "skills", "achievements"];
 const cvRowKey = {
   education: (row) => `${row.degree}|${row.institution}`,
   experience: (row) => `${row.role}|${row.organization}`,
@@ -239,10 +238,9 @@ function mergeCvProfile(current, cv) {
       kept.push(label);
     }
   }
-  for (const [key, limit] of Object.entries(cvListLimits)) {
+  for (const key of cvListKeys) {
     const list = [...(current[key] || [])];
     for (const item of cv[key] || []) {
-      if (list.length >= limit) break;
       if (!list.some((existing) => sameText(existing, item))) {
         list.push(item);
         changed.add(cvSection[key]);
@@ -250,10 +248,9 @@ function mergeCvProfile(current, cv) {
     }
     merged[key] = list;
   }
-  for (const [key, limit] of Object.entries(cvRowLimits)) {
+  for (const key of Object.keys(cvRowKey)) {
     const rows = (current[key] || []).filter((row) => Object.entries(row).some(([field, value]) => field !== "current" && String(value || "").trim()));
     for (const row of cv[key] || []) {
-      if (rows.length >= limit) break;
       if (!rows.some((existing) => sameText(cvRowKey[key](existing), cvRowKey[key](row)))) {
         rows.push(row);
         changed.add(cvSection[key]);
@@ -337,25 +334,25 @@ function chipGroup(name, options, selected, extraLabel) {
 
 const rowTemplates = {
   education: (row = {}) => `<div class="tc-row" data-tp-row="education">
-      <label class="ep-field"><span>Degree or certificate</span><input data-key="degree" maxlength="120" value="${escapeHtml(row.degree || "")}" placeholder="e.g. B.Ed., MSc"></label>
-      <label class="ep-field"><span>Field of study</span><input data-key="field" maxlength="120" value="${escapeHtml(row.field || "")}" placeholder="e.g. Mathematics"></label>
-      <label class="ep-field"><span>Institution</span><input data-key="institution" maxlength="120" value="${escapeHtml(row.institution || "")}"></label>
-      <label class="ep-field tc-short"><span>Year</span><input data-key="year" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" value="${escapeHtml(row.year || "")}" placeholder="2018"></label>
+      <label class="ep-field"><span>Degree or certificate</span><input data-key="degree" value="${escapeHtml(row.degree || "")}" placeholder="e.g. B.Ed., MSc"></label>
+      <label class="ep-field"><span>Field of study</span><input data-key="field" value="${escapeHtml(row.field || "")}" placeholder="e.g. Mathematics"></label>
+      <label class="ep-field"><span>Institution</span><input data-key="institution" value="${escapeHtml(row.institution || "")}"></label>
+      <label class="ep-field tc-short"><span>Year</span><input data-key="year" value="${escapeHtml(row.year || "")}" placeholder="2018"></label>
       <button class="ep-icon-button is-danger tc-row-remove" type="button" data-tp-action="remove-row" aria-label="Remove education">${icon("close")}</button>
     </div>`,
   experience: (row = {}) => `<div class="tc-row tc-row-wide" data-tp-row="experience">
-      <label class="ep-field"><span>Role</span><input data-key="role" maxlength="120" value="${escapeHtml(row.role || "")}" placeholder="e.g. Mathematics teacher"></label>
-      <label class="ep-field"><span>School or organization</span><input data-key="organization" maxlength="120" value="${escapeHtml(row.organization || "")}"></label>
+      <label class="ep-field"><span>Role</span><input data-key="role" value="${escapeHtml(row.role || "")}" placeholder="e.g. Mathematics teacher"></label>
+      <label class="ep-field"><span>School or organization</span><input data-key="organization" value="${escapeHtml(row.organization || "")}"></label>
       <label class="ep-field tc-short"><span>From</span><input type="month" data-key="from" value="${escapeHtml(row.from || "")}"></label>
       <label class="ep-field tc-short"><span>To</span><input type="month" data-key="to" value="${escapeHtml(row.to || "")}" ${row.current ? "disabled" : ""}></label>
       <label class="ep-check tc-current"><input type="checkbox" data-key="current" ${row.current ? "checked" : ""}><span>I work here now</span></label>
-      <label class="ep-field tc-full"><span>What you did (optional)</span><textarea data-key="description" rows="2" maxlength="500">${escapeHtml(row.description || "")}</textarea></label>
+      <label class="ep-field tc-full"><span>What you did</span><textarea data-key="description" rows="2">${escapeHtml(row.description || "")}</textarea></label>
       <button class="ep-icon-button is-danger tc-row-remove" type="button" data-tp-action="remove-row" aria-label="Remove experience">${icon("close")}</button>
     </div>`,
   certifications: (row = {}) => `<div class="tc-row" data-tp-row="certifications">
-      <label class="ep-field"><span>Certification</span><input data-key="name" maxlength="120" value="${escapeHtml(row.name || "")}"></label>
-      <label class="ep-field"><span>Issued by</span><input data-key="issuer" maxlength="120" value="${escapeHtml(row.issuer || "")}"></label>
-      <label class="ep-field tc-short"><span>Year</span><input data-key="year" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" value="${escapeHtml(row.year || "")}"></label>
+      <label class="ep-field"><span>Certification</span><input data-key="name" value="${escapeHtml(row.name || "")}"></label>
+      <label class="ep-field"><span>Issued by</span><input data-key="issuer" value="${escapeHtml(row.issuer || "")}"></label>
+      <label class="ep-field tc-short"><span>Year</span><input data-key="year" value="${escapeHtml(row.year || "")}"></label>
       <button class="ep-icon-button is-danger tc-row-remove" type="button" data-tp-action="remove-row" aria-label="Remove certification">${icon("close")}</button>
     </div>`,
   availability: (row = {}) => `<div class="tc-row tc-row-slot" data-tp-row="availability">
@@ -380,10 +377,11 @@ function formSection(id, number, title, hint, body) {
 
 function renderChecklist(data) {
   const { completeness, isPublished } = data;
-  const items = completeness.items.map((item) => `<li class="${item.done ? "is-done" : ""}">${icon(item.done ? "circle-check" : "circle-dot")}<span>${escapeHtml(item.label)}${item.required && !item.done ? ' <em>Required</em>' : ""}</span></li>`).join("");
+  const items = completeness.items.map((item) => `<li class="${item.done ? "is-done" : ""}">${icon(item.done ? "circle-check" : "circle-dot")}<span>${escapeHtml(item.label)}</span></li>`).join("");
   return `<section class="ep-card tc-progress-card">
     <div class="tc-progress-head"><strong>${completeness.percent}% complete</strong>${isPublished ? epBadge("Published", "green", "globe") : epBadge("Not published", "slate", "lock")}</div>
     <div class="tc-progress" role="progressbar" aria-valuenow="${completeness.percent}" aria-valuemin="0" aria-valuemax="100"><span style="width:${completeness.percent}%"></span></div>
+    <p class="tc-muted">Every field is optional. The more you fill in, the higher your score.</p>
     <ul class="tc-checklist">${items}</ul>
     <a class="ep-button ep-button-secondary ep-button-full" href="#teacher-public-profile">${icon("eye")}View public profile</a>
   </section>`;
@@ -393,11 +391,11 @@ function renderSetup(data) {
   const p = data.profile;
   const sections = [
     formSection("basics", 1, "Basics", "How families first see you.", `<div class="ep-fields">
-        <label class="ep-field tc-full"><span>Headline</span><input name="headline" maxlength="120" value="${escapeHtml(p.headline || "")}" placeholder="e.g. O/A Level Mathematics teacher with 8 years' experience"></label>
-        <label class="ep-field tc-full"><span>About me</span><textarea name="bio" rows="5" maxlength="1500" data-tp-count placeholder="Your teaching style, who you teach best, and results you are proud of.">${escapeHtml(p.bio || "")}</textarea><small><span data-tp-counter>${String(p.bio || "").length}</span> / 1500 · at least 50 characters</small></label>
-        <label class="ep-field"><span>City</span><input name="city" maxlength="80" value="${escapeHtml(p.city || "")}" placeholder="e.g. Karachi"></label>
-        <label class="ep-field"><span>Area (optional)</span><input name="area" maxlength="80" value="${escapeHtml(p.area || "")}" placeholder="e.g. Gulshan-e-Iqbal"></label>
-        <label class="ep-field"><span>Time zone</span><input name="timezone" maxlength="80" list="tp-timezones" value="${escapeHtml(p.timezone || "")}" placeholder="Asia/Karachi"><datalist id="tp-timezones">${teacherOptions.timezones.map((zone) => `<option value="${zone}"></option>`).join("")}</datalist></label>
+        <label class="ep-field tc-full"><span>Headline</span><input name="headline" value="${escapeHtml(p.headline || "")}" placeholder="e.g. O/A Level Mathematics teacher with 8 years' experience"></label>
+        <label class="ep-field tc-full"><span>About me</span><textarea name="bio" rows="5" data-tp-count placeholder="Your teaching style, who you teach best, and results you are proud of.">${escapeHtml(p.bio || "")}</textarea><small><span data-tp-counter>${String(p.bio || "").length}</span> characters</small></label>
+        <label class="ep-field"><span>City</span><input name="city" value="${escapeHtml(p.city || "")}" placeholder="e.g. Karachi"></label>
+        <label class="ep-field"><span>Area</span><input name="area" value="${escapeHtml(p.area || "")}" placeholder="e.g. Gulshan-e-Iqbal"></label>
+        <label class="ep-field"><span>Time zone</span><input name="timezone" list="tp-timezones" value="${escapeHtml(p.timezone || "")}" placeholder="Asia/Karachi"><datalist id="tp-timezones">${teacherOptions.timezones.map((zone) => `<option value="${zone}"></option>`).join("")}</datalist></label>
       </div>`),
     formSection("teaching", 2, "What and how you teach", "Used to recommend you to the right families.", `
         <h4>Subjects</h4>${chipGroup("subjects", teacherOptions.subjects, p.subjects, "Other subjects")}
@@ -410,15 +408,15 @@ function renderSetup(data) {
     formSection("experience", 4, "Experience", "Schools, academies or tutoring you have done. Your total years are calculated from this.", rowSection("experience", p.experience, "Add experience")),
     formSection("certifications", 5, "Certifications", "Courses and certificates.", rowSection("certifications", p.certifications, "Add certification")),
     formSection("skills", 6, "Skills, achievements and links", "What makes you stand out.", `<div class="ep-fields">
-        <label class="ep-field tc-full"><span>Skills</span><input name="skills" maxlength="900" value="${escapeHtml((p.skills || []).join(", "))}" placeholder="e.g. Exam preparation, Concept building, Online whiteboard"><small>Separate with commas · up to 20</small></label>
+        <label class="ep-field tc-full"><span>Skills</span><input name="skills" value="${escapeHtml((p.skills || []).join(", "))}" placeholder="e.g. Exam preparation, Concept building, Online whiteboard"><small>Separate with commas</small></label>
         <label class="ep-field tc-full"><span>Achievements</span><textarea name="achievements" rows="3" placeholder="One per line, e.g. 12 students scored A* in 2025">${escapeHtml((p.achievements || []).join("\n"))}</textarea></label>
-        <label class="ep-field"><span>Portfolio or website (optional)</span><input name="portfolioUrl" type="url" maxlength="300" value="${escapeHtml(p.portfolioUrl || "")}" placeholder="https://"></label>
-        <label class="ep-field"><span>Intro video link (optional)</span><input name="introVideoUrl" type="url" maxlength="300" value="${escapeHtml(p.introVideoUrl || "")}" placeholder="https://youtube.com/…"></label>
+        <label class="ep-field"><span>Portfolio or website</span><input name="portfolioUrl" type="url" value="${escapeHtml(p.portfolioUrl || "")}" placeholder="https://"></label>
+        <label class="ep-field"><span>Intro video link</span><input name="introVideoUrl" type="url" value="${escapeHtml(p.introVideoUrl || "")}" placeholder="https://youtube.com/…"></label>
       </div>`),
     formSection("availability", 7, "Availability and fees", "When you can teach and what you charge.", `
         ${rowSection("availability", p.availability, "Add time slot")}
         <div class="ep-fields">
-          <label class="ep-field tc-full"><span>Availability note (optional)</span><input name="availabilityNote" maxlength="200" value="${escapeHtml(p.availabilityNote || "")}" placeholder="e.g. Weekday evenings; flexible in exam season"></label>
+          <label class="ep-field tc-full"><span>Availability note</span><input name="availabilityNote" value="${escapeHtml(p.availabilityNote || "")}" placeholder="e.g. Weekday evenings; flexible in exam season"></label>
           <label class="ep-field"><span>Hourly fee</span><input name="hourlyRate" type="number" min="0" step="1" value="${escapeHtml(p.hourlyRate ?? "")}" placeholder="e.g. 2000"></label>
           <label class="ep-field"><span>Currency</span><select name="rateCurrency">${teacherOptions.currencies.map((currency) => `<option ${p.rateCurrency === currency ? "selected" : ""}>${currency}</option>`).join("")}</select></label>
           <label class="ep-check tc-full"><input type="checkbox" name="showRate" ${p.showRate !== false ? "checked" : ""}><span>Show my fee on my public profile</span></label>
@@ -462,15 +460,14 @@ function collectProfile(form) {
 
 function renderOwnPublic(data) {
   const { completeness, isPublished } = data;
-  const missing = completeness.items.filter((item) => item.required && !item.done);
   const bar = `<section class="ep-card tc-publish-bar">
     <div>${isPublished ? epBadge("Published · visible to families", "green", "globe") : epBadge("Not published · only you can see this", "slate", "lock")}
-      <p>${isPublished ? "Parents and students can find you in Find teachers and send you requests." : completeness.canPublish ? "Your profile is ready. Publish it so families can find you." : `Finish ${missing.length} required ${missing.length === 1 ? "item" : "items"} to publish: ${escapeHtml(missing.map((item) => item.label).join("; "))}.`}</p></div>
+      <p>${isPublished ? "Parents and students can find you in Find teachers and send you requests." : `Your profile is ${completeness.percent}% complete. You can publish it now and add more later.`}</p></div>
     <div class="tc-publish-actions">
       <a class="ep-button ep-button-secondary" href="#teacher-profile-setup">${icon("file-pen-line")}Edit profile</a>
       ${isPublished
         ? `<button class="ep-button ep-button-secondary" type="button" data-tp-action="publish" data-published="false">${icon("lock")}Unpublish</button>`
-        : `<button class="ep-button ep-button-primary" type="button" data-tp-action="publish" data-published="true" ${completeness.canPublish ? "" : "disabled"}>${icon("globe")}Publish profile</button>`}
+        : `<button class="ep-button ep-button-primary" type="button" data-tp-action="publish" data-published="true">${icon("globe")}Publish profile</button>`}
     </div>
   </section>`;
   const preview = renderTeacherPublicView(data.preview, {

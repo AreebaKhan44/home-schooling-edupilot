@@ -26,18 +26,50 @@ test("saves a complete profile and removes duplicate list items", () => {
   assert.equal(teacherProfileCompleteness(profile).canPublish, true);
 });
 
-test("everything is optional to save, but an empty profile cannot be published", () => {
-  const { profile } = normalizeTeacherPublicProfile({});
+test("every field is optional: an empty profile saves and publishes with a 0 score", () => {
+  const { profile, error } = normalizeTeacherPublicProfile({});
+  assert.equal(error, undefined);
   const completeness = teacherProfileCompleteness(profile);
-  assert.equal(completeness.canPublish, false);
+  assert.equal(completeness.canPublish, true);
   assert.equal(completeness.percent, 0);
 });
 
-test("an online-only teacher does not need a city to publish", () => {
+test("the score rises as fields are filled in", () => {
+  const score = (input) => teacherProfileCompleteness(normalizeTeacherPublicProfile(input).profile).percent;
+  assert.ok(score({ headline: "Teacher" }) > 0);
+  assert.ok(score({ headline: "Teacher", bio: "Short" }) > score({ headline: "Teacher" }));
+  assert.ok(score(complete) > score({ headline: "Teacher", bio: "Short" }));
+});
+
+test("the city only counts towards the score for home or centre classes", () => {
   const { profile } = normalizeTeacherPublicProfile({ ...complete, city: "", modes: ["online"] });
   assert.equal(teacherProfileCompleteness(profile).items.find((item) => item.key === "location").done, true);
   const home = normalizeTeacherPublicProfile({ ...complete, city: "", modes: ["home"] }).profile;
-  assert.equal(teacherProfileCompleteness(home).canPublish, false);
+  assert.equal(teacherProfileCompleteness(home).items.find((item) => item.key === "location").done, false);
+});
+
+test("no field has a length or count limit", () => {
+  const many = Array.from({ length: 300 }, (_, index) => `Item ${index + 1}`);
+  const long = "x".repeat(5000);
+  const { profile, error } = normalizeTeacherPublicProfile({
+    headline: long, bio: long, city: long, availabilityNote: long, hourlyRate: "5000000",
+    subjects: many, grades: many, boards: many, languages: many, skills: many, achievements: many,
+    education: many.map((degree) => ({ degree, year: "2018 to 2022" })),
+    experience: many.map((role) => ({ role, description: long })),
+    certifications: many.map((name) => ({ name })),
+  });
+  assert.equal(error, undefined);
+  for (const key of ["headline", "bio", "city", "availabilityNote"]) assert.equal(profile[key].length, 5000);
+  for (const key of ["subjects", "grades", "boards", "languages", "skills", "achievements", "education", "experience", "certifications"]) {
+    assert.equal(profile[key].length, 300, key);
+  }
+  assert.equal(profile.education[0].year, "2018 to 2022");
+});
+
+test("a time slot left blank is skipped instead of blocking the save", () => {
+  const { profile, error } = normalizeTeacherPublicProfile({ availability: [{ day: "mon", from: "", to: "" }] });
+  assert.equal(error, undefined);
+  assert.deepEqual(profile.availability, []);
 });
 
 test("rejects bad values", () => {
@@ -48,8 +80,6 @@ test("rejects bad values", () => {
   assert.ok(normalizeTeacherPublicProfile({ rateCurrency: "XYZ" }).error);
   assert.ok(normalizeTeacherPublicProfile({ availability: [{ day: "mon", from: "10:00", to: "09:00" }] }).error);
   assert.ok(normalizeTeacherPublicProfile({ experience: [{ role: "Teacher", from: "2020-05", to: "2019-01" }] }).error);
-  assert.ok(normalizeTeacherPublicProfile({ education: [{ year: "20x5" }] }).error);
-  assert.ok(normalizeTeacherPublicProfile({ headline: "x".repeat(121) }).error);
   assert.ok(normalizeTeacherPublicProfile([]).error);
 });
 
