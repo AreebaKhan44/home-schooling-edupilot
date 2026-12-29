@@ -147,7 +147,7 @@ function renderList(data) {
     ? `<div class="ft-grid">${data.teachers.map(renderCard).join("")}</div>`
     : epEmptyState({
       title: filtered ? "No teachers match these filters" : "No teachers yet",
-      text: filtered ? "Try fewer filters or a different subject." : "Teachers appear here once they publish their public profile.",
+      text: filtered ? "Try fewer filters or a different subject." : "Teachers appear here once their account is approved.",
       action: filtered ? '<button class="ep-button ep-button-secondary" type="button" data-ft-action="reset">Clear filters</button>' : "",
     });
   const pager = pages > 1 ? `<nav class="ft-pager" aria-label="Pages">
@@ -206,7 +206,7 @@ function trialForm(detail) {
   return `<form class="ft-form" data-ft-form="trial">
     <h4>Introductory class</h4>
     <label class="ep-field"><span>For</span><select name="connectionId" required>${accepted.map((learner) => option(learner.connection.id, learner.name, accepted[0].connection.id)).join("")}</select></label>
-    <label class="ep-field"><span>Subject</span><select name="subject" required>${subjects.map((item) => option(item, item, accepted[0].connection.subject || subjects[0])).join("")}</select></label>
+    <label class="ep-field"><span>Subject</span>${subjects.length ? `<select name="subject" required>${subjects.map((item) => option(item, item, accepted[0].connection.subject || subjects[0])).join("")}</select>` : `<input name="subject" maxlength="80" value="${escapeHtml(accepted[0].connection.subject || "")}" required>`}</label>
     <label class="ep-field"><span>Preferred time</span><input type="datetime-local" name="preferredAt" value="${local}" required></label>
     <label class="ep-field"><span>Note <em>(optional)</em></span><textarea name="note" rows="2" maxlength="1000"></textarea></label>
     <div class="ft-form-actions"><button class="ep-button ep-button-primary" type="submit">Send</button><button class="ep-button ep-button-secondary" type="button" data-ft-action="panel" data-panel="">Cancel</button></div>

@@ -23,14 +23,13 @@ test("saves a complete profile and removes duplicate list items", () => {
   assert.deepEqual(profile.subjects, ["Mathematics", "Physics"]);
   assert.equal(profile.rateCurrency, "PKR");
   assert.equal(profile.showRate, true);
-  assert.equal(teacherProfileCompleteness(profile).canPublish, true);
+  assert.equal(teacherProfileCompleteness(profile).percent > 50, true);
 });
 
-test("every field is optional: an empty profile saves and publishes with a 0 score", () => {
+test("every field is optional: an empty profile saves with a 0 score", () => {
   const { profile, error } = normalizeTeacherPublicProfile({});
   assert.equal(error, undefined);
   const completeness = teacherProfileCompleteness(profile);
-  assert.equal(completeness.canPublish, true);
   assert.equal(completeness.percent, 0);
 });
 
@@ -72,14 +71,33 @@ test("a time slot left blank is skipped instead of blocking the save", () => {
   assert.deepEqual(profile.availability, []);
 });
 
-test("rejects bad values", () => {
-  assert.ok(normalizeTeacherPublicProfile({ modes: ["school"] }).error);
-  assert.ok(normalizeTeacherPublicProfile({ portfolioUrl: "http://example.com" }).error);
-  assert.ok(normalizeTeacherPublicProfile({ portfolioUrl: "javascript:alert(1)" }).error);
-  assert.ok(normalizeTeacherPublicProfile({ hourlyRate: "-5" }).error);
-  assert.ok(normalizeTeacherPublicProfile({ rateCurrency: "XYZ" }).error);
-  assert.ok(normalizeTeacherPublicProfile({ availability: [{ day: "mon", from: "10:00", to: "09:00" }] }).error);
-  assert.ok(normalizeTeacherPublicProfile({ experience: [{ role: "Teacher", from: "2020-05", to: "2019-01" }] }).error);
+test("a wrong value never blocks the save; what can't be used is left out", () => {
+  const { profile, error } = normalizeTeacherPublicProfile({
+    headline: "Teacher", modes: ["school", "online"], hourlyRate: "-5", rateCurrency: "XYZ", education: "none",
+    portfolioUrl: "javascript:alert(1)", introVideoUrl: "example.com/me",
+    availability: [{ day: "mon", from: "10:00", to: "09:00" }, { day: "someday", from: "1", to: "2" }],
+    experience: [{ role: "Teacher", from: "2020-05", to: "2019-01" }, null],
+  });
+  assert.equal(error, undefined);
+  assert.equal(profile.headline, "Teacher");
+  assert.deepEqual(profile.modes, ["online"]);
+  assert.equal(profile.hourlyRate, null);
+  assert.equal(profile.rateCurrency, "PKR");
+  assert.deepEqual(profile.education, []);
+  assert.equal(profile.portfolioUrl, "");
+  assert.equal(profile.introVideoUrl, "https://example.com/me");
+  assert.equal(profile.availability.length, 1);
+  assert.equal(profile.experience.length, 1);
+});
+
+test("links that could run code are never kept", () => {
+  for (const link of ["javascript:alert(1)", " JavaScript:alert(1)", "data:text/html,x", "vbscript:x", "java\nscript:alert(1)//a.b", "https://"]) {
+    assert.equal(normalizeTeacherPublicProfile({ portfolioUrl: link }).profile.portfolioUrl, "", link);
+  }
+});
+
+test("a request with no profile is refused, so it cannot wipe a saved one", () => {
+  assert.ok(normalizeTeacherPublicProfile(undefined).error);
   assert.ok(normalizeTeacherPublicProfile([]).error);
 });
 

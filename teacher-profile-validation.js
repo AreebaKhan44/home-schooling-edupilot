@@ -1,6 +1,7 @@
 // Teacher / tutor public profile: what a teacher can save, and its completeness
 // score. Every field is optional and has no length or count limit; a missing
-// field only lowers the score and never blocks saving or publishing.
+// field only lowers the score. Saving is never refused: a value that can't be
+// used (such as a link that isn't a web address) is left out.
 
 const teacherModes = ["online", "home", "centre"];
 const teacherDays = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
@@ -28,35 +29,28 @@ function list(value) {
   return out;
 }
 
-function httpsUrl(value) {
+// Only web links are kept, because families click them. "example.com/me" gets https://.
+function webUrl(value) {
   const raw = String(value ?? "").trim();
-  if (!raw) return "";
+  const full = /^https?:\/\//i.test(raw) ? raw : /^[^\s:/@]+\.[^\s:/@]+(:\d+)?([/?#]|$)/.test(raw) ? `https://${raw}` : "";
   try {
-    const url = new URL(raw);
-    return url.protocol === "https:" ? url.toString() : null;
+    return full ? new URL(full).toString() : "";
   } catch {
-    return null;
+    return "";
   }
 }
 
 function month(value) {
   const raw = String(value ?? "").trim();
-  if (!raw) return "";
-  return /^\d{4}-(0[1-9]|1[0-2])$/.test(raw) ? raw : null;
+  return /^\d{4}-(0[1-9]|1[0-2])$/.test(raw) ? raw : "";
 }
 
-// normalizeRow returns null for a row with a wrong value.
+// Cleans each row and leaves out the empty ones.
 function rows(value, normalizeRow) {
-  if (value === undefined || value === null || value === "") return [];
-  if (!Array.isArray(value)) return null;
-  const out = [];
-  for (const row of value) {
-    if (!row || typeof row !== "object" || Array.isArray(row)) return null;
-    const normalized = normalizeRow(row);
-    if (normalized === null) return null;
-    if (Object.values(normalized).some((field) => field !== "" && field !== false)) out.push(normalized);
-  }
-  return out;
+  return (Array.isArray(value) ? value : [])
+    .filter((row) => row && typeof row === "object" && !Array.isArray(row))
+    .map(normalizeRow)
+    .filter((row) => Object.values(row).some((field) => field !== "" && field !== false));
 }
 
 function normalizeEducation(row) {
@@ -64,11 +58,11 @@ function normalizeEducation(row) {
 }
 
 function normalizeExperience(row) {
-  const from = month(row.from);
   const current = row.current === true || row.current === "true" || row.current === "on";
-  const to = current ? "" : month(row.to);
-  if (from === null || to === null || (from && to && to < from)) return null;
-  return { role: text(row.role), organization: text(row.organization), from, to, current, description: longText(row.description) };
+  return {
+    role: text(row.role), organization: text(row.organization), from: month(row.from), to: current ? "" : month(row.to),
+    current, description: longText(row.description),
+  };
 }
 
 function normalizeCertification(row) {
@@ -80,46 +74,34 @@ function normalizeSlot(row) {
   const day = String(row.day ?? "").trim();
   const from = String(row.from ?? "").trim();
   const to = String(row.to ?? "").trim();
-  if (!day || !from || !to) return { day: "", from: "", to: "" };
-  if (!teacherDays.includes(day) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(from) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(to) || to <= from) return null;
-  return { day, from, to };
+  const time = /^([01]\d|2[0-3]):[0-5]\d$/;
+  return teacherDays.includes(day) && time.test(from) && time.test(to) ? { day, from, to } : { day: "", from: "", to: "" };
 }
 
-// Returns { profile } or { error }.
+// Returns { profile }, or { error } only when no profile was sent at all.
 function normalizeTeacherPublicProfile(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return { error: "Send the profile as an object." };
-  const modes = list(input.modes);
-  if (modes.some((mode) => !teacherModes.includes(mode))) return { error: "Choose how you teach from the options shown." };
-  const education = rows(input.education, normalizeEducation);
-  if (education === null) return { error: "The education entries couldn't be read." };
-  const experience = rows(input.experience, normalizeExperience);
-  if (experience === null) return { error: "In Experience, the To date must be after the From date." };
-  const certifications = rows(input.certifications, normalizeCertification);
-  if (certifications === null) return { error: "The certification entries couldn't be read." };
-  const availability = rows(input.availability, normalizeSlot);
-  if (availability === null) return { error: "In Availability, each end time must be after its start time." };
-  const portfolioUrl = httpsUrl(input.portfolioUrl);
-  if (portfolioUrl === null) return { error: "The portfolio link must be a full address starting with https://" };
-  const introVideoUrl = httpsUrl(input.introVideoUrl);
-  if (introVideoUrl === null) return { error: "The intro video link must be a full address starting with https://" };
   const rateRaw = String(input.hourlyRate ?? "").trim();
-  const hourlyRate = rateRaw === "" ? null : Number(rateRaw);
-  if (hourlyRate !== null && (!Number.isFinite(hourlyRate) || hourlyRate < 0)) return { error: "The hourly fee must be a number, 0 or more." };
-  const rateCurrency = String(input.rateCurrency || "PKR").trim().toUpperCase();
-  if (!teacherCurrencies.includes(rateCurrency)) return { error: "Choose a currency from the list." };
+  const rate = Number(rateRaw);
+  const hourlyRate = rateRaw !== "" && Number.isFinite(rate) && rate >= 0 ? rate : null;
+  const currency = String(input.rateCurrency || "").trim().toUpperCase();
   const flag = (value) => value === true || value === "true" || value === "on";
   return {
     profile: {
       headline: text(input.headline), bio: longText(input.bio),
       city: text(input.city), area: text(input.area), timezone: text(input.timezone),
       subjects: list(input.subjects), grades: list(input.grades), boards: list(input.boards),
-      languages: list(input.languages), modes,
+      languages: list(input.languages), modes: list(input.modes).filter((mode) => teacherModes.includes(mode)),
       offersTrial: flag(input.offersTrial),
-      education, experience, certifications, skills: list(input.skills),
+      education: rows(input.education, normalizeEducation),
+      experience: rows(input.experience, normalizeExperience),
+      certifications: rows(input.certifications, normalizeCertification),
+      skills: list(input.skills),
       achievements: list(Array.isArray(input.achievements) ? input.achievements : String(input.achievements ?? "").split("\n")),
-      portfolioUrl, introVideoUrl, availability, availabilityNote: text(input.availabilityNote),
+      portfolioUrl: webUrl(input.portfolioUrl), introVideoUrl: webUrl(input.introVideoUrl),
+      availability: rows(input.availability, normalizeSlot), availabilityNote: text(input.availabilityNote),
       hourlyRate: hourlyRate === null ? null : Math.round(hourlyRate * 100) / 100,
-      rateCurrency,
+      rateCurrency: teacherCurrencies.includes(currency) ? currency : "PKR",
       showRate: input.showRate === undefined ? true : flag(input.showRate),
     },
   };
@@ -149,7 +131,6 @@ function teacherProfileCompleteness(profile = {}, { hasPhoto = false } = {}) {
   const done = items.filter((item) => item.done).length;
   return {
     percent: Math.round((done / items.length) * 100),
-    canPublish: true, // Any profile can be published, whatever its score.
     items,
   };
 }

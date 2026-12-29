@@ -2502,11 +2502,19 @@ function teacherProfileFromSignup(application) {
   return result.profile || normalizeTeacherPublicProfile({}).profile;
 }
 
+// SQL: do families see this teacher? Every approved teacher is listed, however
+// little of the profile is filled in, until they hide it (is_published=false
+// with a published_at date). `u` and `p` are the users and (left joined)
+// teacher_public_profiles aliases.
+const teacherListedSql = (u, p) => `(COALESCE(${p}.is_published,false) OR (${p}.published_at IS NULL
+  AND ${u}.is_demo=false AND ${u}.account_approval_status='approved' AND ${u}.educator_approval_status='approved'
+  AND (${u}.role IN ('teacher','tutor') OR COALESCE(${u}.secondary_role,'') IN ('teacher','tutor'))))`;
+
 async function loadTeacherProfileRow(userId) {
   const result = await pool.query(
     `SELECT u.id,u.name,u.role,u.secondary_role,u.created_at,u.email_verified_at,u.phone_verified_at,
             (u.profile_photo_upload_id IS NOT NULL) has_photo,
-            p.profile,p.is_published,p.published_at,p.updated_at,
+            p.profile,${teacherListedSql("u", "p")} is_published,p.published_at,p.updated_at,
             row_to_json(e) application
      FROM users u
      LEFT JOIN teacher_public_profiles p ON p.user_id=u.id
@@ -2572,23 +2580,14 @@ app.put("/api/teacher/public-profile", authenticate, requireRole("teacher", "tut
   if (req.user.is_demo) return res.status(403).json({ error: "Demo accounts cannot publish a teacher profile." });
   const { profile, error } = normalizeTeacherPublicProfile(req.body?.profile);
   if (error) return res.status(400).json({ error });
-  const current = await loadTeacherProfileRow(req.user.id);
-  const completeness = teacherProfileCompleteness(profile, { hasPhoto: current?.has_photo });
-  const unpublish = Boolean(current?.is_published) && !completeness.canPublish;
   await pool.query(
     `INSERT INTO teacher_public_profiles(user_id,profile,updated_at) VALUES ($1,$2::jsonb,NOW())
-     ON CONFLICT (user_id) DO UPDATE SET profile=EXCLUDED.profile,updated_at=NOW(),
-       is_published=CASE WHEN $3::boolean THEN false ELSE teacher_public_profiles.is_published END`,
-    [req.user.id, JSON.stringify(profile), unpublish],
+     ON CONFLICT (user_id) DO UPDATE SET profile=EXCLUDED.profile,updated_at=NOW()`,
+    [req.user.id, JSON.stringify(profile)],
   );
-  await audit(req, "teacher.public_profile.update", "user", String(req.user.id), { unpublished: unpublish });
+  await audit(req, "teacher.public_profile.update", "user", String(req.user.id));
   const row = await loadTeacherProfileRow(req.user.id);
-  res.json({
-    ...ownTeacherProfileResponse(row),
-    message: unpublish
-      ? "Saved. Your profile was hidden from families because a required section is now empty."
-      : "Profile saved.",
-  });
+  res.json({ ...ownTeacherProfileResponse(row), message: "Profile saved." });
 });
 
 // Import profile from CV: returns profile values from the teacher's CV for the
@@ -2618,14 +2617,11 @@ app.post("/api/teacher/public-profile/publish", authenticate, requireRole("teach
   const current = await loadTeacherProfileRow(req.user.id);
   if (!current) return res.status(404).json({ error: "Account not found." });
   const profile = current.profile && Object.keys(current.profile).length ? current.profile : teacherProfileFromSignup(current.application);
-  if (req.body.published && !teacherProfileCompleteness(profile, { hasPhoto: current.has_photo }).canPublish) {
-    return res.status(400).json({ error: "Finish the required sections before publishing." });
-  }
   await pool.query(
     `INSERT INTO teacher_public_profiles(user_id,profile,is_published,published_at,updated_at)
-     VALUES ($1,$2::jsonb,$3,CASE WHEN $3 THEN NOW() END,NOW())
+     VALUES ($1,$2::jsonb,$3,NOW(),NOW())
      ON CONFLICT (user_id) DO UPDATE SET is_published=$3,
-       published_at=CASE WHEN $3 THEN NOW() ELSE teacher_public_profiles.published_at END,updated_at=NOW()`,
+       published_at=CASE WHEN $3 THEN NOW() ELSE COALESCE(teacher_public_profiles.published_at,NOW()) END,updated_at=NOW()`,
     [req.user.id, JSON.stringify(profile), req.body.published],
   );
   await audit(req, `teacher.public_profile.${req.body.published ? "publish" : "unpublish"}`, "user", String(req.user.id));
@@ -2676,21 +2672,21 @@ async function publishedTeacherRows(viewerId, teacherId = null) {
   const result = await pool.query(
     `SELECT u.id,u.name,u.role,u.secondary_role,u.created_at,u.email_verified_at,u.phone_verified_at,u.tenant_id,
             (u.profile_photo_upload_id IS NOT NULL) has_photo,
-            p.profile,p.is_published,p.published_at,p.updated_at,row_to_json(e) application,
+            p.profile,true is_published,p.published_at,p.updated_at,row_to_json(e) application,
             COALESCE(rv.average,0)::float rating_average,COALESCE(rv.count,0)::int rating_count,
             EXISTS (SELECT 1 FROM teacher_saved s WHERE s.user_id=$1 AND s.teacher_id=u.id) saved,
             EXISTS (SELECT 1 FROM user_blocks b WHERE b.blocker_id=$1 AND b.blocked_id=u.id) blocked_by_me
-     FROM teacher_public_profiles p
-     JOIN users u ON u.id=p.user_id
+     FROM users u
+     LEFT JOIN teacher_public_profiles p ON p.user_id=u.id
      LEFT JOIN educator_applications e ON e.user_id=u.id
      LEFT JOIN LATERAL (SELECT AVG(r.rating) average,COUNT(*) count FROM teacher_reviews r WHERE r.teacher_id=u.id) rv ON true
-     WHERE p.is_published AND u.is_active AND u.id<>$1
+     WHERE ${teacherListedSql("u", "p")} AND u.is_active AND u.id<>$1
        AND ($2::int IS NULL OR u.id=$2)
        AND NOT EXISTS (SELECT 1 FROM user_blocks b WHERE b.blocker_id=u.id AND b.blocked_id=$1)
        AND (SELECT COUNT(DISTINCT sc.reporter_id) FROM safety_cases sc
             WHERE sc.reported_user_id=u.id AND sc.status IN ('open','in_review')
               AND sc.created_at > NOW() - INTERVAL '30 days') < ${LIMIT_REPORTERS}
-     ORDER BY p.published_at DESC
+     ORDER BY p.published_at DESC NULLS LAST,u.id
      LIMIT 2000`,
     [viewerId, teacherId],
   );
@@ -2862,8 +2858,8 @@ app.get("/api/teachers/:teacherId/photo", authenticate, async (req, res, next) =
   const teacherId = Number(req.params.teacherId);
   if (!Number.isSafeInteger(teacherId) || teacherId < 1) return res.status(400).json({ error: "Invalid teacher." });
   const owner = await pool.query(
-    `SELECT u.tenant_id FROM users u JOIN teacher_public_profiles p ON p.user_id=u.id
-     WHERE u.id=$1 AND (p.is_published OR u.id=$2)`,
+    `SELECT u.tenant_id FROM users u LEFT JOIN teacher_public_profiles p ON p.user_id=u.id
+     WHERE u.id=$1 AND (${teacherListedSql("u", "p")} OR u.id=$2)`,
     [teacherId, req.user.id],
   );
   if (!owner.rowCount) return res.status(404).json({ error: "Profile photo not found." });
@@ -2877,8 +2873,8 @@ async function requirePublishedTeacher(req, res) {
     return null;
   }
   const found = await pool.query(
-    `SELECT u.id,u.name FROM users u JOIN teacher_public_profiles p ON p.user_id=u.id
-     WHERE u.id=$1 AND p.is_published AND u.is_active`,
+    `SELECT u.id,u.name FROM users u LEFT JOIN teacher_public_profiles p ON p.user_id=u.id
+     WHERE u.id=$1 AND ${teacherListedSql("u", "p")} AND u.is_active`,
     [teacherId],
   );
   if (!found.rowCount) {
@@ -3026,8 +3022,8 @@ app.patch("/api/teacher-suggestions/:suggestionId", authenticate, requireRole("p
 app.get("/api/my-teachers", authenticate, requireRole("parent", "student"), async (req, res) => {
   const learners = await teacherSearchLearners(req.user);
   const learnerIds = learners.map((learner) => learner.id);
-  const teacherCols = `t.id "teacherId",t.name "teacherName",(t.profile_photo_upload_id IS NOT NULL AND COALESCE(p.is_published,false)) "hasPhoto",
-    p.profile->>'headline' headline,COALESCE(p.is_published,false) "isPublished"`;
+  const teacherCols = `t.id "teacherId",t.name "teacherName",(t.profile_photo_upload_id IS NOT NULL AND ${teacherListedSql("t", "p")}) "hasPhoto",
+    p.profile->>'headline' headline,${teacherListedSql("t", "p")} "isPublished"`;
   const [connections, saved, suggestions, blocked] = await Promise.all([
     pool.query(
       `SELECT c.id,c.status,c.subject,c.wants_trial "wantsTrial",c.request_message "note",c.created_at "createdAt",c.accepted_at "acceptedAt",
@@ -3095,7 +3091,7 @@ async function familyMessageCount(conversation) {
 // { teacher, connected } or { error, status }.
 async function familyMessagingAccess(user, teacherId) {
   const teacher = await pool.query(
-    `SELECT u.id,u.name,COALESCE(p.is_published,false) published FROM users u
+    `SELECT u.id,u.name,${teacherListedSql("u", "p")} published FROM users u
      LEFT JOIN teacher_public_profiles p ON p.user_id=u.id
      WHERE u.id=$1 AND u.is_active AND u.is_demo=false
        AND (u.role IN ('teacher','tutor') OR u.secondary_role IN ('teacher','tutor'))`,
@@ -3615,7 +3611,7 @@ async function findChat(user, conversationId) {
   if (classGroup) return classGroup;
   const result = await pool.query(
     `SELECT c.*,t.name teacher_name,t.role teacher_role,f.name family_name,f.role family_role,
-            (t.profile_photo_upload_id IS NOT NULL AND COALESCE(tp.is_published,false)) teacher_has_photo,
+            (t.profile_photo_upload_id IS NOT NULL AND ${teacherListedSql("t", "tp")}) teacher_has_photo,
             COALESCE((SELECT array_agg(l.guardian_id) FROM family_links l WHERE l.learner_id=c.family_id AND l.revoked_at IS NULL),'{}') guardian_ids
      FROM conversations c JOIN users t ON t.id=c.teacher_id JOIN users f ON f.id=c.family_id
      LEFT JOIN teacher_public_profiles tp ON tp.user_id=t.id
@@ -3933,7 +3929,7 @@ app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", 
     `SELECT c.id,c.status,c.teacher_id,c.family_id,c.last_message_at "lastMessageAt",
             me.pinned_at "pinnedAt",me.archived_at "archivedAt",me.muted_until "mutedUntil",
             t.name teacher_name,t.role teacher_role,f.name family_name,f.role family_role,
-            (t.profile_photo_upload_id IS NOT NULL AND COALESCE(tp.is_published,false)) teacher_has_photo,
+            (t.profile_photo_upload_id IS NOT NULL AND ${teacherListedSql("t", "tp")}) teacher_has_photo,
             (SELECT COUNT(*)::int FROM conversation_messages m
               WHERE m.conversation_id=c.id AND m.sender_id<>$1 AND m.kind<>'notice'
                 AND m.created_at > GREATEST(COALESCE(me.last_read_at,'-infinity'),COALESCE(me.cleared_at,'-infinity'))
@@ -3956,7 +3952,7 @@ app.get("/api/chats", authenticate, requireRole("parent", "student", "teacher", 
   );
   const childChats = req.user.role === "parent" ? await pool.query(
     `SELECT c.id,c.last_message_at "lastMessageAt",t.name teacher_name,f.name family_name,
-            (t.profile_photo_upload_id IS NOT NULL AND COALESCE(tp.is_published,false)) teacher_has_photo,c.teacher_id,
+            (t.profile_photo_upload_id IS NOT NULL AND ${teacherListedSql("t", "tp")}) teacher_has_photo,c.teacher_id,
             lm.id lm_id,lm.kind lm_kind,lm.body lm_body,lm.sender_id lm_sender,lm.created_at lm_at,lm.deleted_at lm_deleted,lm.meta lm_meta
      FROM conversations c JOIN users t ON t.id=c.teacher_id JOIN users f ON f.id=c.family_id
      LEFT JOIN teacher_public_profiles tp ON tp.user_id=t.id
@@ -4756,7 +4752,8 @@ app.post("/api/educator-connections", authenticate, requireRole("student", "pare
        AND account_approval_status='approved' AND educator_approval_status='approved'
        AND (role IN ('teacher','tutor') OR secondary_role IN ('teacher','tutor'))
        AND (tenant_id=$2 OR EXISTS (
-         SELECT 1 FROM teacher_public_profiles p WHERE p.user_id=u.id AND p.is_published))`,
+         SELECT 1 FROM users x LEFT JOIN teacher_public_profiles p ON p.user_id=x.id
+         WHERE x.id=u.id AND ${teacherListedSql("x", "p")}))`,
     [teacherId, req.user.tenant_id],
   );
   if (!educator.rowCount) return res.status(404).json({ error: "This teacher is not available." });
